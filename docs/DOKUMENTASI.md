@@ -1,655 +1,234 @@
-# Dokumentasi Diptera
+# Dokumentasi Teknis Diptera (Unified v2.0)
 
-Dokumentasi ini menjelaskan aplikasi **Diptera** secara menyeluruh: ringkasan, deskripsi,
-alur kerja (workflow), aspek keamanan, cara kerja internal, komponen yang digunakan, dan
-langkah instalasinya.
+Dokumen ini menjelaskan arsitektur, alur kerja, sistem keamanan, referensi API, struktur berkas, panduan instalasi, serta prosedur pengujian platform **Diptera**.
 
 ---
 
-## 1. Ringkasan
+## 1. Ringkasan & Arsitektur
 
-**Diptera** adalah halaman web statis untuk mengirim **banyak form sekaligus** ke workflow
-**Charlie Reporter** di **n8n**, memantau setiap eksekusi, lalu menampilkan hasil tiap form
-(nama case, severity, dan markdown) langsung pada kartu masing-masing.
-
-Aplikasi ini ditujukan untuk kondisi ketika workflow berjalan lambat (misalnya karena AI lokal):
-pengguna dapat mengisi 10 alert terlebih dahulu, menekan **Submit All**, lalu meninggalkan
-halaman. Setiap kartu akan memberi tahu sendiri ketika prosesnya selesai.
+**Diptera** adalah konsol operasi keamanan terpadu untuk tim SOC / ASOC yang mengintegrasikan **pengiriman form ke n8n**, **Approval Center berbasis web**, serta **Autonomous Wazuh AI Triage** berbasis **Ollama LLM**.
 
 | Aspek | Keterangan |
 | --- | --- |
-| Jenis aplikasi | Web statis (HTML + CSS + JavaScript), tanpa framework |
-| Backend | Tidak ada backend aplikasi; hanya static file server |
-| Integrasi | Langsung ke endpoint **Form** n8n dari browser |
-| Penyimpanan | `localStorage` browser (tanpa database) |
-| Runtime | Node.js (server statis) atau Docker |
-| Dependensi produksi | Tidak ada (hanya modul bawaan Node.js) |
+| **Workspace** | Dual workspace terisolasi dalam satu konsol: **ASOC** (*Alpha Reporter v2*) dan **SOC** (*Charlie Reporter*). |
+| **Backend** | Server HTTP Node.js (`src/server.js`) dengan REST API, SSE stream (`/api/triage/stream`), dan penyajian aset statis ber-whitelist. |
+| **Frontend** | Vanilla HTML/CSS/JavaScript (`public/`) tanpa framework atau bundler eksternal. |
+| **Persistensi** | PostgreSQL (`src/config/db.js`, migrasi otomatis dari JSON) + penyimpanan atomik JSON (`DATA_DIR` untuk state/config triage & fallback). |
+| **Integrasi Eksternal** | n8n Form & Webhook Wait, DFIR-IRIS (link & case tracking), Wazuh Indexer OpenSearch/Elasticsearch API, dan Ollama `/api/chat` + `/api/tags`. |
+| **Dependensi Runtime** | Hanya `pg` (PostgreSQL driver); utilitas HTTP, crypto, file, dan test memakai modul bawaan Node.js (`node:*`). |
+
+```text
+                         ┌─────────────────────────────────────┐
+                         │         Browser Analis (UI)         │
+                         │  public/index.html, app.js, triage  │
+                         └──────────┬───────────────┬──────────┘
+                                    │               │ SSE (/api/triage/stream)
+                              REST / Cookie     Direct Form / Execution Poll
+                                    ▼               ▼
+┌───────────────────┐    ┌──────────────────┐   ┌───────────────────────┐
+│   PostgreSQL 16   │◄──►│  Diptera Server  │   │      n8n Server       │
+│ users, sessions,  │    │  (src/server.js) │──►│  Alpha / Charlie      │
+│ counters, history │    │ + triage engine  │◄──│  Webhook Wait & Form  │
+│ approvals/rejects │    └────┬─────────┬───┘   └───────────────────────┘
+└───────────────────┘         │         │
+                              ▼         ▼
+                ┌──────────────────┐  ┌──────────────────┐
+                │  Wazuh Indexer   │  │    Ollama LLM    │
+                │  /_search _count │  │  /api/chat tags  │
+                └──────────────────┘  └──────────────────┘
+```
 
 ---
 
-## 2. Deskripsi
+## 2. Daftar Fitur & Navigasi UI
 
-Diptera memecahkan masalah pengiriman form n8n yang biasanya dilakukan satu per satu.
-Alih-alih membuka halaman form n8n berulang kali dan menunggu tiap proses selesai, Diptera
-menyediakan banyak kartu form dalam satu halaman:
+Navigasi sidebar konsol dibagi menjadi tiga kelompok (`Operasi`, `Deteksi & Triage`, `Sistem`):
 
-- Setiap kartu mewakili satu pengiriman form ke workflow n8n.
-- Form dapat ditambah, diduplikasi, dihapus, atau dikuncupkan.
-- Pengiriman bisa **sequential** (satu per satu, aman untuk AI lokal) atau **parallel**
-  (semua sekaligus).
-- Setiap kartu memiliki status sendiri: `Waiting`, `Queued`, `Processing`, `Done`, `Failed`.
-- Hasil akhir per kartu menampilkan severity, nama case, durasi, ID eksekusi, dan tombol
-  **Copy Markdown** / **Copy Case Name**.
-- Nomor tiket dan Case ID dapat terisi otomatis (auto-numbering).
-- Data dan pengaturan disimpan di browser, sehingga halaman dapat dimuat ulang tanpa
-  kehilangan progres.
+### 2.1 Operasi (`Operasi`)
+1. **Antrian (`#tab-queue`)**:
+   - Workspace **ASOC** mendukung mode **Reporting** dan **Repeating** (*Markdown Saja*, *Ulang GDoc & Sheets*, *Update IRIS Existing*). Workspace **SOC** memakai alur *Charlie Reporter*.
+   - **Queue-Aware Auto-Numbering**: nomor tiket per tenant dan IRIS Case ID global otomatis lanjut berurutan antar-kartu, disertai **Shared Bar** sinkronisasi acuan terakhir lintas analis (`POST /api/counters/reserve`).
+   - **Ringkasan Laporan Markdown**: setiap kartu selesai menampilkan hasil HTML/Markdown dengan toggle **Ringkasan Laporan** (`Pratinjau` ter-render rapi via `DipteraMarkdown` dan `Teks Markdown`) serta tombol **Salin Markdown** & **Salin Case Name**.
+2. **Riwayat (`#tab-history`)**:
+   - Riwayat laporan per workspace lengkap dengan filter tenant, pencarian, atribusi pembuat & reviewer, tautan langsung ke DFIR-IRIS, status approval/rejection, dan pratinjau **Ringkasan Laporan**.
+3. **Approval (`#tab-approvals`)**:
+   - Menerima permintaan approval dari n8n (`POST /api/approvals`), menampilkan countdown deadline, pratinjau Markdown laporan & raw alert, kolom catatan/alasan persisten (`approvalDraftReasons`), serta tombol **Approve** / **Deny** (dengan konfirmasi 2-klik pada Approve dan wajib isi alasan pada Deny).
+   - **Global Rejection Banner (`#rejection-banner`)**: tampil lintas tab ketika ada case ditolak (`openItems`), menyediakan tombol **Tandai Selesai** untuk langsung me-resume workflow n8n (`Wait Revision or 10 Minutes`) ke siklus approval ulang.
 
-Aplikasi ini **tidak menggantikan n8n**. Diptera hanya menjadi klien form yang mengirim data
-ke form endpoint n8n dan membaca halaman hasil eksekusi.
+### 2.2 Deteksi & Triage (`Deteksi & Triage`)
+1. **AI Triage (`#tab-triage`)**:
+   - **Switch ON/OFF Polling Wazuh & AI Ollama** secara terpisah di bar status.
+   - Tarik manual dengan pilihan rentang (`15m`, `1h`, `6h`, `Sejak Watermark`, `Rentang Kustom`).
+   - Strip telemetri langsung (`#trg-telemetry-strip`: Tahap, Wazuh ditarik, Excluded, Dianalisis AI, Model AI) + status pill `#trg-worker-pill` & `#trg-ai-pill` real-time via SSE.
+   - Pengelompokan 2 tahap terisolasi per tenant: pre-grouping lokal `(tenant, ruleId, normalizedPath)` diikuti pengelompokan semantik Ollama micro-batch.
+   - Filter tab verdict (**True Positive**, **Perlu Ditinjau**, **False Positive**, **Semua**), pencarian, filter tenant, penggabungan grup (*Merge*), pisah alert (*Split*), hapus alert/grup dengan konfirmasi 2-klik, **Abaikan + Exclude**, serta **Buat Case** yang hanya menghapus grup/alert yang dipromosikan (tidak mereset sisa antrean).
+   - **Banner Proteksi Blind Spot**:
+     - Saat **Polling Wazuh = OFF**, tampil `#trg-blindspot-banner` lengkap dengan timestamp sejak jeda dan tombol 1-klik **Aktifkan & Tarik Gap** (`resume_catch_up`).
+     - Saat **AI Ollama = OFF** atau terdapat grup berstatus `unanalyzed: true`, tampil `#trg-ai-notice-banner` dengan tombol **Lihat Perlu Ditinjau** dan **Analisis Ulang dengan AI** (`reanalyze_ai`).
+2. **Tarik 24 Jam (`#tab-triage-24h`)**:
+   - Penarikan batch historis terisolasi (`data/triage-24h.json`) tanpa mengganggu watermark antrean utama. Mendukung filter tenant opsional sebelum penarikan, batas `Maks`, progress bar SSE, switch **AI Ollama ON/OFF**, dan analisis ulang AI.
+3. **Live Wazuh (`#tab-live-feed`)**:
+   - Tampilan *1:1 parity* dokumen Wazuh Indexer dengan kolom field dinamis, status badge Diptera (*Queued*, *Excluded*, *Case Created*, *Dismissed*, *Belum Di-triage*), JSON viewer modal, tombol cepat buat Rule Exclude, serta banner informasi jika Polling Wazuh sedang OFF.
+4. **Audit Triage (`#tab-triage-history`)**:
+   - Jejak audit lengkap setiap case hasil promosi dari triage/batch 24 jam, mencatat daftar `wazuh_alert_ids`, `iris_case_id`, `ticket_number`, pembuat case, dan tombol tarik ulang dokumen mentah dari Wazuh Indexer.
+5. **Daftar Exclude (`#tab-triage-exclusions`)**:
+   - Manajemen rule whitelist **Global** atau khusus **1 Tenant** dengan mode `wildcard`, `contains`, `starts_with`, dan `regex`.
+   - Dukungan **Multi-Condition AND-Lock** opsional (`ruleIds`, `httpStatuses`, `srcIps`, `userAgent`, `referer`) serta modal pratinjau + **AI Analisis Exclude** sebelum menyimpan aturan agar serangan signature (`31103`–`31110`, `31166`–`31169`) atau login gagal (`401`/`403`) tidak ikut tersembunyi.
+6. **Statistik Triage (`#tab-triage-stats`)**:
+   - Ringkasan KPI konsisten: *Alert Dianalisis AI* + formula total masuk (`AI + Exclude`), *Case Dibuat* vs jumlah alert dalam case, *Disaring Exclude* + rasio rule aktif, *Alert di Antrean Aktif*, tabel ringkasan per tenant, serta daftar *Rule Exclude Paling Sering Terpicu* (otomatis bersih saat rule dihapus).
+
+### 2.3 Sistem (`Sistem`)
+1. **Pengaturan (`#tab-settings`)**: terbagi menjadi 3 sub-tab: **Workspace (ASOC/SOC)**, **Wazuh Indexer**, dan **Ollama AI** (termasuk checkbox sinkron polling/AI, parameter inferensi lanjutan VRAM/sampling dalam `<details>`, serta System Prompt editable).
+2. **Manajemen User (`#nav-users`)**: khusus role `Admin` untuk membuat user, mengubah role (`Admin`/`Analyst`), reset password user, atau menghapus user.
+3. **Form n8n (`#link-form`)**: tautan eksternal langsung ke Form Trigger workspace aktif.
 
 ---
 
-## 3. Workflow
+## 3. Alur Kerja (Mermaid)
 
-### 3.1 Alur pengguna
+### 3.1 Alur Autonomous Wazuh → Exclude → AI Triage → Case
 
 ```mermaid
 flowchart TD
-    A([Buka halaman Diptera]) --> B[Isi form:<br/>tiket, tenant, Case ID,<br/>Raw Alert JSON]
-    B --> C{Klik Submit All<br/>atau Ctrl/Cmd + Enter}
-    C --> D[Kartu dikuncupkan<br/>status: Queued]
-    D --> E[POST form ke n8n]
-    E --> F[n8n menjalankan workflow<br/>Charlie Reporter]
-    F --> G[Diptera memantau status<br/>eksekusi secara berkala]
-    G --> H{Hasil eksekusi?}
-    H -->|Sukses| I[Kartu Done<br/>hasil ditampilkan]
-    H -->|Gagal / timeout| J[Kartu merah<br/>Try Again / Check Result Again]
-    J -->|Dicoba ulang| E
-    I --> K([Selesai])
+    A([Worker Jadwal / Tarik Manual / Catch-Up]) --> B[Query Wazuh Indexer<br/>filter rule.level &amp; @timestamp]
+    B --> C[Resolusi Tenant via agent.labels / mapping]
+    C --> D{Cocok Aturan<br/>Daftar Exclude Tenant/Global + AND-Lock?}
+    D -->|Ya| E[Catat ke excludedAlertMap &amp; dedup ID]
+    D -->|Tidak| F[Pre-Grouping Lokal per Tenant<br/>rule.id + normalizedPath]
+    F --> G{AI Ollama<br/>aiEnabled = ON?}
+    G -->|ON| H[Ollama Micro-Batch LLM<br/>Skala Wazuh 0-6/7-11/12-14/15+]
+    G -->|OFF| I[Kelompokkan otomatis ke Perlu Ditinjau<br/>unanalyzed = true tanpa memanggil Ollama]
+    H --> J[Antrean AI Triage per Verdict]
+    I --> J
+    J --> K{Tindakan Analis}
+    K -->|Buat Case| L[Kirim ke Antrean Form + Catat Audit Triage<br/>Hanya grup terkait dihapus dari antrean]
+    K -->|Abaikan + Exclude| M[Simpan Rule + AND-Lock &amp; Hapus Grup]
+    K -->|Analisis Ulang AI| H
 ```
 
-### 3.2 Alur protokol ke n8n
-
-Protokol berikut telah diuji terhadap n8n 2.40.7:
-
-```text
-POST {base}/form/{path}
-     multipart/form-data: field-0 … field-N
-  → 200 { "formWaitingUrl": "{base}/form-waiting/<id>?signature=…" }
-
-GET  {formWaitingUrl}/n8n-execution-status
-  → running | form-waiting | success | error | crashed | canceled | …
-
-GET  {formWaitingUrl}
-  → halaman hasil HTML yang memuat responseHtml workflow
-
-POST {formWaitingUrl}
-  → menandai eksekusi selesai di n8n (autoResume, opsional)
-```
-
-Catatan penting:
-
-- Workflow n8n harus **aktif/published**; jika tidak, `POST /form/<path>` akan membalas 404.
-- Jika workflow tidak memiliki node **Form (Form Ending)**, n8n membalas `{"status":200}`.
-  Kartu tetap ditandai **Done** dengan keterangan "no result page".
-- Status `running` tidak langsung di-GET untuk halaman hasil karena request dapat menggantung
-  di n8n. Diptera menunggu status `form-waiting` atau `success` terlebih dahulu.
-- Rute form n8n mengembalikan header CORS yang sesuai, sehingga browser dapat memanggil n8n
-  secara langsung tanpa proxy.
-
-### 3.3 Mode pengiriman
-
-| Mode | Perilaku | Cocok untuk |
-| --- | --- | --- |
-| **Sequential** (default) | Form berikutnya dikirim setelah form sebelumnya selesai | AI lokal / resource terbatas |
-| **Parallel** | Semua form dikirim bersamaan | Workflow cepat / server kuat |
-
-### 3.4 Siklus status kartu
+### 3.2 Alur Approval & Revisi n8n Webhook Wait
 
 ```mermaid
-stateDiagram-v2
-    [*] --> idle: Kartu baru
-    idle --> queued: Submit All
-    queued --> running: Request dikirim
-    running --> done: Hasil berhasil diparse
-    running --> error: Gagal / timeout / dibatalkan
-    error --> running: Try Again
-    error --> running: Check Result Again
-    error --> [*]: Kartu dihapus
-    done --> [*]: Kartu dihapus
-    idle --> [*]: Kartu dihapus
+sequenceDiagram
+    participant N8N as n8n Workflow
+    participant DIP as Diptera (/api/approvals & /api/rejections)
+    participant UI as Browser Analis
 
-    note right of queued
-        Request sudah masuk antrean;
-        sequential menunggu kartu sebelumnya.
-    end note
-    note right of running
-        Polling status ke n8n
-        setiap 1-5 detik.
-    end note
-    note right of error
-        Input tetap terlihat agar
-        bisa diperbaiki dan dikirim ulang.
-    end note
+    N8N->>DIP: POST /api/approvals (metadata case + $execution.resumeUrl + deadlineAt)
+    DIP-->>N8N: 201 Created
+    Note over N8N: Node Wait (On Webhook Call) menunggu keputusan
+    UI->>DIP: POST /api/approvals/:id/decide { decision: approve | deny, reason }
+    DIP->>N8N: Proxy POST/GET ke resumeUrl (dilindungi mutex withLock + inFlightDecisions)
+    alt Approved
+        N8N-->>DIP: Lanjut Close IRIS Case & Distribusi Laporan
+    else Denied
+        N8N->>DIP: POST /api/rejections (alasan + resumeUrl Wait Revision)
+        DIP-->>UI: Global Rejection Banner aktif lintas tab
+        UI->>DIP: Klik "Tandai Selesai" -> POST /api/rejections/:id/complete
+        DIP->>N8N: Proxy revision_completed -> Workflow lanjut ke siklus Approval ulang
+    end
 ```
 
-Jika halaman ditutup saat pengiriman berlangsung, kartu yang belum terkirim ditandai
-**Interrupted** dan dapat dikirim ulang. Kartu yang sudah memiliki `waitingUrl` akan
-melanjutkan pemantauan secara otomatis setelah halaman dibuka kembali.
+---
+
+## 4. Keamanan, Autentikasi & Proteksi Data
+
+| Area | Implementasi |
+| --- | --- |
+| **Autentikasi & Sesi** | Cookie `HttpOnly`, `SameSite=Lax`, flag `Secure` opsional (`COOKIE_SECURE`), token sesi acak 32-byte disimpan sebagai hash `SHA-256` di tabel PostgreSQL `sessions` (`src/middleware/auth.js`). |
+| **Hashing Password** | `crypto.scryptSync` (`N=16384, r=8, p=1`) dengan salt acak per user dan perbandingan `crypto.timingSafeEqual`. Plaintext tidak pernah disimpan atau dikirim ke frontend. |
+| **Hash Secret & Admin Env** | Mendukung `ADMIN_PASSWORD_HASH` (`scrypt$...`) dan `APPROVAL_API_SECRET_HASH` (`sha256$...` atau `scrypt$...`) agar file `.env` bebas kredensial plaintext. |
+| **RBAC & Rate Limiting** | Role `admin` dan `analyst`; proteksi agar admin terakhir tidak bisa dihapus/diturunkan; pembatasan laju percobaan login gagal (`429 Too Many Requests`). |
+| **Keamanan Webhook n8n** | Verifikasi header `X-Diptera-Secret` (`timingSafeEqual`), validasi protokol `http:`/`https:`, dan whitelist host opsional melalui `APPROVAL_ALLOWED_HOSTS`. |
+| **Sanitasi Markdown & HTML** | `DipteraMarkdown` (`src/services/markdown.js`) meng-escape seluruh tag HTML mentah terlebih dahulu dan memblokir skema URL berbahaya (`javascript:`, `data:`), hanya mengizinkan `http:`, `https:`, `mailto:`, atau anchor `#`/`/`. |
+| **Static Server & Container** | Static file whitelist ketat di `src/server.js`, menolak path traversal, header `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache`, dan container Docker berjalan sebagai user non-root `node`. |
+| **Kebersihan Repo** | `.gitignore` dan `.dockerignore` mengecualikan `.env`, `.env.*`, sertifikat/kunci, folder `data/`, `pgdata/`, dump SQL, workflow n8n lokal, dan file AI agent. |
 
 ---
 
-## 4. Keamanan
+## 5. Referensi API Backend (`src/server.js`)
 
-### 4.1 Model keamanan
+### 5.1 Autentikasi & Manajemen User
+- `GET /api/auth/me` — cek status login & profil user aktif.
+- `POST /api/auth/login`, `POST /api/auth/logout`, `POST /api/auth/password` — login, logout, ganti password sendiri.
+- `GET /api/users`, `POST /api/users`, `PATCH /api/users/:id`, `DELETE /api/users/:id` — manajemen akun khusus `Admin`.
 
-Diptera adalah aplikasi statis yang berjalan di browser. Tidak ada data form yang dikirim ke
-server Diptera; browser berkomunikasi **langsung** dengan n8n. Static server hanya melayani
-file aplikasi.
+### 5.2 Shared State, Counter, Riwayat & Callback n8n
+- `GET /api/state` — snapshot state kedua workspace (`ASOC`/`SOC`), counter bersama, serta ringkasan approval/rejection terbuka.
+- `POST /api/counters/sync`, `POST /api/counters/reserve` — sinkronisasi dan reservasi atomik nomor tiket/Case ID.
+- `GET/POST/DELETE /api/history` & `GET/PATCH/DELETE /api/history/:id` — CRUD riwayat case.
+- `POST /api/n8n-callback` — webhook callback hasil akhir workflow n8n.
 
-### 4.2 Perlindungan yang sudah diterapkan
+### 5.3 Approval Center & Rejection Notification
+- `POST /api/approvals`, `GET /api/approvals`, `DELETE /api/approvals`
+- `GET /api/approvals/:id`, `PATCH /api/approvals/:id`, `DELETE /api/approvals/:id`, `POST /api/approvals/:id/decide`
+- `POST /api/rejections`, `GET /api/rejections`, `GET/PATCH/DELETE /api/rejections/:id`, `POST /api/rejections/:id/complete`
 
-| Area | Perlindungan |
-| --- | --- |
-| **Data sensitif** | Alamat n8n, form path, dan daftar tenant dibaca dari environment (`.env`), tidak ditulis di kode. |
-| **Rahasia di repo** | `.env` sudah masuk `.gitignore`, sehingga tidak ikut ter-commit. |
-| **Static server** | Hanya file dalam whitelist yang dilayani (`index.html`, CSS, JS, `config.js`). `node_modules` dan `test` tidak terekspos. |
-| **Path traversal** | Path diambil dari whitelist, bukan dari URL mentah, sehingga tidak bisa keluar dari folder aplikasi. |
-| **Metode HTTP** | Hanya `GET` dan `HEAD`; metode lain dibalas `405 Method Not Allowed`. |
-| **Header respons** | `X-Content-Type-Options: nosniff` dan `Cache-Control: no-cache`. |
-| **XSS pada UI** | Nilai dinamis di-escape dengan fungsi `esc()` sebelum dimasukkan ke `innerHTML`. |
-| **HTML hasil n8n** | Fungsi `sanitizeFragment()` menghapus `<script>`, `<style>`, komentar, `<iframe>/<object>/<embed>/<link>/<meta>/<base>/<form>`, atribut `on*`, dan URL `javascript:`. |
-| **Tautan eksternal** | Link ke n8n memakai `target="_blank"` dan `rel="noopener"`. |
-| **Container** | Dockerfile menjalankan proses sebagai user non-root (`USER node`). |
-| **Batas waktu** | Setiap request memakai timeout dan `AbortController`; pemantauan dibatasi oleh "Result wait limit". |
-
-> **Penting:** sanitasi HTML di `extract.js` berbasis regex dan bersifat perlindungan dasar,
-> bukan sanitizer HTML penuh. Karena sumber HTML adalah halaman hasil workflow n8n milik
-> organisasi sendiri, risikonya dapat diterima. Jika workflow dapat menghasilkan HTML dari
-> input pengguna yang tidak dipercaya, gunakan sanitizer HTML yang teruji di sisi n8n.
-
-### 4.3 Hal yang perlu diperhatikan
-
-- **`localStorage` menyimpan data dalam bentuk plaintext** di perangkat pengguna: isi form,
-  hasil, `waitingUrl`, dan referensi nomor. Pada komputer bersama, gunakan **Delete all
-  forms** dan jangan biarkan sesi terbuka.
-- **Tidak ada autentikasi di Diptera.** Siapa pun yang dapat membuka halaman dan menjangkau
-  n8n dapat mengirim form. Jalankan hanya di LAN/VPN tepercaya.
-- **URL `form-waiting` mengandung signature.** URL tersebut disimpan di `localStorage` dan
-  dapat dipakai untuk membaca/menyelesaikan eksekusi. Perlakukan sebagai rahasia.
-- **n8n sebaiknya tidak diekspos ke internet publik.** Karena browser memanggil n8n langsung,
-  batasi akses dengan firewall, reverse proxy, HTTPS, dan autentikasi di sisi n8n.
-- **Gunakan HTTPS jika melewati jaringan tidak tepercaya.** Diptera sendiri tidak menangani
-  kredensial, tetapi data alert dan hasil dapat bersifat sensitif.
-- **Firewall:** buka hanya port yang diperlukan (contoh `8787` untuk Diptera dan `5678` untuk
-  n8n), dan hanya untuk jaringan yang tepat.
+### 5.4 Autonomous Wazuh AI Triage & Live Feed
+- `GET/POST /api/triage/config` — baca/simpan konfigurasi Wazuh, Ollama, `workerEnabled`, dan `aiEnabled` (`data/triage-config.json`).
+- `POST /api/triage/test-wazuh`, `POST /api/triage/test-ollama` — uji konektivitas serta muat daftar model Ollama.
+- `POST /api/triage/worker` — kontrol eksekusi worker & AI melalui parameter `action`:
+  - `start` / `pause`: nyalakan atau jeda polling otomatis Wazuh (`workerPausedAt` dicatat saat jeda).
+  - `ai_on` / `ai_off`: nyalakan atau matikan pemanggilan Ollama LLM.
+  - `poll_now`: tarik manual sekali (`range`: `15m`/`1h`/`6h`/`watermark`/`custom`, `from`, `to`, `size`).
+  - `catch_up` / `resume_catch_up`: tarik gap alert secara kronologis (`sort: asc`, berpaginasi) sejak waktu jeda/watermark.
+  - `reanalyze_ai`: analisis ulang grup berstatus `unanalyzed: true` pada `queue` atau `batch24h`.
+- `GET /api/triage/queue`, `GET /api/triage/stats`, `GET /api/triage/live`, `GET /api/triage/stream` (SSE).
+- `POST /api/triage/merge`, `/split`, `/remove-alerts`, `/dismiss`, `/ignore-exclude`, `/reset`, `/purge`, `/promote`.
+- `GET /api/triage/batch24h`, `POST /api/triage/batch24h/{run,cancel,clear,merge,split,remove-alerts,dismiss,ignore-exclude,promote}`.
+- `GET/POST/PATCH/DELETE /api/triage/exclusions`, `/api/triage/exclusions/suggest`, `/api/triage/exclusions/ai-suggest`.
+- `GET /api/triage/history`, `POST /api/triage/history/:id/fetch-wazuh`.
 
 ---
 
-## 5. Bagaimana Cara Kerjanya
+## 6. Struktur Berkas & Modul
 
-### 5.1 Inisialisasi
-
-1. `index.html` memuat `config.js`, `numbering.js`, `extract.js`, lalu `app.js`.
-2. `server.js` (saat `npm start`) membaca `.env` dengan `process.loadEnvFile()`.
-3. Endpoint `/config.js` di-generate dari environment dan mengisi `window.DIPTERA_CONFIG`
-   (`baseUrl`, `formPath`, `tenantOptions`, `initialCaseId`, `initialTickets`).
-4. `app.js` memuat state dari `localStorage` dengan key **`iris-multi-form.v1`**.
-5. Jika state belum ada, aplikasi membuat satu kartu form kosong dan pengaturan default.
-
-### 5.2 Pengiriman form
-
-1. Validasi field wajib (`Case ID` dan `Raw Alert JSON`).
-2. Nomor tiket/Case ID yang sedang dipakai disimpan sebagai referensi auto-numbering.
-3. `FormData` dibentuk dengan urutan `field-0 … field-N` sesuai definisi field.
-4. `POST {base}/form/{path}` dikirim ke n8n.
-5. Jika respons berisi `formWaitingUrl`, URL disimpan (dan host-nya dapat ditulis ulang agar
-   sesuai Base URL), lalu polling dimulai.
-6. Jika respons langsung berupa halaman hasil, hasil langsung diparse dan kartu menjadi Done.
-
-### 5.3 Polling dan pengambilan hasil
-
-- Status dicek ke `{formWaitingUrl}/n8n-execution-status`.
-- Interval awal 1 detik, bertambah 20% per iterasi hingga maksimum 5 detik.
-- Batas waktu default 30 menit (dapat diubah 1–240 menit).
-- Saat status `form-waiting` atau `success`, halaman hasil diambil hingga 4 kali percobaan.
-- `extract.js` mencari marker **"Informasi Case IRIS"** / **"Laporan Markdown"**, mengambil
-  blok `<pre><code>`, lalu mengekstrak severity, nama case, dan markdown.
-- Setelah hasil didapat, Diptera dapat mengirim `POST {formWaitingUrl}` untuk menandai
-  eksekusi selesai di n8n (`autoResume`).
-
-### 5.4 Parse hasil (IrisExtract)
-
-`extract.js` mendukung dua format halaman n8n:
-
-1. **Format normal** — `responseHtml` disisipkan sebagai HTML mentah.
-2. **Format escaped** — HTML di-escape (`&lt;h2&gt;…`), lalu di-decode sebelum diparse.
-
-Fungsi utamanya:
-
-| Fungsi | Kegunaan |
+| Berkas | Tanggung Jawab |
 | --- | --- |
-| `parse(html)` | Mengambil `caseName`, `severity`, `markdown`, `fragmentHtml`, `pageText`. |
-| `decodeEntities(str)` | Mengubah entitas HTML menjadi karakter asli. |
-| `sanitizeFragment(html)` | Membersihkan HTML hasil sebelum ditampilkan. |
-| `stripTags(html)` | Mengambil teks polos untuk pesan error. |
-| `looksLikeError(text)` | Mendeteksi halaman error n8n. |
-| `resolveResultUrl(url, base, rewrite)` | Menyesuaikan host URL hasil dengan Base URL. |
-| `execIdFromWaitingUrl(url)` | Mengambil ID eksekusi dari URL `form-waiting`. |
-
-### 5.5 Auto-numbering (IrisNumbering)
-
-Aturan: **angka terakhir** di dalam sebuah nilai dinaikkan satu, sehingga prefix, suffix, dan
-zero-padding tetap dipertahankan.
-
-```text
-10010            → 10011
-#1001            → #1002
-ASOC-2026-30073  → ASOC-2026-30074
-007              → 008
-```
-
-- **Tiket IRIS** memiliki urutan per tenant.
-- **Case ID IRIS** memiliki urutan global.
-- Nilai yang diketik manual tidak ditimpa dan menjadi referensi nomor berikutnya.
-- Referensi disimpan di `localStorage`; tersedia tombol **Forget number reference**.
-- Fitur dapat dimatikan melalui **Settings → Auto-fill numbers**.
-
-### 5.6 Penyimpanan dan pemulihan
-
-- Seluruh state disimpan di `localStorage` (`iris-multi-form.v1`).
-- Penulisan ditunda saat pengguna mengetik, lalu disimpan setelah blur/jeda dan segera
-  di-flush ketika tab disembunyikan/ditutup.
-- Saat reload, pemantauan eksekusi yang sedang berjalan dilanjutkan otomatis.
-- Jika storage penuh, hasil dibuang lebih dulu dan aplikasi berhenti mencoba berulang kali.
-
-### 5.7 Performa
-
-- Textarea log memakai `wrap="off"` agar browser tidak menghitung ulang layout pada setiap
-  ketikan.
-- Isi textarea dibuang dari DOM saat kartu dikuncupkan (nilainya tetap aman di state).
-- Kartu yang sudah Done hanya menampilkan panel hasil.
-- Penambahan/penghapusan kartu tidak membangun ulang seluruh daftar, hanya kartu yang berubah.
-- Pemeriksaan JSON saat mengetik di-debounce dan bersifat informatif, bukan syarat submit.
+| `src/server.js` | HTTP/SSE server, routing API, static file server ber-whitelist, proxy webhook resume. |
+| `src/config/config.js` | Pembaca `.env` & pembangun `/config.js` (`window.DIPTERA_CONFIG`). |
+| `src/config/db.js` | Pool PostgreSQL, DDL otomatis, dan migrasi JSON → PostgreSQL. |
+| `src/middleware/auth.js` | Manajemen sesi, password hashing `scrypt`, verifikasi secret hash, RBAC & CLI `hash-credential`. |
+| `src/services/triage.js` | Engine Wazuh Indexer polling, Live Feed, Daftar Exclude AND-Lock, Ollama micro-batch, `catchUpGap`, `reanalyzeUnanalyzed`, Batch 24h & Stats. |
+| `src/services/markdown.js` | Renderer Markdown GFM XSS-safe ke HTML (`DipteraMarkdown.renderMarkdownSafe`). |
+| `src/services/extract.js` | Parser halaman hasil Form Ending n8n (`IrisExtract`). |
+| `src/services/numbering.js` | Helper kenaikan angka terakhir ber-prefix/zero-padding (`IrisNumbering`). |
+| `public/index.html` | Struktur shell topbar, sidebar ber-ikon, seluruh view operasi/triage, dan modal. |
+| `public/css/styles.css`, `public/css/tenants.css` | Sistem desain Graphite/Obsidian (`Inter` + `JetBrains Mono`), komponen switch ON/OFF, tabel Discover, dan responsif mobile. |
+| `public/js/app.js` | Controller UI inti: auth, workspace switcher, form queue, riwayat, approval/rejection, modal akun. |
+| `public/js/triage-ui.js` | Controller UI AI Triage, Tarik 24 Jam, Live Wazuh, Exclude AND-Lock, Audit Triage, Statistik, Pengaturan Wazuh/Ollama & SSE. |
 
 ---
 
-## 6. Komponen yang Dipakai
+## 7. Instalasi, Pengujian & Catatan Operasional
 
-### 6.1 File aplikasi
-
-| File | Fungsi |
-| --- | --- |
-| `index.html` | Struktur halaman: topbar, panel settings, toolbar, daftar kartu, toast. |
-| `styles.css` | Tema gelap, kartu, status chip, panel hasil, toast. |
-| `tenants.css` | Gaya tabel Tenant/Number di panel settings. |
-| `app.js` | State, penyimpanan, render kartu, submit/poll/resume, toast, settings, auto-numbering. |
-| `extract.js` | Parser halaman hasil n8n (`IrisExtract`). |
-| `numbering.js` | Helper nomor berikutnya (`IrisNumbering`). |
-| `config.js` | Nilai default `window.DIPTERA_CONFIG`. |
-| `server.js` | Static server tanpa dependensi: whitelist file, `/healthz`, `/config.js`, cetak alamat LAN. |
-| `Dockerfile` | Image Node 22 Alpine, non-root, healthcheck. |
-| `docker-compose.yml` | Menjalankan container dengan port dan environment. |
-| `.env.example` | Contoh konfigurasi environment. |
-| `test/` | Unit test, server test, e2e test, dan fixture halaman hasil n8n asli. |
-
-### 6.2 Teknologi dan API
-
-| Komponen | Peran |
-| --- | --- |
-| **HTML/CSS/JavaScript vanilla** | Tanpa framework, tanpa proses build. |
-| **Node.js `node:http`, `node:fs`, `node:path`, `node:os`** | Static server dan deteksi alamat LAN. |
-| **Fetch API** | Komunikasi browser ke n8n. |
-| **FormData** | Body `multipart/form-data` berisi `field-0 … field-N`. |
-| **AbortController** | Pembatalan request dan timeout. |
-| **localStorage** | Persistensi state dan referensi nomor. |
-| **Clipboard API** | Tombol Copy Markdown / Copy Case Name. |
-| **Notification API** | Notifikasi desktop saat form selesai (opsional). |
-| **Docker / Docker Compose** | Paket distribusi tanpa perlu memasang Node.js. |
-| **jsdom** | Menjalankan aplikasi nyata di test e2e. |
-| **n8n Form Trigger & Form Ending** | Sisi penerima form dan penghasil halaman hasil. |
-
-### 6.3 Pemetaan field n8n
-
-n8n menerima data form dengan key **posisional** sesuai urutan field di node **Form Trigger**:
-
-| Key | Label Diptera | Field workflow |
-| --- | --- | --- |
-| `field-0` | IRIS Ticket Number (Optional) | `reportNumber` |
-| `field-1` | Tenant / Organization (Optional) | `Tenant` |
-| `field-2` | IRIS Case ID (wajib) | `irisId` |
-| `field-3` | Raw Alert JSON (wajib) | `Raw Alert JSON` |
-
-Jika field di form n8n ditambah atau diurutkan ulang, ubah **Form field definitions (JSON)**
-di panel Settings agar urutannya tetap sesuai.
-
----
-
-## 7. Cara Instalasi
-
-### 7.1 Prasyarat
-
-- **Node.js 20.12+** (disarankan Node 22) dan npm — untuk menjalankan tanpa Docker.
-  `server.js` memakai `process.loadEnvFile()` yang tersedia sejak Node 20.12.
-- **Docker + Docker Compose** — opsional, untuk distribusi container.
-- **n8n** yang dapat diakses dari browser, dengan workflow Charlie Reporter berstatus aktif.
-- Browser modern (Chrome/Edge/Firefox/Safari terbaru).
-
-### 7.2 Instalasi lokal (Node.js)
+### 7.1 Instalasi & Jalankan
 
 ```bash
-# 1. Masuk ke folder proyek
-cd diptera
-
-# 2. Buat file environment
 cp .env.example .env
-
-# 3. Edit .env sesuai lingkungan
-#    N8N_BASE_URL, DIPTERA_FORM_PATH, TENANT_OPTIONS, ...
-nano .env
-
-# 4. Pasang dependensi (jsdom untuk test)
+# Edit .env (gunakan npm run hash-credential untuk ADMIN_PASSWORD_HASH & APPROVAL_API_SECRET_HASH)
 npm install
-
-# 5. Jalankan server
-npm start
-```
-
-Buka <http://localhost:8787>. Saat start, server mencetak alamat **Local** dan **Network**:
-
-```text
-  Diptera
-  -------------------------------------------------
-  Local      : http://localhost:8787
-  Network    : http://192.168.1.10:8787
-  -------------------------------------------------
-```
-
-Gunakan alamat **Network** dari PC/ponsel lain di Wi-Fi/LAN yang sama. Jangan membuka
-`index.html` lewat `file://`, karena clipboard, notifikasi desktop, dan storage lebih andal
-ketika halaman disajikan melalui HTTP.
-
-#### Konfigurasi `.env`
-
-```dotenv
-# Alamat n8n (harus dapat dijangkau langsung oleh browser)
-N8N_BASE_URL=http://localhost:5678
-
-# Path node "Alert Intake Form" pada workflow n8n
-DIPTERA_FORM_PATH=nama-form-workflow
-
-# Daftar tenant untuk dropdown (JSON array) — wajib agar dropdown terisi
-TENANT_OPTIONS=["tenant-a","tenant-b"]
-
-# Opsional: nomor awal per tenant (JSON object)
-# INITIAL_TICKETS={"tenant-a":"10000","tenant-b":"20000"}
-
-# Opsional: Case ID global awal
-# INITIAL_CASE_ID=#1001
-
-# Opsional: alternatif INITIAL_TICKETS (tenant + nomor awal dalam satu map)
-# INITIAL_TENANTS={"tenant-a":"10000","tenant-b":"20000"}
-```
-
-Jika `N8N_BASE_URL` kosong, aplikasi menebak dari alamat halaman:
-`http://localhost:5678` untuk localhost, atau `http://<IP-halaman>:5678` untuk akses via IP.
-
-### 7.3 Instalasi dengan Docker
-
-```bash
-# Build dan jalankan
+npm start            # lokal: http://localhost:8787
+# atau menggunakan Docker Compose:
 docker compose up -d --build
-
-# Buka http://localhost:8787 atau http://<IP-PC>:8787
 ```
 
-Ganti port host jika `8787` sudah dipakai:
+### 7.2 Pengujian Otomatis (`npm test`)
 
 ```bash
-APP_PORT=9080 docker compose up -d --build
+npm test
 ```
 
-Isi Base URL default untuk browser yang belum punya pengaturan tersimpan:
+Seluruh **8 suite test**:
+1. `test/diptera-unified.test.js` (`8/8`) — konsolidasi & isolasi ASOC/SOC, counter, callback.
+2. `test/approvals.test.js` (`9/9`) — lifecycle approval/rejection, double-decide `409`, deadline, secret & workflow check.
+3. `test/numbering.test.js` (`7/7`) — unit test penomoran otomatis.
+4. `test/extract.test.js` (`12/12`) — unit test parser HTML n8n + sanitasi.
+5. `test/markdown.test.js` (`5/5`) — rendering heading, tabel GFM, checklist, code block & proteksi XSS.
+6. `test/server.test.js` (`7/7`) — whitelist aset statis, `/healthz`, `/config.js`, proteksi path traversal & LAN IP.
+7. `test/auth.test.js` — hash kredensial `scrypt`/SHA-256, sesi RBAC, atribusi pembuat/reviewer, scroll preservation, dan `.gitignore`.
+8. `test/triage.test.js` (`22/22`) — polling Wazuh, fallback Ollama error, micro-batch & split JSON recovery, pre-grouping, live feed parity, exclude AND-Lock per tenant, stats & pruning, promote non-destruktif, switch Polling/AI ON-OFF, `reanalyze_ai`, serta `resume_catch_up`.
 
-```bash
-N8N_BASE_URL=http://192.168.1.10:5678 docker compose up -d --build
-```
-
-Perintah Docker alternatif:
-
-```bash
-docker build -t diptera:latest .
-docker run -d --name diptera --restart unless-stopped -p 8787:8787 \
-  -e N8N_BASE_URL=http://192.168.1.10:5678 \
-  -e DIPTERA_FORM_PATH=nama-form-workflow \
-  diptera:latest
-```
-
-#### Memindahkan image ke PC lain tanpa internet
-
-```bash
-# Di PC sumber
-docker save diptera:latest -o diptera.tar
-
-# Salin diptera.tar ke PC tujuan, lalu:
-docker load -i diptera.tar
-docker run -d --name diptera --restart unless-stopped -p 8787:8787 diptera:latest
-```
-
-Atau salin seluruh folder proyek (tanpa `node_modules`) ke PC tujuan yang memiliki Docker,
-lalu jalankan `docker compose up -d --build`.
-
-### 7.4 Firewall dan akses LAN
-
-Jika halaman tidak dapat dibuka dari perangkat lain:
-
-1. Pastikan server hidup dari PC lain: `http://<IP-PC>:8787/healthz` harus menampilkan `ok`.
-2. Jangan memakai `localhost` dari perangkat lain — gunakan IP PC server.
-3. Izinkan port di firewall:
-   - **Linux (ufw):**
-     ```bash
-     sudo ufw allow 8787/tcp   # Diptera
-     sudo ufw allow 5678/tcp   # n8n (sesuaikan port)
-     ```
-   - **Windows:** Windows Defender Firewall → Advanced settings → Inbound Rules → New Rule
-     → Port → TCP `8787` → Allow.
-4. Pastikan perangkat berada di jaringan yang sama dan tidak terblokir VPN/guest network.
-5. Jangan bind server ke `127.0.0.1`; default `HOST=0.0.0.0` sudah benar.
-6. Jika n8n berjalan di PC yang sama, port n8n juga harus diizinkan.
-
-Jika halaman terbuka tetapi submit gagal saat diakses via IP, Base URL n8n juga tidak boleh
-`localhost`. Gunakan **Settings → Use this page's IP**, lalu **Save settings**.
-
-### 7.5 Konfigurasi di panel Settings
-
-Setelah aplikasi terbuka, klik ikon gear dan sesuaikan:
-
-| Pengaturan | Default | Keterangan |
-| --- | --- | --- |
-| n8n Base URL | otomatis | `http://localhost:5678` atau `http://<IP-halaman>:5678`. |
-| Form path | dari `.env` | Path node Alert Intake Form. |
-| Submission mode | Sequential | Sequential atau Parallel. |
-| Result wait limit | 30 menit | Batas tunggu sebelum kartu ditandai gagal. |
-| Auto-fill numbers | aktif | Tiket per tenant + Case ID berurutan. |
-| Auto-collapse card | aktif | Kartu dikuncupkan saat dikirim. |
-| Mark done in n8n | aktif | Kirim POST ke `form-waiting` setelah hasil didapat. |
-| Rewrite result URL host | aktif | Menyesuaikan host URL hasil dengan Base URL. |
-| Desktop notification | nonaktif | Notifikasi saat tab tidak aktif. |
-| Tenant list & numbering | dari `.env` | Kelola tenant, nomor awal, dan Case ID berikutnya. |
-| Form field definitions | 4 field default | Urutan field harus sama dengan Form Trigger n8n. |
-
-### 7.6 Menjalankan test
-
-```bash
-npm test            # unit + server + e2e
-npm run test:unit   # numbering + extract + server (tanpa jsdom)
-npm run test:e2e    # aplikasi nyata di jsdom + mock n8n
-```
-
-Cakupan test:
-
-- `test/numbering.test.js` — 7 test auto-numbering.
-- `test/extract.test.js` — 12 test parser memakai halaman hasil n8n 2.40.7 asli.
-- `test/server.test.js` — 7 test server: aset, `/healthz`, `config.js`, whitelist, path
-  traversal, metode HTTP, dan filter interface virtual.
-- `test/e2e.test.js` — alur lengkap dengan mock n8n: tambah/hapus form, submit sequential/
-  parallel, hasil per kartu, rewrite URL, autoResume, error + retry, auto-numbering, dan
-  resume setelah reload.
-
-Jika container n8n test tersedia di `127.0.0.1:5679`, satu skenario tambahan dijalankan
-terhadap n8n nyata. Nonaktifkan dengan `IRIS_E2E_SKIP_REAL=1`.
-
-### 7.7 Troubleshooting singkat
-
-| Gejala | Penyebab umum | Solusi |
-| --- | --- | --- |
-| Halaman tidak terbuka dari perangkat lain | Firewall / beda jaringan / `localhost` | Buka `http://<IP-PC>:8787/healthz`, izinkan port, gunakan IP PC. |
-| Submit gagal / CORS | Base URL salah atau n8n tidak terjangkau | Perbaiki Base URL, pastikan n8n berjalan dan port terbuka. |
-| n8n membalas 404 | Workflow belum aktif atau Form path salah | Aktifkan/publish workflow dan periksa `DIPTERA_FORM_PATH`. |
-| Kartu Done tanpa hasil | Workflow tidak punya node Form Ending | Tambahkan node Form di akhir workflow. |
-| Hasil tidak muncul / timeout | Workflow masih berjalan atau AI lambat | Naikkan wait limit, cek eksekusi di n8n, klik **Check Result Again**. |
-| Port 8787 dipakai | Proses lain memakai port | `PORT=8788 npm start` atau `APP_PORT=9080 docker compose up`. |
-| Dropdown tenant kosong | `TENANT_OPTIONS` tidak diisi | Isi `TENANT_OPTIONS` di `.env` lalu restart. |
-| Pengaturan tidak pindah antar alamat | `localStorage` terpisah per origin | Atur ulang di alamat baru atau gunakan **Use this page's IP**. |
-
----
-
-## 8. Flowchart
-
-Diagram di bawah menggunakan **Mermaid** dan akan tampil otomatis di GitHub, GitLab, VS Code
-(extension Markdown Preview Mermaid), serta banyak editor Markdown lainnya.
-
-### 8.1 Flowchart pengiriman dan polling
-
-```mermaid
-flowchart TD
-    A([Klik Submit All]) --> B{Mode pengiriman?}
-
-    B -->|Sequential| C[Ambil kartu berikutnya]
-    B -->|Parallel| D[Kirim semua kartu bersamaan]
-    C --> E[Validasi field wajib]
-    D --> E
-
-    E -->|Tidak valid| F[Tampilkan toast error<br/>buka kartu yang bermasalah]
-    F --> Z1([Kartu tetap Waiting])
-
-    E -->|Valid| G[Simpan referensi<br/>auto-numbering]
-    G --> H[Bentuk FormData<br/>field-0 … field-N]
-    H --> I[POST base/form/path]
-
-    I --> J{Respons n8n?}
-    J -->|HTTP error| Y[Kartu Failed<br/>pesan + detail]
-    J -->|Halaman hasil langsung| P[Parse hasil]
-    J -->|status 200 tanpa Form Ending| Q[Kartu Done<br/>tanpa result page]
-    J -->|formWaitingUrl| K[Simpan waitingUrl<br/>rewrite host jika perlu]
-
-    K --> L[GET n8n-execution-status]
-    L --> M{Status eksekusi?}
-
-    M -->|running / waiting / new| N[Tunggu 1-5 detik<br/>interval bertambah 20%]
-    N --> L
-
-    M -->|form-waiting / success| O[GET halaman hasil]
-    O --> R{Hasil valid?}
-    R -->|Ya| S[POST waitingUrl<br/>autoResume opsional]
-    R -->|Belum| T[Ulangi maksimal 4 kali]
-    T --> O
-
-    M -->|error / crashed / canceled| Y
-    M -->|melewati batas waktu| Y
-
-    P --> U[Kartu Done<br/>hasil ditampilkan]
-    Q --> U
-    S --> U
-    Y --> V([Tombol Try Again /<br/>Check Result Again])
-    V -->|Dicoba ulang| I
-    U --> W([Selesai])
-```
-
-### 8.2 Flowchart keputusan status hasil
-
-```mermaid
-flowchart TD
-    A([Halaman hasil diterima]) --> B{Marker hasil ditemukan?}
-    B -->|Tidak| C{Terlihat seperti<br/>halaman error n8n?}
-    C -->|Ya| D[Kartu Failed<br/>Workflow failed in n8n]
-    C -->|Tidak| E[Kartu Failed<br/>Unrecognized result page]
-
-    B -->|Ya| F[Ambil blok pre/code]
-    F --> G[Ekstrak severity]
-    F --> H[Ekstrak nama case]
-    F --> I[Ekstrak markdown]
-    G --> J[Sanitasi HTML hasil]
-    H --> J
-    I --> J
-    J --> K[Kartu Done<br/>tampilkan hasil + tombol Copy]
-```
-
-### 8.3 Flowchart instalasi
-
-```mermaid
-flowchart TD
-    A([Mulai]) --> B{Punya Docker?}
-
-    B -->|Ya| C[Salin folder proyek]
-    C --> D[docker compose up -d --build]
-
-    B -->|Tidak| E[Pasang Node.js 20.12+]
-    E --> F[cp .env.example .env]
-    F --> G[Edit N8N_BASE_URL,<br/>DIPTERA_FORM_PATH,<br/>TENANT_OPTIONS]
-    G --> H[npm install]
-    H --> I[npm start]
-
-    D --> J[Buka http://localhost:8787]
-    I --> J
-
-    J --> K{Akses dari<br/>perangkat lain?}
-    K -->|Tidak| L([Selesai])
-    K -->|Ya| M[Izinkan port 8787<br/>dan 5678 di firewall]
-    M --> N[Buka http://IP-PC:8787]
-    N --> O{/healthz menampilkan ok?}
-    O -->|Ya| L
-    O -->|Tidak| P[Periksa jaringan,<br/>firewall, dan HOST=0.0.0.0]
-    P --> N
-```
-
-### 8.4 Flowchart pemulihan setelah reload
-
-```mermaid
-flowchart TD
-    A([Halaman dibuka / reload]) --> B[Load state dari localStorage]
-    B --> C{Ada kartu dengan<br/>waitingUrl?}
-
-    C -->|Tidak| D{Card berstatus<br/>queued/running?}
-    D -->|Ya| E[Tandai Interrupted]
-    E --> F[Tombol Try Again]
-    D -->|Tidak| G([Tampilkan state apa adanya])
-
-    C -->|Ya| H[Lanjutkan polling<br/>tanpa kirim ulang]
-    H --> I{Status akhir?}
-    I -->|Sukses| J[Kartu Done<br/>hasil ditampilkan]
-    I -->|Gagal| K[Kartu Failed<br/>detail error]
-```
-
----
-
-## 9. Ringkasan Alur Data
-
-```text
-┌──────────────────────────── Browser ────────────────────────────┐
-│  index.html + app.js                                            │
-│    │                                                            │
-│    ├── localStorage  ← state, hasil, auto-number reference      │
-│    │                                                            │
-│    ├── POST /form/{path} ──────────────┐                        │
-│    ├── GET  /n8n-execution-status ─────┤                        │
-│    ├── GET  {formWaitingUrl} ──────────┼──► n8n (Charlie        │
-│    └── POST {formWaitingUrl} ──────────┘     Reporter workflow) │
-└─────────────────────────────────────────────────────────────────┘
-
-server.js (opsional)
-  └── menyajikan file statis + /config.js dari environment + /healthz
-```
-
-Dengan rancangan ini, Diptera tetap ringan, tidak menyimpan data di server, dan dapat
-dipindahkan antar PC hanya dengan Node.js atau satu image Docker.
+### 7.3 Catatan Operasional Penting (`ollama ps`)
+- Menyetel switch **AI Ollama = OFF** di Diptera menghentikan seluruh permintaan baru ke Ollama (`/api/chat`) dari mesin triage Diptera (`useAi = false`).
+- Jika saat dicek langsung di server lewat `ollama ps` model masih terlihat ter-load di VRAM, hal tersebut normal karena **Ollama server menahan model di memori sesuai durasi `keep_alive`** (misalnya `2m` atau sesuai proses lain seperti workflow n8n yang memakai model yang sama) — model akan otomatis unload saat timer `keep_alive` habis selama tidak ada permintaan baru yang masuk.

@@ -966,7 +966,7 @@
     topK: 20,
     repeatPenalty: 1.05,
     microBatchSize: 8,
-    timeoutSec: 90,
+    timeoutSec: 120,
     keepAlive: '2m',
     think: false,
     useJsonSchema: true,
@@ -1375,6 +1375,10 @@
       (triageState.snapshot?.groups || []).filter((g) => g.unanalyzed).length ??
       0,
     );
+    const trgReasons = Array.isArray(triageState.snapshot?.unanalyzedReasons) ? triageState.snapshot.unanalyzedReasons : [];
+    const trgReasonText = trgReasons.length
+      ? ` Penyebab terakhir: ${trgReasons.map((r) => `${r.reason} (${r.count}x)`).join(' · ')}.`
+      : '';
     const trgAiBanner = $('#trg-ai-notice-banner');
     if (trgAiBanner) {
       trgAiBanner.hidden = aiEnabled && unanalyzedCount === 0;
@@ -1386,7 +1390,7 @@
       if ($('#trg-ai-notice-desc')) {
         $('#trg-ai-notice-desc').textContent = !aiEnabled
           ? `Alert tidak hilang — alert baru otomatis masuk ke tab Perlu Ditinjau tanpa skor AI.${unanalyzedCount > 0 ? ` (${unanalyzedCount} grup belum dianalisis AI).` : ''}`
-          : `Ada ${unanalyzedCount} grup di tab Perlu Ditinjau yang ditarik saat AI nonaktif atau gagal dihubungi.`;
+          : `Ada ${unanalyzedCount} grup di tab Perlu Ditinjau yang gagal/belum selesai dianalisis AI.${trgReasonText}`;
       }
       const reBtn = $('#btn-trg-reanalyze-ai');
       if (reBtn) {
@@ -1402,6 +1406,10 @@
       (triageState.batch24h?.snapshot?.groups || []).filter((g) => g.unanalyzed).length ??
       0,
     );
+    const b24Reasons = Array.isArray(triageState.batch24h?.snapshot?.unanalyzedReasons) ? triageState.batch24h.snapshot.unanalyzedReasons : [];
+    const b24ReasonText = b24Reasons.length
+      ? ` Penyebab: ${b24Reasons.map((r) => `${r.reason} (${r.count}x)`).join(' · ')}.`
+      : '';
     const b24AiBanner = $('#b24-ai-notice-banner');
     if (b24AiBanner) {
       b24AiBanner.hidden = aiEnabled && b24Unanalyzed === 0;
@@ -1413,7 +1421,7 @@
       if ($('#b24-ai-notice-desc')) {
         $('#b24-ai-notice-desc').textContent = !aiEnabled
           ? `Hasil Tarik 24 Jam tetap disimpan di tab Perlu Ditinjau tanpa panggilan Ollama.${b24Unanalyzed > 0 ? ` (${b24Unanalyzed} grup belum dianalisis AI).` : ''}`
-          : `Ada ${b24Unanalyzed} grup 24 jam di tab Perlu Ditinjau yang ditarik saat AI nonaktif.`;
+          : `Ada ${b24Unanalyzed} grup 24 jam di tab Perlu Ditinjau yang belum selesai dianalisis AI.${b24ReasonText}`;
       }
       const b24ReBtn = $('#btn-b24-reanalyze-ai');
       if (b24ReBtn) {

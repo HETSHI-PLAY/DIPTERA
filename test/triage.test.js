@@ -146,6 +146,7 @@ async function main() {
 
   // Mock Ollama server tracking single-concurrency & per-tenant isolation
   let ollamaMode = 'smart';
+  let transientFailRemaining = 0;
   let activeOllamaCalls = 0;
   let maxConcurrentOllamaCalls = 0;
   let ollamaRequests = [];
@@ -169,6 +170,18 @@ async function main() {
           if (ollamaMode === 'error') {
             res.writeHead(503, { 'content-type': 'application/json' });
             return res.end(JSON.stringify({ error: 'GPU busy' }));
+          }
+          if (ollamaMode === 'transient_once' && transientFailRemaining > 0) {
+            transientFailRemaining--;
+            res.writeHead(503, { 'content-type': 'application/json' });
+            return res.end(JSON.stringify({ error: 'Temporary 503 overload' }));
+          }
+          if (ollamaMode === 'partial_fail_one') {
+            const uMsg = body.messages.find((m) => m.role === 'user')?.content || '';
+            if (uMsg.includes('/poison-bad-json')) {
+              res.writeHead(200, { 'content-type': 'application/json' });
+              return res.end(JSON.stringify({ done_reason: 'stop', message: { content: 'corrupt json for poison path' } }));
+            }
           }
           if (ollamaMode === 'truncated_once' && typeof body.format === 'object') {
             const uMsg = body.messages.find((m) => m.role === 'user')?.content || '';
@@ -1457,7 +1470,74 @@ async function main() {
     );
     assert.ok(pulledIds.has('gap-alert-1') && pulledIds.has('gap-alert-2') && pulledIds.has('gap-alert-3'), 'All 3 gap alerts must be caught up');
 
-    console.log('ALL_TRIAGE_TESTS_PASSED (22/22)');
+    // 23. Resilience: transient 503 auto-retry + partial-failure isolation (poison batch split) + unanalyzedReasons diagnostics
+    ollamaMode = 'transient_once';
+    transientFailRemaining = 1;
+    const retryBaseMs = Date.now() + 5000;
+    mockWazuhHits.push(
+      {
+        _id: 'retry-ok-1',
+        _source: {
+          '@timestamp': new Date(retryBaseMs).toISOString(),
+          agent: { name: 'srv-instiki', labels: { tenant: 'instiki' } },
+          rule: { id: '31153', level: 10, description: 'Transient test 1.' },
+          data: { srcip: '198.51.100.101', id: '200', url: '/apps/form/transient-ok' },
+          full_log: '198.51.100.101 "GET /apps/form/transient-ok HTTP/1.1" 200 "-" "Mozilla/5.0"',
+        },
+      },
+    );
+    const transientRes = await httpJson(`${baseUrl}/api/triage/worker`, {
+      method: 'POST',
+      body: { action: 'poll_now', range: 'custom', from: new Date(retryBaseMs - 500).toISOString(), to: new Date(retryBaseMs + 500).toISOString(), size: 10 },
+    });
+    assert.equal(transientRes.status, 200);
+    assert.equal(transientFailRemaining, 0, 'Mock transient 503 should have triggered and retried');
+    const retriedGrp = (transientRes.json.snapshot?.groups || []).find((g) =>
+      (g.alerts || []).some((a) => a.alert_id === 'retry-ok-1'),
+    );
+    assert.ok(retriedGrp && retriedGrp.unanalyzed === false, 'Transient 503 retry must succeed without leaving group Unanalyzed');
+
+    // Partial isolation: 1 poison candidate fails at size 1, sibling candidate in SAME batch must still succeed!
+    ollamaMode = 'partial_fail_one';
+    const partBaseMs = Date.now() + 9000;
+    mockWazuhHits.push(
+      {
+        _id: 'part-good-1',
+        _source: {
+          '@timestamp': new Date(partBaseMs).toISOString(),
+          agent: { name: 'srv-instiki', labels: { tenant: 'instiki' } },
+          rule: { id: '31151', level: 10, description: 'Good candidate in mixed batch.' },
+          data: { srcip: '198.51.100.102', id: '404', url: '/wp-login.php' },
+          full_log: '198.51.100.102 "GET /wp-login.php HTTP/1.1" 404 "-" "l9scan/1.0"',
+        },
+      },
+      {
+        _id: 'part-poison-1',
+        _source: {
+          '@timestamp': new Date(partBaseMs + 500).toISOString(),
+          agent: { name: 'srv-instiki', labels: { tenant: 'instiki' } },
+          rule: { id: '31151', level: 10, description: 'Poison malformed JSON candidate.' },
+          data: { srcip: '198.51.100.103', id: '400', url: '/poison-bad-json' },
+          full_log: '198.51.100.103 "GET /poison-bad-json HTTP/1.1" 400 "-" "Mozilla/5.0"',
+        },
+      },
+    );
+    const partialRes = await httpJson(`${baseUrl}/api/triage/worker`, {
+      method: 'POST',
+      body: { action: 'poll_now', range: 'custom', from: new Date(partBaseMs - 500).toISOString(), to: new Date(partBaseMs + 1500).toISOString(), size: 10 },
+    });
+    assert.equal(partialRes.status, 200);
+    const goodSibling = (partialRes.json.snapshot?.groups || []).find((g) =>
+      (g.alerts || []).some((a) => a.alert_id === 'part-good-1'),
+    );
+    const poisonGrp = (partialRes.json.snapshot?.groups || []).find((g) =>
+      (g.alerts || []).some((a) => a.alert_id === 'part-poison-1'),
+    );
+    assert.ok(goodSibling && goodSibling.unanalyzed === false, 'Healthy sibling candidate must NOT fail when poison sibling fails');
+    assert.ok(poisonGrp && poisonGrp.unanalyzed === true && poisonGrp.verdict === 'NEEDS_REVIEW', 'Only poison candidate should land in Unanalyzed fallback');
+    assert.ok(Array.isArray(partialRes.json.snapshot.unanalyzedReasons) && partialRes.json.snapshot.unanalyzedReasons.length >= 1, 'Snapshot should expose unanalyzedReasons diagnostics');
+
+    console.log('ALL_TRIAGE_TESTS_PASSED (23/23)');
   } finally {
     await new Promise((r) => server.close(r));
     await new Promise((r) => mockWazuh.close(r));

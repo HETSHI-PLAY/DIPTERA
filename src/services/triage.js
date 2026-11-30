@@ -145,7 +145,7 @@ function defaultConfig() {
       topK: 20,
       repeatPenalty: 1.05,
       microBatchSize: OLLAMA_MICRO_BATCH_SIZE,
-      timeoutSec: 90,
+      timeoutSec: 120,
       keepAlive: '2m',
       think: false,
       useJsonSchema: true,
@@ -1332,6 +1332,28 @@ function createTriageEngine(options = {}) {
     return items;
   }
 
+  function summarizeUnanalyzedReasons(groupsList = []) {
+    const counts = new Map();
+    for (const g of groupsList) {
+      if (!g || !g.unanalyzed) continue;
+      let reason = String(g.ai_reasoning || '').trim();
+      const fbMatch = reason.match(/Unanalyzed\s*\(Ollama fallback:\s*([^)]+)\)/i);
+      if (fbMatch && fbMatch[1]) {
+        reason = fbMatch[1].trim();
+      } else if (/Analisis AI sedang OFF/i.test(reason)) {
+        reason = 'Analisis AI sedang OFF';
+      } else if (!reason) {
+        reason = 'Respons AI tidak valid / tidak lengkap';
+      }
+      reason = reason.slice(0, 140);
+      counts.set(reason, (counts.get(reason) || 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, 2)
+      .map(([reason, count]) => ({ reason, count }));
+  }
+
   function getQueueSnapshot(filters = {}) {
     const items = filterAndSortGroups(state.groups, filters);
     const tenantsSet = new Set(state.groups.map((g) => g.tenant_mapped).filter(Boolean));
@@ -1342,6 +1364,7 @@ function createTriageEngine(options = {}) {
       aiEnabled: config.aiEnabled !== false,
       workerPausedAt: state.workerPausedAt || null,
       unanalyzedCount: state.groups.filter((g) => g.unanalyzed).length,
+      unanalyzedReasons: summarizeUnanalyzedReasons(state.groups),
       workerStatus: buildWorkerStatusSnapshot(),
       watermarkTimestamp: state.watermarkTimestamp,
       counts: summarizeCounts(state.groups),
@@ -1519,6 +1542,7 @@ function createTriageEngine(options = {}) {
       workerEnabled: Boolean(config.workerEnabled),
       aiEnabled: config.aiEnabled !== false,
       unanalyzedCount: batch24h.groups.filter((g) => g.unanalyzed).length,
+      unanalyzedReasons: summarizeUnanalyzedReasons(batch24h.groups),
       job: { ...batch24h.job },
       counts: summarizeCounts(batch24h.groups),
       tenants: [...tenantsSet].sort(),
@@ -1751,6 +1775,13 @@ function createTriageEngine(options = {}) {
     return run;
   }
 
+  function isTransientOllamaError(err) {
+    const status = Number(err?.status || 0);
+    if ([429, 500, 502, 503, 504].includes(status)) return true;
+    const msg = String(err?.message || '').toLowerCase();
+    return msg.includes('timeout') || msg.includes('etimedout') || msg.includes('econnreset') || msg.includes('socket hang up') || msg.includes('econnrefused');
+  }
+
   async function callSingleOllamaBatch(tenant, candidates, existingGroupKeys = [], opts = {}) {
     const o = config.ollama;
     const baseUrl = String(o.baseUrl || '').trim().replace(/\/+$/, '');
@@ -1758,30 +1789,37 @@ function createTriageEngine(options = {}) {
       throw new Error('Ollama Base URL kosong');
     }
 
-    const summaryCandidates = candidates.map((c) => ({
-      candidate_id: c.candidateId,
-      tenant,
-      rule_id: c.ruleId,
-      rule_level: c.maxRuleLevel,
-      severity_label: severityLabel(c.maxRuleLevel),
-      rule_description: c.ruleDesc,
-      mitre: c.mitre,
-      agent_names: c.agents.map((a) => a.name).slice(0, 8),
-      source_ip_count: c.sourceIps.length,
-      source_ips: c.sourceIps.slice(0, 5),
-      http_statuses: c.httpStatuses || {},
-      normalized_path: c.normalizedPath,
-      alert_count: c.alerts.length,
-      samples: c.samples,
-    }));
+    const shortToReal = new Map();
+    const summaryCandidates = candidates.map((c, idx) => {
+      const shortId = 'c' + (idx + 1);
+      shortToReal.set(shortId.toLowerCase(), c.candidateId);
+      shortToReal.set(String(idx + 1), c.candidateId);
+      shortToReal.set(String(c.candidateId || '').toLowerCase(), c.candidateId);
+      return {
+        candidate_id: shortId,
+        tenant,
+        rule_id: c.ruleId,
+        rule_level: c.maxRuleLevel,
+        severity_label: severityLabel(c.maxRuleLevel),
+        rule_description: c.ruleDesc,
+        mitre: c.mitre,
+        agent_names: c.agents.map((a) => a.name).slice(0, 8),
+        source_ip_count: c.sourceIps.length,
+        source_ips: c.sourceIps.slice(0, 5),
+        http_statuses: c.httpStatuses || {},
+        normalized_path: c.normalizedPath,
+        alert_count: c.alerts.length,
+        samples: c.samples,
+      };
+    });
 
     const promptLines = [
       `Tenant target: "${tenant}". Semua kandidat di bawah HANYA milik tenant "${tenant}".`,
       'Skala Severity Wazuh (WAJIB): Level 0-6 = Low, Level 7-11 = Medium (contoh: rule level 10 adalah Medium, BUKAN Critical/High), Level 12-14 = High, Level 15+ = Critical.',
       'Tugas: Klasifikasikan tiap candidate_id (TRUE_POSITIVE | NEEDS_REVIEW | FALSE_POSITIVE) dan berikan group_key semantik agar kampanye serangan sejenis (mis. scanning /.env lintas agent) bisa menyatu, sementara trafik legit (mis. /login.php, /api/v1/items) terpisah walau rule_id sama.',
-      'Buat ai_reasoning ringkas (maksimal 1-2 kalimat singkat & padat) dan pastikan JSON tertutup lengkap.',
+      'Pertahankan nilai candidate_id persis seperti di input (c1, c2, dst). Buat ai_reasoning ringkas (maksimal 1-2 kalimat singkat & padat) dan pastikan JSON tertutup lengkap.',
       'Format JSON WAJIB:',
-      '{"results":[{"candidate_id":"...","verdict":"TRUE_POSITIVE|NEEDS_REVIEW|FALSE_POSITIVE","group_key":"slug-singkat","incident_title":"Judul insiden ringkas","ai_reasoning":"Alasan teknis singkat"}]}',
+      '{"results":[{"candidate_id":"c1","verdict":"TRUE_POSITIVE|NEEDS_REVIEW|FALSE_POSITIVE","group_key":"slug-singkat","incident_title":"Judul insiden ringkas","ai_reasoning":"Alasan teknis singkat"}]}',
     ];
     if (Array.isArray(existingGroupKeys) && existingGroupKeys.length > 0) {
       promptLines.push(
@@ -1793,7 +1831,7 @@ function createTriageEngine(options = {}) {
 
     const res = await withOllamaLock(() => requestJson(baseUrl + '/api/chat', {
       method: 'POST',
-      timeoutMs: (Number(o.timeoutSec) || 90) * 1000,
+      timeoutMs: (Number(o.timeoutSec) || 120) * 1000,
       body: {
         model: o.model,
         stream: false,
@@ -1831,8 +1869,20 @@ function createTriageEngine(options = {}) {
 
     const byCandidateId = new Map();
     for (const item of list) {
-      const cid = String(item?.candidate_id || item?.id || '').trim();
-      if (cid) byCandidateId.set(cid, item);
+      const rawCid = String(item?.candidate_id || item?.id || '').trim();
+      const resolvedCid = shortToReal.get(rawCid.toLowerCase()) || null;
+      if (resolvedCid) {
+        byCandidateId.set(resolvedCid, { ...item, candidate_id: resolvedCid });
+      }
+    }
+    if (!byCandidateId.size && list.length === candidates.length) {
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        const item = list[i];
+        if (cand && item && typeof item === 'object') {
+          byCandidateId.set(cand.candidateId, { ...item, candidate_id: cand.candidateId });
+        }
+      }
     }
     if (!byCandidateId.size) {
       const err = new Error('Respons Ollama tidak memuat candidate_id valid');
@@ -1842,29 +1892,66 @@ function createTriageEngine(options = {}) {
     return byCandidateId;
   }
 
-  async function runOllamaMicroBatch(tenant, candidates, existingGroupKeys = []) {
+  async function runOllamaMicroBatch(tenant, candidates, existingGroupKeys = [], chunkErrors = null, depth = 0) {
+    const recordErr = (list, err) => {
+      const msg = err?.message || 'Ollama tidak terjangkau';
+      if (chunkErrors) {
+        for (const c of list) chunkErrors.set(c.candidateId, msg);
+      }
+    };
+
     try {
-      const byCandidateId = await callSingleOllamaBatch(tenant, candidates, existingGroupKeys, { useJsonMode: false });
+      const byCandidateId = await callSingleOllamaBatch(tenant, candidates, existingGroupKeys, { useJsonMode: depth > 0 });
       const missing = candidates.filter((c) => !byCandidateId.has(c.candidateId));
       if (missing.length > 0 && missing.length < candidates.length) {
         try {
-          const recovered = await callSingleOllamaBatch(tenant, missing, existingGroupKeys, { useJsonMode: true });
+          const recovered = await runOllamaMicroBatch(tenant, missing, existingGroupKeys, chunkErrors, depth + 1);
           for (const [k, v] of recovered.entries()) byCandidateId.set(k, v);
         } catch {}
       }
       return byCandidateId;
     } catch (err) {
-      if (!err?.isAiFormatError) throw err;
-      if (candidates.length > 1) {
+      // Single retry on transient error at top level before splitting or failing
+      if (depth === 0 && isTransientOllamaError(err)) {
+        await new Promise((r) => setTimeout(r, 150));
+        try {
+          const retryMap = await callSingleOllamaBatch(tenant, candidates, existingGroupKeys, { useJsonMode: candidates.length === 1 });
+          const missing = candidates.filter((c) => !retryMap.has(c.candidateId));
+          if (missing.length > 0 && missing.length < candidates.length) {
+            const recovered = await runOllamaMicroBatch(tenant, missing, existingGroupKeys, chunkErrors, depth + 1);
+            for (const [k, v] of recovered.entries()) retryMap.set(k, v);
+          }
+          return retryMap;
+        } catch (retryErr) {
+          err = retryErr;
+        }
+      }
+
+      if (candidates.length > 1 && (err?.isAiFormatError || isTransientOllamaError(err))) {
         const mid = Math.ceil(candidates.length / 2);
         const merged = new Map();
-        const left = await callSingleOllamaBatch(tenant, candidates.slice(0, mid), existingGroupKeys, { useJsonMode: true });
-        for (const [k, v] of left.entries()) merged.set(k, v);
-        const right = await callSingleOllamaBatch(tenant, candidates.slice(mid), existingGroupKeys, { useJsonMode: true });
-        for (const [k, v] of right.entries()) merged.set(k, v);
-        return merged;
+        const leftCands = candidates.slice(0, mid);
+        const rightCands = candidates.slice(mid);
+        try {
+          const left = await runOllamaMicroBatch(tenant, leftCands, existingGroupKeys, chunkErrors, depth + 1);
+          for (const [k, v] of left.entries()) merged.set(k, v);
+        } catch (leftErr) {
+          recordErr(leftCands, leftErr);
+        }
+        try {
+          const right = await runOllamaMicroBatch(tenant, rightCands, existingGroupKeys, chunkErrors, depth + 1);
+          for (const [k, v] of right.entries()) merged.set(k, v);
+        } catch (rightErr) {
+          recordErr(rightCands, rightErr);
+        }
+        if (merged.size > 0 || chunkErrors) return merged;
       }
-      return callSingleOllamaBatch(tenant, candidates, existingGroupKeys, { useJsonMode: true });
+
+      if (chunkErrors) {
+        recordErr(candidates, err);
+        return new Map();
+      }
+      throw err;
     }
   }
 
@@ -2098,7 +2185,7 @@ function createTriageEngine(options = {}) {
             });
           }
           try {
-            const partMap = await runOllamaMicroBatch(tenant, chunk, existingGroupKeys);
+            const partMap = await runOllamaMicroBatch(tenant, chunk, existingGroupKeys, chunkErrors, 0);
             for (const [cid, val] of partMap.entries()) aiMap.set(cid, val);
           } catch (err) {
             const msg = err.message || 'Ollama tidak terjangkau';
@@ -2658,7 +2745,7 @@ function createTriageEngine(options = {}) {
     return run;
   }
 
-  async function reanalyzeUnanalyzed(opts = {}) {
+  function reanalyzeUnanalyzed(opts = {}) {
     const source = opts?.source === 'batch24h' ? 'batch24h' : 'queue';
     if (opts?.enableAi === true && config.aiEnabled === false) {
       config.aiEnabled = true;
@@ -2667,102 +2754,135 @@ function createTriageEngine(options = {}) {
       broadcastSse('worker', buildWorkerStatusSnapshot());
     }
     if (config.aiEnabled === false) {
-      throw Object.assign(new Error('AI Ollama masih OFF. Aktifkan AI terlebih dahulu untuk analisis ulang.'), { status: 400 });
+      return Promise.reject(
+        Object.assign(new Error('AI Ollama masih OFF. Aktifkan AI terlebih dahulu untuk analisis ulang.'), { status: 400 }),
+      );
     }
 
-    const listRef = source === 'batch24h' ? batch24h.groups : state.groups;
-    const filterIds = Array.isArray(opts?.groupIds) && opts.groupIds.length
-      ? new Set(opts.groupIds.map((id) => String(id || '').trim()).filter(Boolean))
-      : null;
+    const run = pollLock.then(async () => {
+      const listRef = source === 'batch24h' ? batch24h.groups : state.groups;
+      const filterIds = Array.isArray(opts?.groupIds) && opts.groupIds.length
+        ? new Set(opts.groupIds.map((id) => String(id || '').trim()).filter(Boolean))
+        : null;
 
-    const targetGroups = listRef.filter((g) => g && g.unanalyzed === true && (!filterIds || filterIds.has(g.group_id)));
-    if (!targetGroups.length) {
-      const snap = source === 'batch24h' ? getBatch24hSnapshot() : getQueueSnapshot();
-      return { ok: true, reanalyzedGroups: 0, analyzedAlerts: 0, snapshot: snap };
-    }
-
-    const targetIdSet = new Set(targetGroups.map((g) => g.group_id));
-    const rawWrappers = [];
-    for (const g of targetGroups) {
-      for (const a of g.alerts || []) {
-        if (a && a.alert_id) rawWrappers.push({ alert_id: a.alert_id, raw_wazuh_alert: a.raw_wazuh_alert || {} });
+      const targetGroups = listRef.filter((g) => g && g.unanalyzed === true && (!filterIds || filterIds.has(g.group_id)));
+      if (!targetGroups.length) {
+        const snap = source === 'batch24h' ? getBatch24hSnapshot() : getQueueSnapshot();
+        return { ok: true, reanalyzedGroups: 0, analyzedAlerts: 0, snapshot: snap };
       }
-    }
 
-    if (source === 'batch24h') {
-      batch24h.groups = batch24h.groups.filter((g) => !targetIdSet.has(g.group_id));
-    } else {
-      state.groups = state.groups.filter((g) => !targetIdSet.has(g.group_id));
-    }
+      const targetIdsByTenant = new Map();
+      const rawWrappers = [];
+      for (const g of targetGroups) {
+        const t = String(g.tenant_mapped || 'unassigned');
+        if (!targetIdsByTenant.has(t)) targetIdsByTenant.set(t, new Set());
+        targetIdsByTenant.get(t).add(g.group_id);
+        for (const a of g.alerts || []) {
+          if (a && a.alert_id) rawWrappers.push({ alert_id: a.alert_id, raw_wazuh_alert: a.raw_wazuh_alert || {} });
+        }
+      }
 
-    const { byTenantBuckets } = preGroupByTenant(rawWrappers, { skipSeen: false, mutateExclusions: false });
-    const batchSize = Math.max(1, Math.min(30, Number(config.ollama?.microBatchSize || OLLAMA_MICRO_BATCH_SIZE)));
-    let totalChunks = 0;
-    for (const bucketMap of byTenantBuckets.values()) {
-      if (bucketMap.size > 0) totalChunks += Math.ceil(bucketMap.size / batchSize);
-    }
+      const { byTenantBuckets } = preGroupByTenant(rawWrappers, { skipSeen: false, mutateExclusions: false });
+      const batchSize = Math.max(1, Math.min(30, Number(config.ollama?.microBatchSize || OLLAMA_MICRO_BATCH_SIZE)));
+      let totalChunks = 0;
+      for (const bucketMap of byTenantBuckets.values()) {
+        if (bucketMap.size > 0) totalChunks += Math.ceil(bucketMap.size / batchSize);
+      }
 
-    setLiveWorker({
-      phase: 'analyzing_ai',
-      aiActive: true,
-      processedChunks: 0,
-      totalChunks,
-      phaseMessage: `Menganalisis ulang ${targetGroups.length} grup Unanalyzed dengan AI…`,
+      const startedMs = Date.now();
+      let doneChunksAllTenants = 0;
+      let analyzedSoFar = 0;
+      pollInFlight = true;
+      setLiveWorker({
+        phase: 'analyzing_ai',
+        aiActive: true,
+        analyzedCount: 0,
+        processedChunks: 0,
+        totalChunks,
+        phaseMessage: `Menganalisis ulang ${targetGroups.length} grup Unanalyzed dengan AI…`,
+      });
+
+      try {
+        const { analyzedCount } = await runAiOnTenantBuckets(byTenantBuckets, {
+          getExistingGroupKeys: (tenant) => {
+            const cur = source === 'batch24h' ? batch24h.groups : state.groups;
+            return [...new Set(cur.filter((g) => g.tenant_mapped === tenant && g.group_key).map((g) => g.group_key))].slice(0, 20);
+          },
+          onChunkStart: ({ tenant }) => {
+            setLiveWorker({
+              phase: 'analyzing_ai',
+              aiActive: true,
+              activeTenant: tenant || '',
+              totalChunks,
+              phaseMessage: `Analisis ulang AI batch ${doneChunksAllTenants + 1}/${totalChunks} (${tenant || 'tenant'})…`,
+            });
+          },
+          onChunkProgress: ({ tenant, analyzedInChunk }) => {
+            doneChunksAllTenants++;
+            analyzedSoFar += analyzedInChunk || 0;
+            setLiveWorker({
+              phase: 'analyzing_ai',
+              aiActive: true,
+              activeTenant: tenant || '',
+              processedChunks: doneChunksAllTenants,
+              analyzedCount: analyzedSoFar,
+              totalChunks,
+              phaseMessage: `Analisis ulang AI selesai batch ${doneChunksAllTenants}/${totalChunks} (${tenant || 'tenant'})…`,
+            });
+          },
+          onTenantMerged: ({ tenant, groupPayloads }) => {
+            const oldIds = targetIdsByTenant.get(String(tenant || 'unassigned'));
+            if (source === 'batch24h') {
+              if (oldIds?.size) batch24h.groups = batch24h.groups.filter((g) => !oldIds.has(g.group_id));
+              appendSemanticGroupsToList(batch24h.groups, groupPayloads);
+              saveBatch24h();
+              broadcastSse('batch24h', getBatch24hSnapshot());
+            } else {
+              if (oldIds?.size) state.groups = state.groups.filter((g) => !oldIds.has(g.group_id));
+              appendSemanticGroupsToList(state.groups, groupPayloads);
+              saveState();
+              broadcastSse('state', getQueueSnapshot());
+            }
+          },
+        });
+
+        const durationMs = Date.now() - startedMs;
+        const doneMsg = `Analisis ulang AI selesai (${analyzedCount} alert diproses).`;
+        pollInFlight = false;
+        state.workerStatus.lastAnalyzedCount = analyzedCount;
+        state.workerStatus.lastDurationMs = durationMs;
+        state.workerStatus.phaseMessage = doneMsg;
+        setLiveWorker({
+          phase: 'done',
+          aiActive: false,
+          activeTenant: '',
+          analyzedCount,
+          lastDurationMs: durationMs,
+          phaseMessage: doneMsg,
+        }, false);
+        saveState();
+        broadcastSse('worker', buildWorkerStatusSnapshot());
+        broadcastSse(source === 'batch24h' ? 'batch24h' : 'state', source === 'batch24h' ? getBatch24hSnapshot() : getQueueSnapshot());
+        return {
+          ok: true,
+          reanalyzedGroups: targetGroups.length,
+          analyzedAlerts: analyzedCount,
+          snapshot: source === 'batch24h' ? getBatch24hSnapshot() : getQueueSnapshot(),
+        };
+      } catch (err) {
+        pollInFlight = false;
+        setLiveWorker({ phase: 'error', aiActive: false, activeTenant: '', phaseMessage: `Gagal analisis ulang AI: ${err.message}` });
+        throw err;
+      } finally {
+        pollInFlight = false;
+        if (liveWorker.aiActive || liveWorker.phase === 'analyzing_ai') {
+          setLiveWorker({ phase: 'idle', aiActive: false, activeTenant: '' });
+        }
+      }
     });
 
-    try {
-      const { analyzedCount } = await runAiOnTenantBuckets(byTenantBuckets, {
-        getExistingGroupKeys: (tenant) => {
-          const cur = source === 'batch24h' ? batch24h.groups : state.groups;
-          return [...new Set(cur.filter((g) => g.tenant_mapped === tenant && g.group_key).map((g) => g.group_key))].slice(0, 20);
-        },
-        onChunkStart: ({ tenant, chunkIndex }) => {
-          setLiveWorker({
-            phase: 'analyzing_ai',
-            aiActive: true,
-            activeTenant: tenant || '',
-            totalChunks,
-            phaseMessage: `Analisis ulang AI batch ${chunkIndex}/${totalChunks} (${tenant || 'tenant'})…`,
-          });
-        },
-        onChunkProgress: ({ tenant, processedChunks }) => {
-          setLiveWorker({
-            phase: 'analyzing_ai',
-            aiActive: true,
-            activeTenant: tenant || '',
-            processedChunks,
-            totalChunks,
-          });
-        },
-        onTenantMerged: ({ groupPayloads }) => {
-          const cur = source === 'batch24h' ? batch24h.groups : state.groups;
-          appendSemanticGroupsToList(cur, groupPayloads);
-        },
-      });
-
-      if (source === 'batch24h') {
-        saveBatch24h();
-        broadcastSse('batch24h', getBatch24hSnapshot());
-      } else {
-        saveState();
-        broadcastSse('state', getQueueSnapshot());
-      }
-      setLiveWorker({
-        phase: 'done',
-        aiActive: false,
-        activeTenant: '',
-        phaseMessage: `Analisis ulang AI selesai (${analyzedCount} alert diproses).`,
-      });
-      return {
-        ok: true,
-        reanalyzedGroups: targetGroups.length,
-        analyzedAlerts: analyzedCount,
-        snapshot: source === 'batch24h' ? getBatch24hSnapshot() : getQueueSnapshot(),
-      };
-    } catch (err) {
-      setLiveWorker({ phase: 'error', aiActive: false, activeTenant: '', phaseMessage: `Gagal analisis ulang AI: ${err.message}` });
-      throw err;
-    }
+    pollLock = run.then(() => {}, () => {});
+    return run;
   }
 
   function applyScheduler() {
@@ -2774,7 +2894,7 @@ function createTriageEngine(options = {}) {
       const intervalMs = Math.max(1, Number(config.wazuh.pollIntervalMin || 3)) * 60 * 1000;
       liveWorker.nextPollAt = new Date(Date.now() + intervalMs).toISOString();
       pollTimer = setInterval(() => {
-        if (!config.workerEnabled) return;
+        if (!config.workerEnabled || pollInFlight) return;
         pollOnce().catch(() => {});
       }, intervalMs);
       if (typeof pollTimer.unref === 'function') pollTimer.unref();
