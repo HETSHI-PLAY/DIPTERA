@@ -72,6 +72,15 @@ function summarizeCardAlert(card: QueueCard, alertKey: string): string {
   return raw.slice(0, 72) + (raw.length > 72 ? '…' : '');
 }
 
+function fmtDuration(ms?: number | null): string {
+  if (ms == null || !Number.isFinite(ms) || ms < 0) return '';
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}d`;
+  const m = Math.floor(totalSec / 60);
+  const s = totalSec % 60;
+  return s ? `${m}m ${s}d` : `${m}m`;
+}
+
 export function QueueView() {
   const {
     activeWorkspace,
@@ -80,6 +89,7 @@ export function QueueView() {
     createCard,
     updateCard,
     removeCard,
+    clearWorkspaceCards,
     recomputeTicketsFor,
     serverOnline,
     currentUser,
@@ -93,7 +103,7 @@ export function QueueView() {
   const abortMapRef = useRef<Map<string, AbortController>>(new Map());
   const recheckedOnBootRef = useRef(false);
   const [submitAllRunning, setSubmitAllRunning] = useState(false);
-  const [expandedResults, setExpandedResults] = useState<Set<string>>(() => new Set());
+  const [expandedFormsWhenDone, setExpandedFormsWhenDone] = useState<Set<string>>(() => new Set());
 
   const tkKey = w.settings.fields.find((f) => f.role === 'ticket')?.key || 'field-0';
   const tnKey = w.settings.fields.find((f) => f.role === 'tenant')?.key || 'field-1';
@@ -543,15 +553,100 @@ export function QueueView() {
     });
   }
 
+  function toggleCardCollapse(cardId: string) {
+    updateCard(activeWorkspace, cardId, (c) => ({ ...c, collapsed: !c.collapsed }));
+  }
+
+  function toggleFormWhenDone(cardId: string) {
+    setExpandedFormsWhenDone((prev) => {
+      const next = new Set(prev);
+      if (next.has(cardId)) next.delete(cardId);
+      else next.add(cardId);
+      return next;
+    });
+  }
+
+  function toggleAllCards() {
+    const shouldCollapse = w.cards.some((c) => !c.collapsed);
+    updateWorkspace(activeWorkspace, (prev) => ({
+      ...prev,
+      cards: prev.cards.map((c) => ({ ...c, collapsed: shouldCollapse })),
+    }));
+  }
+
+  function clearDoneCards() {
+    const done = w.cards.filter((c) => c.status === 'done').length;
+    if (!done) return;
+    const remaining = w.cards.filter((c) => c.status !== 'done');
+    if (remaining.length === 0) {
+      clearWorkspaceCards(activeWorkspace);
+    } else {
+      updateWorkspace(activeWorkspace, (prev) => ({
+        ...prev,
+        cards: recomputeTicketsFor(
+          activeWorkspace,
+          prev.cards.filter((c) => c.status !== 'done'),
+          prev.counters,
+        ),
+      }));
+    }
+    toast({ type: 'info', title: `${done} kartu selesai dibersihkan` });
+  }
+
+  function duplicateCard(card: QueueCard) {
+    createCard({
+      mode: card.mode,
+      values: {
+        ...card.values,
+        [tkKey]: '',
+        ...(activeWorkspace === 'soc' ? { [cidKey]: '' } : {}),
+      },
+      ws: activeWorkspace,
+    });
+    toast({ type: 'info', title: 'Kartu diduplikasi ke antrean' });
+  }
+
   const runningCount = w.cards.filter((c) => c.status === 'running').length;
   const doneCount = w.cards.filter((c) => c.status === 'done').length;
+  const pendingCount = w.cards.filter((c) => c.status === 'idle').length;
+  const errorCount = w.cards.filter((c) => c.status === 'error').length;
+  const eligibleCount = pendingCount + errorCount;
+  const anyExpanded = w.cards.some((c) => !c.collapsed);
 
   return (
     <section id="view-queue" role="tabpanel" aria-labelledby="tab-queue">
       <VStack gap={4}>
+        {/* Queue Status KPI Strip */}
+        <div className="dip-grid-kpi" id="stats" aria-label="Ringkasan status antrian">
+          <Card padding={3}>
+            <VStack gap={0.5}>
+              <Text type="supporting" color="secondary">Selesai</Text>
+              <Text className="dip-kpi-val">{String(doneCount)}</Text>
+            </VStack>
+          </Card>
+          <Card padding={3}>
+            <VStack gap={0.5}>
+              <Text type="supporting" color="secondary">Proses</Text>
+              <Text className="dip-kpi-val" color="accent">{String(runningCount)}</Text>
+            </VStack>
+          </Card>
+          <Card padding={3}>
+            <VStack gap={0.5}>
+              <Text type="supporting" color="secondary">Antre</Text>
+              <Text className="dip-kpi-val">{String(pendingCount)}</Text>
+            </VStack>
+          </Card>
+          <Card padding={3}>
+            <VStack gap={0.5}>
+              <Text type="supporting" color="secondary">Gagal</Text>
+              <Text className="dip-kpi-val" color={errorCount > 0 ? 'primary' : 'secondary'}>{String(errorCount)}</Text>
+            </VStack>
+          </Card>
+        </div>
+
         {/* Header & Primary Queue Toolbar */}
         <div className="dip-triage-toolbar">
-          <HStack gap={3} vAlign="center" wrap="wrap">
+          <HStack gap={2} vAlign="center" wrap="wrap">
             <Heading level={2}>{activeWorkspace === 'asoc' ? (w.activeMode === 'repeating' ? 'Repeating' : 'Reporting') : 'Charlie Reporter'}</Heading>
             {activeWorkspace === 'asoc' ? (
               <SegmentedControl
@@ -565,8 +660,10 @@ export function QueueView() {
               </SegmentedControl>
             ) : null}
             <Badge variant="neutral" label={`${w.cards.length} kartu`} />
-            {runningCount > 0 ? <Badge variant="info" label={`${runningCount} berjalan`} /> : null}
+            <Badge variant="neutral" label={`${pendingCount} antre`} />
+            {runningCount > 0 ? <Badge variant="info" label={`${runningCount} proses`} /> : null}
             {doneCount > 0 ? <Badge variant="success" label={`${doneCount} selesai`} /> : null}
+            {errorCount > 0 ? <Badge variant="error" label={`${errorCount} gagal`} /> : null}
           </HStack>
 
           <HStack gap={2} wrap="wrap">
@@ -574,10 +671,33 @@ export function QueueView() {
             <Button
               size="sm"
               variant="primary"
-              label={submitAllRunning ? 'Mengirim Semua…' : 'Kirim Semua'}
+              label={
+                submitAllRunning
+                  ? 'Mengirim Semua…'
+                  : (activeWorkspace === 'asoc' && w.activeMode === 'repeating'
+                    ? `Jalankan Repeat (${eligibleCount})`
+                    : `Kirim Semua (${eligibleCount})`)
+              }
               isLoading={submitAllRunning}
+              isDisabled={submitAllRunning || runningCount > 0 || eligibleCount === 0}
               onClick={submitAll}
             />
+            <Button
+              id="btn-toggle-all"
+              size="sm"
+              variant="ghost"
+              label={anyExpanded ? 'Tutup semua' : 'Buka semua'}
+              onClick={toggleAllCards}
+            />
+            {doneCount > 0 ? (
+              <Button
+                id="btn-clear-done"
+                size="sm"
+                variant="ghost"
+                label={`Hapus selesai (${doneCount})`}
+                onClick={clearDoneCards}
+              />
+            ) : null}
             {runningCount > 0 ? (
               <Button size="sm" variant="destructive" label="Batalkan Berjalan" onClick={cancelAll} />
             ) : null}
@@ -617,20 +737,44 @@ export function QueueView() {
             const cidVal = card.irisCaseId || card.values[cidKey] || '';
             const cidSpec = needsManualCaseId(card, activeWorkspace);
             const caseHref = cidVal ? irisCaseLink(cidVal, w.settings.irisBaseUrl) : null;
-            const isResultOpen = expandedResults.has(card.id) || card.status === 'done';
+            const isDoneWithResult = card.status === 'done' && Boolean(card.result);
+            const showForm = !isDoneWithResult || expandedFormsWhenDone.has(card.id);
+            const dur = fmtDuration(card.elapsedMs);
+            const summaryText = card.result?.caseName || summarizeCardAlert(card, alertKey);
 
             return (
               <Card key={card.id} padding={4} className="diptera-card-item">
-                <VStack gap={3}>
-                  {/* Card Head */}
+                <VStack gap={card.collapsed ? 0 : 3}>
+                  {/* Collapsible Card Head */}
                   <HStack hAlign="between" vAlign="center" gap={2} wrap="wrap">
-                    <HStack gap={2} vAlign="center" wrap="wrap">
+                    <button
+                      type="button"
+                      className="dip-card-head-toggle"
+                      aria-expanded={!card.collapsed}
+                      onClick={() => toggleCardCollapse(card.id)}
+                    >
+                      <svg
+                        className={`dip-chev${card.collapsed ? ' is-collapsed' : ''}`}
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth={2}
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                        aria-hidden="true"
+                      >
+                        <path d="M6 9l6 6 6-6" />
+                      </svg>
                       <Badge variant="neutral" label={`#${idx + 1}`} />
                       {activeWorkspace === 'asoc' ? (
                         <Badge variant={card.mode === 'repeating' ? 'purple' : 'cyan'} label={card.mode} />
                       ) : null}
                       {tenantName ? <Badge variant="teal" label={tenantName} /> : null}
                       {ticketVal ? <Badge variant="blue" label={`Tiket ${ticketVal}`} /> : null}
+                      <span className="dip-card-summary" title={summaryText}>{summaryText}</span>
+                    </button>
+
+                    <HStack gap={1.5} vAlign="center" wrap="wrap">
                       {cidVal ? (
                         caseHref ? (
                           <a href={caseHref} target="_blank" rel="noopener noreferrer" className="mono" style={{ fontWeight: 600, color: 'var(--dip-accent-text)' }}>
@@ -640,6 +784,7 @@ export function QueueView() {
                           <Badge variant="info" label={formatCaseIdBadge(cidVal)} />
                         )
                       ) : null}
+                      {card.result?.severity ? <Badge variant="warning" label={card.result.severity} /> : null}
                       <Badge
                         variant={
                           card.status === 'done'
@@ -650,16 +795,18 @@ export function QueueView() {
                                 ? 'warning'
                                 : 'neutral'
                         }
-                        label={card.status === 'running' ? (card.nsStatus || 'Memproses…') : card.status.toUpperCase()}
+                        label={
+                          card.status === 'running'
+                            ? (card.nsStatus || 'Memproses…')
+                            : (card.status === 'done' && dur ? `SELESAI · ${dur}` : card.status.toUpperCase())
+                        }
                       />
-                    </HStack>
-
-                    <HStack gap={1.5}>
                       <Button
                         size="sm"
                         variant="ghost"
-                        label={card.collapsed ? 'Buka Form' : 'Lipat'}
-                        onClick={() => updateCard(activeWorkspace, card.id, (c) => ({ ...c, collapsed: !c.collapsed }))}
+                        label={card.collapsed ? 'Buka' : 'Tutup'}
+                        aria-expanded={!card.collapsed}
+                        onClick={() => toggleCardCollapse(card.id)}
                       />
                       <Button
                         size="sm"
@@ -671,168 +818,197 @@ export function QueueView() {
                     </HStack>
                   </HStack>
 
-                  {card.collapsed ? (
-                    <Text type="supporting" color="secondary">
-                      {summarizeCardAlert(card, alertKey)}
-                    </Text>
-                  ) : (
-                    <div
-                      className="dip-grid-2"
-                      onKeyDown={(e) => {
-                        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
-                          e.preventDefault();
-                          submitCard(card, activeWorkspace);
-                        }
-                      }}
-                    >
-                      {w.settings.fields.map((field) => {
-                        if (field.role === 'caseId' && !cidSpec.showInput) {
-                          return (
-                            <div key={field.key}>
-                              <Text type="supporting" color="secondary">{field.label}</Text>
-                              <Text type="supporting">Otomatis dari IRIS (Mode Auto-IRIS)</Text>
-                            </div>
-                          );
-                        }
-                        if (field.type === 'select') {
-                          return (
-                            <label key={field.key}>
-                              <Text type="supporting" color="secondary">{field.label}</Text>
-                              <select
-                                className="dip-native-select"
-                                style={{ width: '100%' }}
-                                value={card.values[field.key] || ''}
-                                onChange={(e) => updateFieldVal(card, field.key, field.role, e.target.value)}
-                              >
-                                <option value="">— Pilih tenant —</option>
-                                {(field.options || []).map((opt) => (
-                                  <option key={opt} value={opt}>{opt}</option>
-                                ))}
-                              </select>
-                            </label>
-                          );
-                        }
-                        if (field.type === 'textarea') {
-                          return (
-                            <label key={field.key} style={{ gridColumn: '1 / -1' }}>
-                              <HStack hAlign="between" vAlign="center" style={{ marginBottom: 4 }}>
-                                <Text type="supporting" color="secondary">{field.label}</Text>
-                                <input
-                                  type="file"
-                                  accept=".json,.ndjson,.txt,.log"
-                                  aria-label="Muat file JSON alert"
-                                  onChange={async (e) => {
-                                    const file = e.target.files?.[0];
-                                    if (!file) return;
-                                    const text = await file.text();
-                                    updateFieldVal(card, field.key, field.role, text);
-                                  }}
-                                />
-                              </HStack>
-                              <textarea
-                                className="dip-native-textarea mono"
-                                rows={6}
-                                value={card.values[field.key] || ''}
-                                placeholder={field.placeholder}
-                                required={Boolean(field.required)}
-                                onChange={(e) => updateFieldVal(card, field.key, field.role, e.target.value)}
-                              />
-                            </label>
-                          );
-                        }
-                        return (
-                          <label key={field.key}>
-                            <Text type="supporting" color="secondary">{field.label}</Text>
-                            <input
-                              type="text"
-                              className="dip-native-input mono"
-                              value={card.values[field.key] || ''}
-                              placeholder={field.placeholder}
-                              required={field.role === 'caseId' ? cidSpec.required : Boolean(field.required)}
-                              onChange={(e) => updateFieldVal(card, field.key, field.role, e.target.value)}
+                  {/* Collapsible Card Body (Form + Actions + Error + Result Markdown) */}
+                  {!card.collapsed ? (
+                    <VStack gap={3}>
+                      {showForm ? (
+                        <>
+                          <div
+                            className="dip-grid-2"
+                            onKeyDown={(e) => {
+                              if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+                                e.preventDefault();
+                                submitCard(card, activeWorkspace);
+                              }
+                            }}
+                          >
+                            {w.settings.fields.map((field) => {
+                              if (field.role === 'caseId' && !cidSpec.showInput) {
+                                return (
+                                  <div key={field.key}>
+                                    <Text type="supporting" color="secondary">{field.label}</Text>
+                                    <Text type="supporting">Otomatis dari IRIS (Mode Auto-IRIS)</Text>
+                                  </div>
+                                );
+                              }
+                              if (field.type === 'select') {
+                                return (
+                                  <label key={field.key}>
+                                    <Text type="supporting" color="secondary">{field.label}</Text>
+                                    <select
+                                      className="dip-native-select"
+                                      style={{ width: '100%' }}
+                                      value={card.values[field.key] || ''}
+                                      onChange={(e) => updateFieldVal(card, field.key, field.role, e.target.value)}
+                                    >
+                                      <option value="">— Pilih tenant —</option>
+                                      {(field.options || []).map((opt) => (
+                                        <option key={opt} value={opt}>{opt}</option>
+                                      ))}
+                                    </select>
+                                  </label>
+                                );
+                              }
+                              if (field.type === 'textarea') {
+                                return (
+                                  <label key={field.key} style={{ gridColumn: '1 / -1' }}>
+                                    <HStack hAlign="between" vAlign="center" style={{ marginBottom: 4 }}>
+                                      <Text type="supporting" color="secondary">{field.label}</Text>
+                                      <input
+                                        type="file"
+                                        accept=".json,.ndjson,.txt,.log"
+                                        aria-label="Muat file JSON alert"
+                                        onChange={async (e) => {
+                                          const file = e.target.files?.[0];
+                                          if (!file) return;
+                                          const text = await file.text();
+                                          updateFieldVal(card, field.key, field.role, text);
+                                        }}
+                                      />
+                                    </HStack>
+                                    <textarea
+                                      className="dip-native-textarea mono"
+                                      rows={6}
+                                      value={card.values[field.key] || ''}
+                                      placeholder={field.placeholder}
+                                      required={Boolean(field.required)}
+                                      onChange={(e) => updateFieldVal(card, field.key, field.role, e.target.value)}
+                                    />
+                                  </label>
+                                );
+                              }
+                              return (
+                                <label key={field.key}>
+                                  <Text type="supporting" color="secondary">{field.label}</Text>
+                                  <input
+                                    type="text"
+                                    className="dip-native-input mono"
+                                    value={card.values[field.key] || ''}
+                                    placeholder={field.placeholder}
+                                    required={field.role === 'caseId' ? cidSpec.required : Boolean(field.required)}
+                                    onChange={(e) => updateFieldVal(card, field.key, field.role, e.target.value)}
+                                  />
+                                </label>
+                              );
+                            })}
+                          </div>
+
+                          {/* Form Actions */}
+                          <HStack gap={2} vAlign="center" wrap="wrap">
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              label={card.busy
+                                ? 'Mengirim ke n8n…'
+                                : (card.status === 'error' ? 'Coba Lagi' : (card.mode === 'repeating' ? 'Jalankan Repeat' : 'Kirim ke n8n'))}
+                              isLoading={card.busy}
+                              onClick={() => submitCard(card, activeWorkspace)}
                             />
-                          </label>
-                        );
-                      })}
-                    </div>
-                  )}
-
-                  {/* Actions */}
-                  <HStack gap={2} vAlign="center" wrap="wrap">
-                    <Button
-                      size="sm"
-                      variant="primary"
-                      label={card.busy ? 'Mengirim ke n8n…' : 'Kirim ke n8n'}
-                      isLoading={card.busy}
-                      onClick={() => submitCard(card, activeWorkspace)}
-                    />
-                    {card.busy ? (
-                      <Button
-                        size="sm"
-                        variant="destructive"
-                        label="Batalkan"
-                        onClick={() => abortMapRef.current.get(card.id)?.abort()}
-                      />
-                    ) : null}
-                    {!card.busy && (card.waitingUrl || card.historyId) ? (
-                      <Button
-                        size="sm"
-                        variant="ghost"
-                        label="Periksa Hasil Lagi"
-                        onClick={() => recheckCard(card, activeWorkspace)}
-                      />
-                    ) : null}
-                    {card.busy ? (
-                      <HStack gap={1.5} vAlign="center">
-                        <Spinner size="sm" />
-                        <Text type="supporting" color="secondary">{card.nsStatus || 'Menunggu n8n…'}</Text>
-                      </HStack>
-                    ) : null}
-                  </HStack>
-
-                  {/* Error Banner */}
-                  {card.status === 'error' && card.errorMsg ? (
-                    <Banner status="error" title={card.errorMsg} description={card.errorHint || undefined}>
-                      {card.errorDetail ? <pre className="dip-pre">{card.errorDetail}</pre> : null}
-                    </Banner>
-                  ) : null}
-
-                  {/* Result Markdown */}
-                  {card.status === 'done' && card.result && isResultOpen ? (
-                    <Card padding={3} variant="muted">
-                      <VStack gap={2}>
-                        <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
-                          <VStack gap={0.5}>
-                            <Text weight="semibold">{card.result.caseName || 'Laporan Siap'}</Text>
-                            <HStack gap={1.5} wrap="wrap">
-                              {card.result.severity ? <Badge variant="warning" label={card.result.severity} /> : null}
-                              {card.result.classification ? <Badge variant="neutral" label={card.result.classification} /> : null}
-                              {card.result.awaitingApproval ? <Badge variant="info" label="Menunggu Approval" /> : null}
-                            </HStack>
-                          </VStack>
-                          <HStack gap={1.5}>
-                            {card.result.markdown ? <CopyButton text={card.result.markdown} label="Salin Markdown" /> : null}
                             <Button
                               size="sm"
                               variant="ghost"
-                              label="Tutup Preview"
-                              onClick={() => {
-                                setExpandedResults((prev) => {
-                                  const next = new Set(prev);
-                                  next.delete(card.id);
-                                  return next;
-                                });
-                              }}
+                              label="Duplikat"
+                              isDisabled={card.busy}
+                              onClick={() => duplicateCard(card)}
                             />
+                            {card.busy ? (
+                              <Button
+                                size="sm"
+                                variant="destructive"
+                                label="Batalkan"
+                                onClick={() => abortMapRef.current.get(card.id)?.abort()}
+                              />
+                            ) : null}
+                            {!card.busy && (card.waitingUrl || card.historyId) ? (
+                              <Button
+                                size="sm"
+                                variant="ghost"
+                                label="Periksa Hasil Lagi"
+                                onClick={() => recheckCard(card, activeWorkspace)}
+                              />
+                            ) : null}
+                            {card.busy ? (
+                              <HStack gap={1.5} vAlign="center">
+                                <Spinner size="sm" />
+                                <Text type="supporting" color="secondary">{card.nsStatus || 'Menunggu n8n…'}</Text>
+                              </HStack>
+                            ) : null}
                           </HStack>
-                        </HStack>
-                        {card.result.markdown ? (
-                          <MarkdownView markdown={card.result.markdown} />
-                        ) : (
-                          <Text type="supporting" color="secondary">Eksekusi selesai tanpa output Markdown.</Text>
-                        )}
-                      </VStack>
-                    </Card>
+                        </>
+                      ) : null}
+
+                      {/* Error Banner */}
+                      {card.status === 'error' && card.errorMsg ? (
+                        <Banner status="error" title={card.errorMsg} description={card.errorHint || undefined}>
+                          {card.errorDetail ? <pre className="dip-pre">{card.errorDetail}</pre> : null}
+                        </Banner>
+                      ) : null}
+
+                      {/* Result Markdown */}
+                      {isDoneWithResult && card.result ? (
+                        <Card padding={3} variant="muted">
+                          <VStack gap={2}>
+                            <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                              <VStack gap={0.5}>
+                                <Text weight="semibold">{card.result.caseName || 'Laporan Siap'}</Text>
+                                <HStack gap={1.5} wrap="wrap">
+                                  {card.result.severity ? <Badge variant="warning" label={card.result.severity} /> : null}
+                                  {card.result.classification ? <Badge variant="neutral" label={card.result.classification} /> : null}
+                                  {card.result.awaitingApproval ? <Badge variant="info" label="Menunggu Approval" /> : null}
+                                </HStack>
+                              </VStack>
+                              <HStack gap={1.5} wrap="wrap">
+                                {card.result.markdown ? <CopyButton text={card.result.markdown} label="Salin Markdown" /> : null}
+                                {card.result.caseName ? <CopyButton text={card.result.caseName} label="Salin Case Name" /> : null}
+                                {activeWorkspace === 'asoc' ? (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    label="Ulangi (Repeat)"
+                                    onClick={() => createCard({
+                                      mode: 'repeating',
+                                      values: {
+                                        [tnKey]: tenantName,
+                                        [tkKey]: ticketVal,
+                                        [cidKey]: cidVal,
+                                      },
+                                      ws: activeWorkspace,
+                                    })}
+                                  />
+                                ) : null}
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  label={showForm ? 'Sembunyikan Form' : 'Lihat Form'}
+                                  onClick={() => toggleFormWhenDone(card.id)}
+                                />
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  label="Tutup Kartu"
+                                  onClick={() => toggleCardCollapse(card.id)}
+                                />
+                              </HStack>
+                            </HStack>
+                            {card.result.markdown ? (
+                              <MarkdownView markdown={card.result.markdown} />
+                            ) : (
+                              <Text type="supporting" color="secondary">Eksekusi selesai tanpa output Markdown.</Text>
+                            )}
+                          </VStack>
+                        </Card>
+                      ) : null}
+                    </VStack>
                   ) : null}
                 </VStack>
               </Card>
