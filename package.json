@@ -5,6 +5,10 @@
   "description": "Diptera ASOC — Multi-form SOC intake untuk Alpha Reporter (n8n) dengan Auto-IRIS Case ID, shared counter/riwayat, dan mode Reporting/Repeating.",
   "main": "src/server.js",
   "scripts": {
+    "astryx": "node node_modules/@astryxdesign/cli/clients/cli/bin/astryx.mjs",
+    "build": "vite build",
+    "typecheck": "tsc --noEmit",
+    "dev:web": "vite",
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "hash-credential": "node src/middleware/auth.js",
@@ -12,5 +16,18 @@
   },
   "dependencies": {
     "pg": "^8.23.1"
+  },
+  "devDependencies": {
+    "@astryxdesign/cli": "0.7.17",
+    "@astryxdesign/core": "^0.7.17",
+    "@astryxdesign/theme-neutral": "^0.7.17",
+    "@stylexjs/stylex": "^0.19.2",
+    "@types/react": "^19.3.3",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typescript": "^7.0.2",
+    "vite": "^8.4.0"
   }
 }

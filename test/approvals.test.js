@@ -440,26 +440,21 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     const rejSecOk = await req(secPort, 'POST', '/api/rejections', { caseName: 'Auth Rejection' }, { 'X-Diptera-Secret': 'super-secret-token' });
     assert.equal(rejSecOk.status, 201);
 
-    // 7. UI assets contain Approval menu, Global Rejection Banner, and handlers
+    // 7. Built React + Astryx UI assets contain Approval menu, Global Rejection Banner, and handlers
     const htmlRes = await req(port, 'GET', '/');
     assert.equal(htmlRes.status, 200);
-    assert.ok(htmlRes.text.includes('id="tab-approvals"'));
-    assert.ok(htmlRes.text.includes('id="view-approvals"'));
-    assert.ok(htmlRes.text.includes('id="approvals-list"'));
-    assert.ok(htmlRes.text.includes('id="rejection-banner"'));
-
-    const jsRes = await req(port, 'GET', '/js/app.js');
-    assert.equal(jsRes.status, 200);
-    assert.ok(jsRes.text.includes('submitApprovalDecision'));
-    assert.ok(jsRes.text.includes('renderApprovalsList'));
-    assert.ok(jsRes.text.includes('renderRejectionBanner'));
-    assert.ok(jsRes.text.includes('completeRejection'));
-    assert.ok(jsRes.text.includes('markApprovalRevised'));
-
-    const cssRes = await req(port, 'GET', '/css/styles.css');
-    assert.equal(cssRes.status, 200);
-    assert.ok(cssRes.text.includes('.approval-card'));
-    assert.ok(cssRes.text.includes('.rejection-banner'));
+    const jsAssets = [...htmlRes.text.matchAll(/\/assets\/[a-zA-Z0-9._-]+\.js/g)].map((m) => m[0]);
+    const cssAssets = [...htmlRes.text.matchAll(/\/assets\/[a-zA-Z0-9._-]+\.css/g)].map((m) => m[0]);
+    assert.ok(jsAssets.length >= 1 && cssAssets.length >= 1);
+    const jsText = (await Promise.all(jsAssets.map((p) => req(port, 'GET', p)))).map((r) => r.text).join('\n');
+    const cssText = (await Promise.all(cssAssets.map((p) => req(port, 'GET', p)))).map((r) => r.text).join('\n');
+    assert.ok(jsText.includes('tab-approvals'));
+    assert.ok(jsText.includes('view-approvals'));
+    assert.ok(jsText.includes('approvals-list'));
+    assert.ok(jsText.includes('rejection-banner'));
+    assert.ok(jsText.includes('/decide'));
+    assert.ok(jsText.includes('/complete'));
+    assert.ok(cssText.includes('dip-shell'));
 
     // 8. Validate Alpha Reporter v2 (1).json structure and IF expressions (if present locally)
     const wfPath = path.join(__dirname, '..', 'workflows', 'Alpha Reporter v2 (1).json');

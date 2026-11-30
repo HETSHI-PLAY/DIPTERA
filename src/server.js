@@ -80,9 +80,15 @@ const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
+  '.png': 'image/png',
+  '.webp': 'image/webp',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
 };
 
 function normalizeWorkspace(val, fallback = 'asoc') {
@@ -2997,7 +3003,30 @@ function createServer(options = {}) {
       return send(res, method, 200, MIME['.js'], configScript(store, env));
     }
 
-    const rel = APP_FILES[pathname];
+    if (pathname.startsWith('/assets/')) {
+      const assetName = pathname.slice('/assets/'.length);
+      if (/^[a-zA-Z0-9._-]+$/.test(assetName)) {
+        const assetPath = path.join(ROOT, 'dist', 'assets', assetName);
+        if (fs.existsSync(assetPath)) {
+          fs.readFile(assetPath, (err, buf) => {
+            if (err) {
+              return send(res, method, 500, 'text/plain; charset=utf-8', 'Gagal membaca asset\n');
+            }
+            send(res, method, 200, MIME[path.extname(assetPath).toLowerCase()] || 'application/octet-stream', buf);
+          });
+          return;
+        }
+      }
+      return send(
+        res,
+        method,
+        404,
+        'text/plain; charset=utf-8',
+        '404 — asset tidak ditemukan.\n',
+      );
+    }
+
+    let rel = APP_FILES[pathname];
     if (!rel) {
       return send(
         res,
@@ -3006,6 +3035,11 @@ function createServer(options = {}) {
         'text/plain; charset=utf-8',
         '404 — hanya file aplikasi yang dilayani. Buka / untuk halaman utama.\n',
       );
+    }
+
+    if (pathname === '/' || pathname === '/index.html') {
+      const distIndex = path.join(ROOT, 'dist', 'index.html');
+      if (fs.existsSync(distIndex)) rel = 'dist/index.html';
     }
 
     const full = path.join(ROOT, rel);
