@@ -416,6 +416,9 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(staleDecide.status, 502);
     assert.equal(staleDecide.json.expiredHint, true);
     assert.equal(staleDecide.json.n8nStatus, 404);
+    assert.ok(staleDecide.json.error.includes('HTTP 404'));
+    assert.ok(staleDecide.json.error.includes('/webhook-waiting/exec-gone-505'));
+    assert.ok(staleDecide.json.error.includes('Execution not found'));
 
     const markExp = await req(port, 'PATCH', `/api/approvals/${staleId}`, { status: 'expired' });
     assert.equal(markExp.status, 200);

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Card } from '@astryxdesign/core/Card';
 import { Button } from '@astryxdesign/core/Button';
 import { Badge } from '@astryxdesign/core/Badge';
+import { Banner } from '@astryxdesign/core/Banner';
 import { TabList, Tab } from '@astryxdesign/core/TabList';
 import { Heading } from '@astryxdesign/core/Heading';
 import { Text } from '@astryxdesign/core/Text';
@@ -117,8 +118,23 @@ export function ApprovalsView() {
       fetchSharedState(true);
     } catch (err: any) {
       toast({ type: 'error', title: `Gagal mengirim keputusan: ${err.message}` });
+      await fetchApprovals(true);
     } finally {
       setBusyId(null);
+    }
+  }
+
+  async function markExpired(id: string) {
+    try {
+      await apiFetch(`/api/approvals/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ status: 'expired' }),
+      });
+      toast({ type: 'info', title: 'Approval ditandai kedaluwarsa' });
+      await fetchApprovals(true);
+      fetchSharedState(true);
+    } catch (err: any) {
+      toast({ type: 'error', title: `Gagal memperbarui approval: ${err.message}` });
     }
   }
 
@@ -299,6 +315,17 @@ export function ApprovalsView() {
                         <Text type="supporting" color="secondary">Catatan: {item.reason} {item.decidedBy ? `(${item.decidedBy})` : ''}</Text>
                       ) : null}
 
+                      {item.lastError && item.status === 'pending' ? (
+                        <VStack gap={1}>
+                          <Banner status="error" title={item.lastError} />
+                          {item.resumeUrl ? (
+                            <Text type="supporting" color="secondary" className="mono">
+                              Resume URL tersimpan: {item.resumeUrl}
+                            </Text>
+                          ) : null}
+                        </VStack>
+                      ) : null}
+
                       {item.status === 'pending' ? (
                         <VStack gap={2}>
                           {isOwn ? (
@@ -350,6 +377,14 @@ export function ApprovalsView() {
                           />
                         ) : null}
                         {item.markdown ? <CopyButton text={item.markdown} label="Salin Markdown" /> : null}
+                        {item.status === 'pending' && [404, 409, 410].includes(Number(item.resumeHttpStatus)) ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            label="Tandai Kedaluwarsa"
+                            onClick={() => markExpired(item.id)}
+                          />
+                        ) : null}
                         <Button size="sm" variant="ghost" label="Hapus" onClick={() => deleteItem(item.id)} />
                       </HStack>
 

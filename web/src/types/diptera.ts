@@ -151,6 +151,11 @@ export interface ApprovalItem {
   deadlineAt?: string | null;
   expiresAt?: string | null;
   decidedAt?: string | null;
+  resumeUrl?: string | null;
+  resumeMethod?: string | null;
+  resumeHttpStatus?: number | null;
+  resumeResponse?: string | null;
+  lastError?: string | null;
   requestPayload?: unknown;
 }
 

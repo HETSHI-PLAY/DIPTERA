@@ -275,6 +275,21 @@ function sendWebhookResume({ url, method = 'POST', payload = {}, timeoutMs = DEF
   });
 }
 
+function summarizeWebhookErrorBody(rawBody) {
+  const raw = String(rawBody || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const parts = [parsed.message, parsed.hint, parsed.error]
+        .map((v) => (v == null ? '' : String(v).trim()))
+        .filter(Boolean);
+      if (parts.length) return parts.join(' — ').slice(0, 240);
+    }
+  } catch {}
+  return raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
 function checkApprovalSecret(req, secret, secretHash = '') {
   if (!secret && !secretHash) return true;
   const provided = String(req.headers['x-diptera-secret'] || '').trim();
@@ -2003,9 +2018,11 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       }
 
       const n8nStatus = resp?.statusCode ?? null;
+      const bodyDetail = resp?.body ? summarizeWebhookErrorBody(resp.body) : '';
+      const methodLabel = String(rec.resumeMethod || 'POST').toUpperCase();
       const errMsg = netErr
-        ? netErr.message
-        : `Webhook n8n membalas HTTP ${n8nStatus}`;
+        ? `${netErr.message} (${methodLabel} ${prep.targetUrl})`
+        : `Webhook n8n membalas HTTP ${n8nStatus} (${methodLabel} ${prep.targetUrl})${bodyDetail ? ' — ' + bodyDetail : ''}`;
       const expiredHint = [404, 409, 410].includes(n8nStatus);
 
       const updatedRecord = await withLock(() => {
@@ -2027,6 +2044,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           error: errMsg,
           n8nStatus,
           expiredHint,
+          targetUrl: prep.targetUrl,
+          resumeResponse: updatedRecord?.resumeResponse || null,
           approval: updatedRecord,
           counts: approvalCounts(),
         },
@@ -2323,7 +2342,11 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
 
         if (netErr || !resp || resp.statusCode < 200 || resp.statusCode >= 300) {
           const n8nStatus = resp?.statusCode ?? null;
-          const errMsg = netErr ? netErr.message : `Webhook n8n membalas HTTP ${n8nStatus}`;
+          const bodyDetail = resp?.body ? summarizeWebhookErrorBody(resp.body) : '';
+          const methodLabel = String(rec.resumeMethod || 'POST').toUpperCase();
+          const errMsg = netErr
+            ? `${netErr.message} (${methodLabel} ${prep.targetUrl})`
+            : `Webhook n8n membalas HTTP ${n8nStatus} (${methodLabel} ${prep.targetUrl})${bodyDetail ? ' — ' + bodyDetail : ''}`;
           const expiredHint = [404, 409, 410].includes(n8nStatus);
           const updatedRecord = await withLock(() => {
             const target = rejections.find((x) => x.id === id);
