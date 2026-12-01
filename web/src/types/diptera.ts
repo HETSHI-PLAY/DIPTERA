@@ -81,6 +81,7 @@ export interface QueueCard {
   ticketAuto: boolean;
   ticketFor: string | null;
   caseIdAuto: boolean;
+  forceManualCaseId?: boolean;
   status: 'idle' | 'running' | 'done' | 'error';
   busy: boolean;
   collapsed: boolean;
@@ -103,6 +104,7 @@ export interface AuthUser {
   username: string;
   displayName?: string;
   role: 'admin' | 'analyst';
+  isActive?: boolean;
   active?: boolean;
   createdAt?: string;
 }
@@ -139,11 +141,26 @@ export interface ApprovalItem {
   classification?: string | null;
   markdown?: string | null;
   reason?: string | null;
+  createdByUserId?: string | null;
+  createdByUsername?: string | null;
+  createdByName?: string | null;
+  decidedByUserId?: string | null;
+  decidedByUsername?: string | null;
   decidedBy?: string | null;
   createdAt?: string;
+  deadlineAt?: string | null;
   expiresAt?: string | null;
   decidedAt?: string | null;
   requestPayload?: unknown;
+}
+
+export interface ApprovalCreatorOption {
+  key: string;
+  userId?: string | null;
+  username?: string | null;
+  name: string;
+  pendingCount: number;
+  totalCount: number;
 }
 
 export interface RejectionItem {

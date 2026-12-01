@@ -437,13 +437,39 @@ function createMockPgPool() {
     assert.equal(newPwOk.status, 200);
     const analystCookie2 = newPwOk.cookie;
 
-    // 3l. Admin resets analyst password -> revokes analyst's existing sessions
+    // 3l. Repeated failed attempts + Admin resets analyst password -> lifts lockout, revokes old sessions, new password & @username login succeed
+    for (let i = 0; i < 10; i++) {
+      const badTry = await req(port, 'POST', '/api/auth/login', { username: 'budi.soc', password: 'WrongPassword!' });
+      assert.equal(badTry.status, 401);
+    }
+    const lockedTry = await req(port, 'POST', '/api/auth/login', { username: 'budi.soc', password: 'AnalystNewPass!9' });
+    assert.equal(lockedTry.status, 429);
+
     const adminReset = await req(port, 'PATCH', `/api/users/${analystId}`, {
       password: 'ResetByAdmin!2',
     }, adminCookie);
     assert.equal(adminReset.status, 200);
     const revokedCheck = await req(port, 'GET', '/api/state', undefined, analystCookie2);
     assert.equal(revokedCheck.status, 401);
+
+    const loginWithAtAndResetPw = await req(port, 'POST', '/api/auth/login', {
+      username: '@budi.soc',
+      password: 'ResetByAdmin!2',
+    });
+    assert.equal(loginWithAtAndResetPw.status, 200);
+
+    // 3l-2. Toggle isActive: false blocks login (401), then true re-enables login (200)
+    const deactRes = await req(port, 'PATCH', `/api/users/${analystId}`, { isActive: false }, adminCookie);
+    assert.equal(deactRes.status, 200);
+    assert.equal(deactRes.json.user.isActive, false);
+    const deactLogin = await req(port, 'POST', '/api/auth/login', { username: 'budi.soc', password: 'ResetByAdmin!2' });
+    assert.equal(deactLogin.status, 401);
+
+    const reactRes = await req(port, 'PATCH', `/api/users/${analystId}`, { isActive: true }, adminCookie);
+    assert.equal(reactRes.status, 200);
+    assert.equal(reactRes.json.user.isActive, true);
+    const reactLogin = await req(port, 'POST', '/api/auth/login', { username: 'budi.soc', password: 'ResetByAdmin!2' });
+    assert.equal(reactLogin.status, 200);
 
     // 3m. Admin safety rules: cannot self-delete, cannot demote last active admin
     const adminRow = (await req(port, 'GET', '/api/users', undefined, adminCookie)).json.users.find((u) => u.username === 'superadmin');

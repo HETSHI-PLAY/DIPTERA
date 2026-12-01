@@ -9,7 +9,7 @@ import { HStack } from '@astryxdesign/core/HStack';
 import { VStack } from '@astryxdesign/core/VStack';
 import { useApp } from '../context/AppContext';
 import { fmtWib, formatCaseIdBadge, useVisibilityPolling } from '../lib/api';
-import type { ApprovalItem } from '../types/diptera';
+import type { ApprovalCreatorOption, ApprovalItem, AuthUser } from '../types/diptera';
 import { CopyButton } from '../components/CopyButton';
 import { DoubleConfirmButton } from '../components/DoubleConfirmButton';
 import { MarkdownView } from '../components/MarkdownView';
@@ -24,6 +24,24 @@ function remainingText(expiresAt?: string | null, nowMs = Date.now()): string {
   return `${m}m ${String(s).padStart(2, '0')}d`;
 }
 
+function isCreatedBySelf(item: ApprovalItem, currentUser: AuthUser | null, analystName: string): boolean {
+  if (currentUser) {
+    if (currentUser.id && item.createdByUserId && item.createdByUserId === currentUser.id) return true;
+    const u = (currentUser.username || '').trim().toLowerCase();
+    const d = (currentUser.displayName || '').trim().toLowerCase();
+    const itemUser = (item.createdByUsername || '').trim().toLowerCase();
+    const itemName = (item.createdByName || '').trim().toLowerCase();
+    if (u && (itemUser === u || itemName === u)) return true;
+    if (d && itemName === d) return true;
+    return false;
+  }
+  const manual = analystName.trim().toLowerCase();
+  if (!manual) return false;
+  const itemUser = (item.createdByUsername || '').trim().toLowerCase();
+  const itemName = (item.createdByName || '').trim().toLowerCase();
+  return itemUser === manual || itemName === manual;
+}
+
 export function ApprovalsView() {
   const { currentUser, analystName, setAnalystName, approvalCounts, setApprovalCounts, apiFetch, fetchSharedState, toast } = useApp();
 
@@ -31,12 +49,17 @@ export function ApprovalsView() {
   const [search, setSearch] = useState('');
   const [wsFilter, setWsFilter] = useState('all');
   const [sevFilter, setSevFilter] = useState('');
+  const [creatorFilter, setCreatorFilter] = useState('');
+  const [creators, setCreators] = useState<ApprovalCreatorOption[]>([]);
+  const [hasUnknownCreator, setHasUnknownCreator] = useState(false);
   const [items, setItems] = useState<ApprovalItem[]>([]);
   const [draftReasons, setDraftReasons] = useState<Record<string, string>>({});
   const [expandedMd, setExpandedMd] = useState<Set<string>>(() => new Set());
   const [busyId, setBusyId] = useState<string | null>(null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   const abortRef = useRef<AbortController | null>(null);
+
+  const hasSelfIdentity = Boolean(currentUser || analystName.trim());
 
   const fetchApprovals = useCallback(async (silent = false) => {
     abortRef.current?.abort();
@@ -47,16 +70,20 @@ export function ApprovalsView() {
       if (search.trim()) params.set('q', search.trim());
       if (wsFilter !== 'all') params.set('workspace', wsFilter);
       if (sevFilter) params.set('severity', sevFilter);
+      if (creatorFilter) params.set('createdBy', creatorFilter);
+      if (!currentUser && analystName.trim()) params.set('currentAnalyst', analystName.trim());
 
       const data = await apiFetch<any>('/api/approvals?' + params.toString(), { signal: ctrl.signal });
       setItems(Array.isArray(data?.items) ? data.items : []);
+      setCreators(Array.isArray(data?.creators) ? data.creators : []);
+      setHasUnknownCreator(Boolean(data?.hasUnknownCreator));
       if (data?.counts) setApprovalCounts(data.counts);
     } catch (err: any) {
       if (err?.name !== 'AbortError' && !silent) {
         toast({ type: 'error', title: `Gagal memuat approval: ${err.message}` });
       }
     }
-  }, [apiFetch, search, setApprovalCounts, sevFilter, statusFilter, toast, wsFilter]);
+  }, [analystName, apiFetch, creatorFilter, currentUser, search, setApprovalCounts, sevFilter, statusFilter, toast, wsFilter]);
 
   useEffect(() => {
     fetchApprovals(false);
@@ -155,14 +182,14 @@ export function ApprovalsView() {
           <Tab value="all" label={`Semua (${approvalCounts.total})`} />
         </TabList>
 
-        <HStack gap={2} wrap="wrap">
+        <HStack gap={2} wrap="wrap" vAlign="center">
           <input
             id="appr-search"
             type="search"
             className="dip-native-input"
             style={{ maxInlineSize: 280 }}
             value={search}
-            placeholder="Cari Case / Tenant… (/)"
+            placeholder="Cari Case / Tenant / Pembuat… (/)"
             aria-label="Cari di Approval Center"
             onChange={(e) => setSearch(e.target.value)}
           />
@@ -178,6 +205,39 @@ export function ApprovalsView() {
             <option value="MEDIUM">MEDIUM</option>
             <option value="LOW">LOW</option>
           </select>
+          <select
+            id="appr-creator-filter"
+            className="dip-native-select"
+            aria-label="Filter pembuat approval"
+            value={creatorFilter}
+            onChange={(e) => setCreatorFilter(e.target.value)}
+          >
+            <option value="">Semua Pembuat</option>
+            {hasSelfIdentity ? (
+              <>
+                <option value="others">Bukan Saya (Analis Lain)</option>
+                <option value="me">Dibuat oleh Saya</option>
+              </>
+            ) : null}
+            {creators.length > 0 ? (
+              <optgroup label="Per Pembuat">
+                {creators.map((c) => (
+                  <option key={c.key} value={c.key}>
+                    {c.name} ({c.pendingCount > 0 ? `${c.pendingCount} menunggu` : c.totalCount})
+                  </option>
+                ))}
+              </optgroup>
+            ) : null}
+            {hasUnknownCreator ? <option value="unknown">Tanpa Info Pembuat</option> : null}
+          </select>
+          {hasSelfIdentity ? (
+            <Button
+              size="sm"
+              variant={creatorFilter === 'others' ? 'primary' : 'secondary'}
+              label={creatorFilter === 'others' ? 'Hanya Hasil Analis Lain ✓' : 'Hanya Hasil Analis Lain'}
+              onClick={() => setCreatorFilter((prev) => (prev === 'others' ? '' : 'others'))}
+            />
+          ) : null}
         </HStack>
 
         <div id="approvals-list" aria-live="polite">
@@ -192,6 +252,8 @@ export function ApprovalsView() {
             <VStack gap={3}>
               {items.map((item) => {
                 const isMdOpen = expandedMd.has(item.id);
+                const creatorLabel = item.createdByName || item.createdByUsername || null;
+                const isOwn = isCreatedBySelf(item, currentUser, analystName);
                 return (
                   <Card key={item.id} padding={4} className="diptera-card-item">
                     <VStack gap={3}>
@@ -215,41 +277,60 @@ export function ApprovalsView() {
                           />
                         </HStack>
                         <Text type="supporting" color="secondary" className="mono tabular">
-                          {item.status === 'pending' ? `Sisa: ${remainingText(item.expiresAt, nowMs)}` : fmtWib(item.decidedAt || item.createdAt)}
+                          {item.status === 'pending' ? `Sisa: ${remainingText(item.deadlineAt || item.expiresAt, nowMs)}` : fmtWib(item.decidedAt || item.createdAt)}
                         </Text>
                       </HStack>
 
-                      <Heading level={3}>{item.caseName || item.id}</Heading>
+                      <VStack gap={1}>
+                        <Heading level={3}>{item.caseName || item.id}</Heading>
+                        <HStack gap={2} vAlign="center" wrap="wrap">
+                          <Text type="supporting" color="secondary">
+                            Dibuat oleh: {creatorLabel || 'Tidak tercatat'}
+                          </Text>
+                          {isOwn ? (
+                            <Text type="supporting" color="accent" weight="medium">
+                              · Case Anda
+                            </Text>
+                          ) : null}
+                        </HStack>
+                      </VStack>
 
                       {item.reason ? (
                         <Text type="supporting" color="secondary">Catatan: {item.reason} {item.decidedBy ? `(${item.decidedBy})` : ''}</Text>
                       ) : null}
 
                       {item.status === 'pending' ? (
-                        <HStack gap={2} wrap="wrap" vAlign="center">
-                          <input
-                            type="text"
-                            className="dip-native-input"
-                            style={{ maxInlineSize: 340 }}
-                            placeholder="Alasan penolakan / catatan reviewer…"
-                            value={draftReasons[item.id] || ''}
-                            onChange={(e) => setDraftReasons((prev) => ({ ...prev, [item.id]: e.target.value }))}
-                          />
-                          <Button
-                            size="sm"
-                            variant="primary"
-                            label="Setujui & Lanjut"
-                            isLoading={busyId === item.id}
-                            onClick={() => decide(item, 'approve')}
-                          />
-                          <Button
-                            size="sm"
-                            variant="destructive"
-                            label="Tolak (Minta Revisi)"
-                            isLoading={busyId === item.id}
-                            onClick={() => decide(item, 'deny')}
-                          />
-                        </HStack>
+                        <VStack gap={2}>
+                          {isOwn ? (
+                            <Text type="supporting" color="accent" weight="medium">
+                              Perhatian: Case ini dibuat oleh Anda sendiri — sebaiknya di-approve oleh analis lain.
+                            </Text>
+                          ) : null}
+                          <HStack gap={2} wrap="wrap" vAlign="center">
+                            <input
+                              type="text"
+                              className="dip-native-input"
+                              style={{ maxInlineSize: 340 }}
+                              placeholder="Alasan penolakan / catatan reviewer…"
+                              value={draftReasons[item.id] || ''}
+                              onChange={(e) => setDraftReasons((prev) => ({ ...prev, [item.id]: e.target.value }))}
+                            />
+                            <Button
+                              size="sm"
+                              variant="primary"
+                              label="Setujui & Lanjut"
+                              isLoading={busyId === item.id}
+                              onClick={() => decide(item, 'approve')}
+                            />
+                            <Button
+                              size="sm"
+                              variant="destructive"
+                              label="Tolak (Minta Revisi)"
+                              isLoading={busyId === item.id}
+                              onClick={() => decide(item, 'deny')}
+                            />
+                          </HStack>
+                        </VStack>
                       ) : null}
 
                       <HStack gap={2} wrap="wrap">

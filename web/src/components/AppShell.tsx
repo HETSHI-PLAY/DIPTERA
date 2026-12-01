@@ -14,12 +14,125 @@ import { useApp } from '../context/AppContext';
 import { fmtWib, formatCaseIdBadge, irisCaseLink, WORKSPACE_META } from '../lib/api';
 import type { ColorSchemeMode, ViewId } from '../types/diptera';
 
+const SIDEBAR_COLLAPSED_KEY = 'diptera.sidebarCollapsed';
+
 interface NavDef {
   id: ViewId;
   domId: string;
   label: string;
   count?: number;
   highlight?: boolean;
+}
+
+function NavIconSvg({ name }: { name: ViewId | 'users' | 'panel-left' }) {
+  const common = {
+    className: 'dip-nav-icon',
+    viewBox: '0 0 24 24',
+    fill: 'none',
+    stroke: 'currentColor',
+    strokeWidth: 1.7,
+    strokeLinecap: 'round' as const,
+    strokeLinejoin: 'round' as const,
+    'aria-hidden': true as const,
+  };
+  switch (name) {
+    case 'queue':
+      return (
+        <svg {...common}>
+          <polyline points="22 12 16 12 14 15 10 15 8 12 2 12" />
+          <path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z" />
+        </svg>
+      );
+    case 'history':
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <polyline points="12 7 12 12 15.5 14" />
+        </svg>
+      );
+    case 'approvals':
+      return (
+        <svg {...common}>
+          <circle cx="12" cy="12" r="9" />
+          <path d="m9 12 2 2 4-4" />
+        </svg>
+      );
+    case 'triage':
+      return (
+        <svg {...common}>
+          <path d="M12 3 4 7v5c0 5 3.5 8.5 8 9 4.5-.5 8-4 8-9V7l-8-4z" />
+          <path d="M12 8v4" />
+          <path d="M12 16h.01" />
+        </svg>
+      );
+    case 'triage-24h':
+      return (
+        <svg {...common}>
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="7 10 12 15 17 10" />
+          <line x1="12" y1="15" x2="12" y2="3" />
+        </svg>
+      );
+    case 'live-feed':
+      return (
+        <svg {...common}>
+          <polyline points="22 12 18 12 15 20 9 4 6 12 2 12" />
+        </svg>
+      );
+    case 'triage-history':
+      return (
+        <svg {...common}>
+          <path d="M9 5H7a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-2" />
+          <rect x="9" y="3" width="6" height="4" rx="1" />
+          <path d="M9 12h6M9 16h4" />
+        </svg>
+      );
+    case 'triage-exclusions':
+      return (
+        <svg {...common}>
+          <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+        </svg>
+      );
+    case 'triage-stats':
+      return (
+        <svg {...common}>
+          <line x1="18" y1="20" x2="18" y2="10" />
+          <line x1="12" y1="20" x2="12" y2="4" />
+          <line x1="6" y1="20" x2="6" y2="14" />
+        </svg>
+      );
+    case 'settings':
+      return (
+        <svg {...common}>
+          <line x1="4" y1="21" x2="4" y2="14" />
+          <line x1="4" y1="10" x2="4" y2="3" />
+          <line x1="12" y1="21" x2="12" y2="12" />
+          <line x1="12" y1="8" x2="12" y2="3" />
+          <line x1="20" y1="21" x2="20" y2="16" />
+          <line x1="20" y1="12" x2="20" y2="3" />
+          <line x1="1" y1="14" x2="7" y2="14" />
+          <line x1="9" y1="8" x2="15" y2="8" />
+          <line x1="17" y1="16" x2="23" y2="16" />
+        </svg>
+      );
+    case 'users':
+      return (
+        <svg {...common}>
+          <path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2" />
+          <circle cx="9" cy="7" r="4" />
+          <path d="M22 21v-2a4 4 0 0 0-3-3.87" />
+          <path d="M16 3.13a4 4 0 0 1 0 7.75" />
+        </svg>
+      );
+    case 'panel-left':
+    default:
+      return (
+        <svg {...common}>
+          <rect x="3" y="3" width="18" height="18" rx="2" />
+          <line x1="9" y1="3" x2="9" y2="21" />
+        </svg>
+      );
+  }
 }
 
 export function AppShell({ children }: { children: ReactNode }) {
@@ -35,12 +148,10 @@ export function AppShell({ children }: { children: ReactNode }) {
     activeView,
     switchView,
     workspaces,
-    historyCounts,
     approvalCounts,
     openRejections,
     serverOnline,
     triageSnapshot,
-    triageExclusions,
     openUserModal,
     apiFetch,
     fetchSharedState,
@@ -48,13 +159,36 @@ export function AppShell({ children }: { children: ReactNode }) {
   } = useApp();
 
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem(SIDEBAR_COLLAPSED_KEY) === '1';
+    } catch {
+      return false;
+    }
+  });
   const [rejBusyId, setRejBusyId] = useState<string | null>(null);
+
+  function toggleSidebarCollapsed() {
+    setSidebarCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem(SIDEBAR_COLLAPSED_KEY, next ? '1' : '0');
+      } catch {}
+      return next;
+    });
+  }
+
+  function handleSidebarToggleClick() {
+    if (typeof window !== 'undefined' && window.matchMedia('(max-width: 960px)').matches) {
+      setSidebarOpen((o) => !o);
+    } else {
+      toggleSidebarCollapsed();
+    }
+  }
 
   const w = workspaces[activeWorkspace];
   const meta = WORKSPACE_META[activeWorkspace];
 
-  const triageCounts = triageSnapshot?.counts || {};
-  const triagePending = Number(triageCounts.TRUE_POSITIVE || 0) + Number(triageCounts.NEEDS_REVIEW || 0);
   const workerRunning = Boolean(triageSnapshot?.workerStatus?.running);
 
   const navGroups: Array<{ heading: string; items: NavDef[] }> = [
@@ -62,18 +196,18 @@ export function AppShell({ children }: { children: ReactNode }) {
       heading: 'Operasi',
       items: [
         { id: 'queue', domId: 'tab-queue', label: 'Antrian', count: w.cards.length },
-        { id: 'history', domId: 'tab-history', label: 'Riwayat', count: historyCounts[activeWorkspace] ?? 0 },
+        { id: 'history', domId: 'tab-history', label: 'Riwayat' },
         { id: 'approvals', domId: 'tab-approvals', label: 'Approval', count: approvalCounts.pending, highlight: approvalCounts.pending > 0 },
       ],
     },
     {
       heading: 'Deteksi & Triage',
       items: [
-        { id: 'triage', domId: 'tab-triage', label: 'AI Triage', count: Number(triageCounts.total || 0), highlight: triagePending > 0 },
+        { id: 'triage', domId: 'tab-triage', label: 'AI Triage' },
         { id: 'triage-24h', domId: 'tab-triage-24h', label: 'Tarik 24 Jam' },
         { id: 'live-feed', domId: 'tab-live-feed', label: 'Live Feed Wazuh' },
-        { id: 'triage-history', domId: 'tab-triage-history', label: 'Audit Triage', count: typeof triageSnapshot?.historyCount === 'number' ? triageSnapshot.historyCount : undefined },
-        { id: 'triage-exclusions', domId: 'tab-triage-exclusions', label: 'Exclude Rules', count: triageExclusions.length },
+        { id: 'triage-history', domId: 'tab-triage-history', label: 'Audit Triage' },
+        { id: 'triage-exclusions', domId: 'tab-triage-exclusions', label: 'Exclude Rules' },
         { id: 'triage-stats', domId: 'tab-triage-stats', label: 'Statistik AI' },
       ],
     },
@@ -178,18 +312,18 @@ export function AppShell({ children }: { children: ReactNode }) {
 
       <header className="dip-topbar">
         <HStack gap={3} vAlign="center">
-          <div className="dip-mobile-menu-btn">
-            <Button
-              id="btn-sidebar-toggle"
-              type="button"
-              variant="ghost"
-              size="sm"
-              label="Menu"
-              aria-expanded={sidebarOpen}
-              aria-controls="app-sidebar"
-              onClick={() => setSidebarOpen((o) => !o)}
-            />
-          </div>
+          <button
+            id="btn-sidebar-toggle"
+            type="button"
+            className="dip-sidebar-toggle-btn"
+            aria-expanded={!sidebarCollapsed}
+            aria-controls="app-sidebar"
+            aria-label={sidebarCollapsed ? 'Perluas sidebar' : 'Lipat sidebar ke ikon'}
+            title={sidebarCollapsed ? 'Perluas sidebar' : 'Lipat sidebar ke ikon'}
+            onClick={handleSidebarToggleClick}
+          >
+            <NavIconSvg name="panel-left" />
+          </button>
           <HStack gap={2} vAlign="center">
             <Heading level={1}>Diptera</Heading>
             <Badge
@@ -258,7 +392,10 @@ export function AppShell({ children }: { children: ReactNode }) {
         </HStack>
       </header>
 
-      <div id="app-shell" className={`dip-shell${sidebarOpen ? ' sidebar-open' : ''}`}>
+      <div
+        id="app-shell"
+        className={`dip-shell${sidebarOpen ? ' sidebar-open' : ''}${sidebarCollapsed ? ' sidebar-collapsed' : ''}`}
+      >
         {sidebarOpen ? (
           <div className="dip-sidebar-backdrop" onClick={() => setSidebarOpen(false)} />
         ) : null}
@@ -266,11 +403,17 @@ export function AppShell({ children }: { children: ReactNode }) {
         <aside id="app-sidebar" className="dip-sidebar" aria-label="Navigasi utama" onKeyDown={handleNavKeyDown}>
           {navGroups.map((grp, idx) => (
             <div key={grp.heading}>
-              {idx > 0 ? <Divider style={{ marginBlock: '6px 10px' }} /> : null}
+              {idx > 0 ? (
+                <>
+                  <Divider className="dip-sidebar-divider" style={{ marginBlock: '6px 10px' }} />
+                  <div className="dip-sidebar-dots" aria-hidden="true">•••</div>
+                </>
+              ) : null}
               <div className="dip-sidebar-heading">{grp.heading}</div>
               <nav className="dip-nav-list" aria-label={grp.heading}>
                 {grp.items.map((item) => {
                   const isActive = activeView === item.id;
+                  const ariaLabel = typeof item.count === 'number' ? `${item.label} (${item.count})` : item.label;
                   return (
                     <button
                       key={item.id}
@@ -278,17 +421,24 @@ export function AppShell({ children }: { children: ReactNode }) {
                       type="button"
                       className={`dip-nav-btn${isActive ? ' is-active' : ''}`}
                       aria-current={isActive ? 'page' : undefined}
+                      aria-label={ariaLabel}
+                      title={ariaLabel}
                       onClick={() => {
                         switchView(item.id);
                         setSidebarOpen(false);
                       }}
                     >
-                      <span>{item.label}</span>
+                      <span className="dip-nav-main">
+                        <NavIconSvg name={item.id} />
+                        <span className="dip-nav-label">{item.label}</span>
+                      </span>
                       {typeof item.count === 'number' ? (
-                        <Badge
-                          variant={item.highlight ? 'warning' : 'neutral'}
-                          label={item.count}
-                        />
+                        <span className={`dip-nav-badge${item.count === 0 ? ' is-zero' : ''}`}>
+                          <Badge
+                            variant={item.highlight ? 'warning' : 'neutral'}
+                            label={item.count}
+                          />
+                        </span>
                       ) : null}
                     </button>
                   );
@@ -298,17 +448,37 @@ export function AppShell({ children }: { children: ReactNode }) {
                     id="nav-users"
                     type="button"
                     className="dip-nav-btn"
+                    aria-label="Manajemen User"
+                    title="Manajemen User"
                     onClick={() => {
                       openUserModal('users');
                       setSidebarOpen(false);
                     }}
                   >
-                    <span>Manajemen User</span>
+                    <span className="dip-nav-main">
+                      <NavIconSvg name="users" />
+                      <span className="dip-nav-label">Manajemen User</span>
+                    </span>
                   </button>
                 ) : null}
               </nav>
             </div>
           ))}
+
+          <div className="dip-sidebar-footer">
+            <button
+              type="button"
+              className="dip-nav-btn"
+              aria-label={sidebarCollapsed ? 'Perluas Sidebar' : 'Lipat Sidebar'}
+              title={sidebarCollapsed ? 'Perluas Sidebar' : 'Lipat Sidebar ke Ikon'}
+              onClick={toggleSidebarCollapsed}
+            >
+              <span className="dip-nav-main">
+                <NavIconSvg name="panel-left" />
+                <span className="dip-nav-label">{sidebarCollapsed ? 'Perluas' : 'Lipat Sidebar'}</span>
+              </span>
+            </button>
+          </div>
         </aside>
 
         <main id="main-content" className="dip-main" tabIndex={-1}>

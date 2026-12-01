@@ -16,6 +16,10 @@ import type { AuthUser } from '../../types/diptera';
 import { NativeDialog } from '../NativeDialog';
 import { DoubleConfirmButton } from '../DoubleConfirmButton';
 
+function isUserActive(u: AuthUser): boolean {
+  return u.isActive !== undefined ? Boolean(u.isActive) : u.active !== false;
+}
+
 export function UserModal() {
   const { userModalOpen, userModalTab, openUserModal, closeUserModal, currentUser, apiFetch, toast } = useApp();
 
@@ -23,6 +27,7 @@ export function UserModal() {
   const [pwCurrent, setPwCurrent] = useState('');
   const [pwNew, setPwNew] = useState('');
   const [pwConfirm, setPwConfirm] = useState('');
+  const [showOwnPw, setShowOwnPw] = useState(false);
   const [pwMsg, setPwMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [pwBusy, setPwBusy] = useState(false);
 
@@ -32,10 +37,14 @@ export function UserModal() {
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newRole, setNewRole] = useState<'analyst' | 'admin'>('analyst');
   const [newPassword, setNewPassword] = useState('');
+  const [showNewUserPw, setShowNewUserPw] = useState(false);
   const [createMsg, setCreateMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [createBusy, setCreateBusy] = useState(false);
   const [resetTarget, setResetTarget] = useState<AuthUser | null>(null);
   const [resetPwVal, setResetPwVal] = useState('');
+  const [showResetPw, setShowResetPw] = useState(false);
+  const [resetBusy, setResetBusy] = useState(false);
+  const [usersMsg, setUsersMsg] = useState<{ ok: boolean; text: string } | null>(null);
 
   const isAdmin = currentUser?.role === 'admin';
   const activeTab = userModalTab === 'users' && isAdmin ? 'users' : 'account';
@@ -51,6 +60,16 @@ export function UserModal() {
   useEffect(() => {
     if (userModalOpen && activeTab === 'users' && isAdmin) {
       loadUsers();
+    }
+    if (!userModalOpen) {
+      setPwMsg(null);
+      setCreateMsg(null);
+      setUsersMsg(null);
+      setResetTarget(null);
+      setResetPwVal('');
+      setShowOwnPw(false);
+      setShowNewUserPw(false);
+      setShowResetPw(false);
     }
   }, [userModalOpen, activeTab, isAdmin]);
 
@@ -89,26 +108,28 @@ export function UserModal() {
 
   async function handleCreateUser(e: FormEvent) {
     e.preventDefault();
-    if (!newUsername.trim() || !newDisplayName.trim() || newPassword.length < 6) {
-      setCreateMsg({ ok: false, text: 'Isi username, nama tampilan, dan password minimal 6 karakter.' });
+    const cleanUser = newUsername.trim().replace(/^@+/, '');
+    if (!cleanUser || !newDisplayName.trim() || newPassword.length < 6) {
+      setCreateMsg({ ok: false, text: 'Isi username (min. 3 karakter), nama tampilan, dan password minimal 6 karakter.' });
       return;
     }
     setCreateBusy(true);
     setCreateMsg(null);
     try {
-      await apiFetch('/api/users', {
+      const created = await apiFetch<{ user?: AuthUser }>('/api/users', {
         method: 'POST',
         body: JSON.stringify({
-          username: newUsername.trim(),
+          username: cleanUser,
           displayName: newDisplayName.trim(),
           role: newRole,
           password: newPassword,
         }),
       });
+      const createdName = created?.user?.username || cleanUser;
       setNewUsername('');
       setNewDisplayName('');
       setNewPassword('');
-      setCreateMsg({ ok: true, text: 'User baru berhasil dibuat.' });
+      setCreateMsg({ ok: true, text: `User @${createdName} berhasil dibuat dan siap dipakai login.` });
       await loadUsers();
     } catch (err: any) {
       setCreateMsg({ ok: false, text: err.message });
@@ -118,42 +139,61 @@ export function UserModal() {
   }
 
   async function handleToggleActive(u: AuthUser) {
+    const nextActive = !isUserActive(u);
+    setUsersMsg(null);
     try {
       await apiFetch(`/api/users/${encodeURIComponent(u.id)}`, {
         method: 'PATCH',
-        body: JSON.stringify({ active: u.active === false }),
+        body: JSON.stringify({ isActive: nextActive }),
       });
       await loadUsers();
-      toast({ type: 'info', title: `User ${u.username} ${u.active === false ? 'diaktifkan' : 'dinonaktifkan'}` });
+      const statusText = `User @${u.username} sekarang ${nextActive ? 'Aktif' : 'Nonaktif'}.`;
+      setUsersMsg({ ok: true, text: statusText });
+      toast({ type: 'info', title: statusText });
     } catch (err: any) {
+      setUsersMsg({ ok: false, text: `Gagal memperbarui status user: ${err.message}` });
       toast({ type: 'error', title: `Gagal memperbarui user: ${err.message}` });
     }
   }
 
-  async function handleResetPwConfirm() {
-    if (!resetTarget || resetPwVal.length < 6) {
+  async function handleResetPwConfirm(e?: FormEvent) {
+    if (e) e.preventDefault();
+    if (!resetTarget) return;
+    if (resetPwVal.length < 6) {
+      setUsersMsg({ ok: false, text: 'Password baru minimal 6 karakter.' });
       toast({ type: 'error', title: 'Password baru minimal 6 karakter' });
       return;
     }
+    setResetBusy(true);
+    setUsersMsg(null);
     try {
       await apiFetch(`/api/users/${encodeURIComponent(resetTarget.id)}`, {
         method: 'PATCH',
         body: JSON.stringify({ password: resetPwVal }),
       });
-      toast({ type: 'info', title: `Password ${resetTarget.username} direset` });
+      const okText = `Password @${resetTarget.username} berhasil direset — silakan login dengan password baru.`;
+      setUsersMsg({ ok: true, text: okText });
+      toast({ type: 'info', title: okText });
       setResetTarget(null);
       setResetPwVal('');
     } catch (err: any) {
+      setUsersMsg({ ok: false, text: `Gagal reset password: ${err.message}` });
       toast({ type: 'error', title: `Gagal reset password: ${err.message}` });
+    } finally {
+      setResetBusy(false);
     }
   }
 
   async function handleDeleteUser(u: AuthUser) {
+    setUsersMsg(null);
     try {
       await apiFetch(`/api/users/${encodeURIComponent(u.id)}`, { method: 'DELETE' });
-      toast({ type: 'info', title: `User ${u.username} dihapus` });
+      const okText = `User @${u.username} berhasil dihapus.`;
+      setUsersMsg({ ok: true, text: okText });
+      toast({ type: 'info', title: okText });
       await loadUsers();
     } catch (err: any) {
+      setUsersMsg({ ok: false, text: `Gagal menghapus user: ${err.message}` });
       toast({ type: 'error', title: `Gagal menghapus user: ${err.message}` });
     }
   }
@@ -196,31 +236,40 @@ export function UserModal() {
 
             <form id="form-change-pw" onSubmit={handleChangeOwnPassword} noValidate>
               <VStack gap={3}>
-                <Heading level={3}>Ganti Password Saya</Heading>
+                <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                  <Heading level={3}>Ganti Password Saya</Heading>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    label={showOwnPw ? 'Sembunyikan Password' : 'Lihat Password'}
+                    onClick={() => setShowOwnPw((s) => !s)}
+                  />
+                </HStack>
                 <div className="dip-grid-2">
                   <TextInput
-                    type="password"
+                    type={showOwnPw ? 'text' : 'password'}
                     label="Password Saat Ini"
                     value={pwCurrent}
-                    onChange={setPwCurrent}
+                    onChange={(val) => setPwCurrent(val)}
                     autoComplete="current-password"
                     isRequired
                     width="100%"
                   />
                   <TextInput
-                    type="password"
+                    type={showOwnPw ? 'text' : 'password'}
                     label="Password Baru (min. 6 karakter)"
                     value={pwNew}
-                    onChange={setPwNew}
+                    onChange={(val) => setPwNew(val)}
                     autoComplete="new-password"
                     isRequired
                     width="100%"
                   />
                   <TextInput
-                    type="password"
+                    type={showOwnPw ? 'text' : 'password'}
                     label="Konfirmasi Password Baru"
                     value={pwConfirm}
-                    onChange={setPwConfirm}
+                    onChange={(val) => setPwConfirm(val)}
                     autoComplete="new-password"
                     isRequired
                     width="100%"
@@ -237,24 +286,37 @@ export function UserModal() {
       ) : (
         <section id="um-panel-users" role="tabpanel">
           <VStack gap={4}>
-            <form id="form-create-user" onSubmit={handleCreateUser} noValidate>
+            <form id="form-create-user" onSubmit={handleCreateUser} autoComplete="off" noValidate>
               <VStack gap={3}>
-                <Heading level={3}>Tambah User Baru</Heading>
+                <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                  <Heading level={3}>Tambah User Baru</Heading>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    label={showNewUserPw ? 'Sembunyikan Password' : 'Lihat Password'}
+                    onClick={() => setShowNewUserPw((s) => !s)}
+                  />
+                </HStack>
                 <div className="dip-grid-2">
                   <TextInput
                     label="Username"
+                    htmlName="new-user-username"
                     value={newUsername}
-                    onChange={setNewUsername}
+                    onChange={(val) => setNewUsername(val)}
                     placeholder="mis. budi.soc"
+                    autoComplete="off"
                     hasSpellCheck={false}
                     isRequired
                     width="100%"
                   />
                   <TextInput
                     label="Nama Tampilan"
+                    htmlName="new-user-displayname"
                     value={newDisplayName}
-                    onChange={setNewDisplayName}
+                    onChange={(val) => setNewDisplayName(val)}
                     placeholder="mis. Budi Santoso"
+                    autoComplete="off"
                     isRequired
                     width="100%"
                   />
@@ -269,10 +331,11 @@ export function UserModal() {
                     width="100%"
                   />
                   <TextInput
-                    type="password"
+                    type={showNewUserPw ? 'text' : 'password'}
                     label="Password Awal (min. 6 karakter)"
+                    htmlName="new-user-password"
                     value={newPassword}
-                    onChange={setNewPassword}
+                    onChange={(val) => setNewPassword(val)}
                     autoComplete="new-password"
                     isRequired
                     width="100%"
@@ -285,33 +348,49 @@ export function UserModal() {
               </VStack>
             </form>
 
+            {usersMsg ? <Banner status={usersMsg.ok ? 'success' : 'error'} title={usersMsg.text} /> : null}
+
             {resetTarget ? (
               <Card padding={3} variant="muted">
-                <VStack gap={2}>
-                  <Text weight="semibold">Reset Password: {resetTarget.username}</Text>
-                  <HStack gap={2} vAlign="end" wrap="wrap">
-                    <TextInput
-                      type="password"
-                      label="Password Baru"
-                      isLabelHidden
-                      value={resetPwVal}
-                      onChange={setResetPwVal}
-                      placeholder="Password baru (min. 6 karakter)"
-                      autoComplete="new-password"
-                      size="sm"
-                    />
-                    <Button size="sm" variant="primary" label="Simpan Password" onClick={handleResetPwConfirm} />
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      label="Batal"
-                      onClick={() => {
-                        setResetTarget(null);
-                        setResetPwVal('');
-                      }}
-                    />
-                  </HStack>
-                </VStack>
+                <form onSubmit={handleResetPwConfirm} autoComplete="off" noValidate>
+                  <VStack gap={2}>
+                    <HStack hAlign="between" vAlign="center" wrap="wrap" gap={2}>
+                      <Text weight="semibold">Reset Password: @{resetTarget.username}</Text>
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        label={showResetPw ? 'Sembunyikan' : 'Lihat Password'}
+                        onClick={() => setShowResetPw((s) => !s)}
+                      />
+                    </HStack>
+                    <HStack gap={2} vAlign="end" wrap="wrap">
+                      <TextInput
+                        type={showResetPw ? 'text' : 'password'}
+                        label="Password Baru"
+                        isLabelHidden
+                        htmlName="reset-user-password"
+                        value={resetPwVal}
+                        onChange={(val) => setResetPwVal(val)}
+                        placeholder="Password baru (min. 6 karakter)"
+                        autoComplete="new-password"
+                        size="sm"
+                      />
+                      <Button type="submit" size="sm" variant="primary" label="Simpan Password" isLoading={resetBusy} />
+                      <Button
+                        type="button"
+                        size="sm"
+                        variant="ghost"
+                        label="Batal"
+                        onClick={() => {
+                          setResetTarget(null);
+                          setResetPwVal('');
+                          setShowResetPw(false);
+                        }}
+                      />
+                    </HStack>
+                  </VStack>
+                </form>
               </Card>
             ) : null}
 
@@ -327,7 +406,9 @@ export function UserModal() {
                   </tr>
                 </thead>
                 <tbody>
-                  {users.map((u) => (
+                  {users.map((u) => {
+                    const active = isUserActive(u);
+                    return (
                     <tr key={u.id}>
                       <td>
                         <VStack gap={0.5}>
@@ -341,7 +422,7 @@ export function UserModal() {
                         <Badge variant={u.role === 'admin' ? 'blue' : 'teal'} label={u.role === 'admin' ? 'Admin' : 'Analyst'} />
                       </td>
                       <td>
-                        <Badge variant={u.active !== false ? 'success' : 'neutral'} label={u.active !== false ? 'Aktif' : 'Nonaktif'} />
+                        <Badge variant={active ? 'success' : 'neutral'} label={active ? 'Aktif' : 'Nonaktif'} />
                       </td>
                       <td className="mono">{fmtWib(u.createdAt)}</td>
                       <td>
@@ -349,7 +430,7 @@ export function UserModal() {
                           <Button
                             size="sm"
                             variant="ghost"
-                            label={u.active !== false ? 'Nonaktifkan' : 'Aktifkan'}
+                            label={active ? 'Nonaktifkan' : 'Aktifkan'}
                             onClick={() => handleToggleActive(u)}
                           />
                           <Button
@@ -359,6 +440,7 @@ export function UserModal() {
                             onClick={() => {
                               setResetTarget(u);
                               setResetPwVal('');
+                              setUsersMsg(null);
                             }}
                           />
                           {u.id !== currentUser?.id ? (
@@ -371,7 +453,8 @@ export function UserModal() {
                         </HStack>
                       </td>
                     </tr>
-                  ))}
+                    );
+                  })}
                 </tbody>
               </table>
             </div>

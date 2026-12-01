@@ -12,15 +12,15 @@ Dokumen ini menjelaskan arsitektur, alur kerja, sistem keamanan, referensi API, 
 | --- | --- |
 | **Workspace** | Dual workspace terisolasi dalam satu konsol: **ASOC** (*Alpha Reporter v2*) dan **SOC** (*Charlie Reporter*). |
 | **Backend** | Server HTTP Node.js (`src/server.js`) dengan REST API, SSE stream (`/api/triage/stream`), dan penyajian aset statis ber-whitelist. |
-| **Frontend** | Vanilla HTML/CSS/JavaScript (`public/`) tanpa framework atau bundler eksternal. |
+| **Frontend** | React 19 + TypeScript + Vite 8 dengan design system **Astryx** (`@astryxdesign/core` + `@astryxdesign/theme-neutral`) di `web/`, dibangun ke `dist/` lalu disajikan oleh server Node yang sama. UI lama vanilla JS di `public/` tetap ada sebagai fallback bila `dist/` belum dibangun. |
 | **Persistensi** | PostgreSQL (`src/config/db.js`, migrasi otomatis dari JSON) + penyimpanan atomik JSON (`DATA_DIR` untuk state/config triage & fallback). |
 | **Integrasi Eksternal** | n8n Form & Webhook Wait, DFIR-IRIS (link & case tracking), Wazuh Indexer OpenSearch/Elasticsearch API, dan Ollama `/api/chat` + `/api/tags`. |
-| **Dependensi Runtime** | Hanya `pg` (PostgreSQL driver); utilitas HTTP, crypto, file, dan test memakai modul bawaan Node.js (`node:*`). |
+| **Dependensi Runtime** | Hanya `pg` (PostgreSQL driver); utilitas HTTP, crypto, file, dan test memakai modul bawaan Node.js (`node:*`). React, Astryx, Vite, dan TypeScript hanya dipakai saat build (`devDependencies`). |
 
 ```text
                          ┌─────────────────────────────────────┐
                          │         Browser Analis (UI)         │
-                         │  public/index.html, app.js, triage  │
+                         │  React 19 + Astryx (dist/ dari web/)│
                          └──────────┬───────────────┬──────────┘
                                     │               │ SSE (/api/triage/stream)
                               REST / Cookie     Direct Form / Execution Poll
@@ -47,8 +47,11 @@ Navigasi sidebar konsol dibagi menjadi tiga kelompok (`Operasi`, `Deteksi & Tria
 ### 2.1 Operasi (`Operasi`)
 1. **Antrian (`#tab-queue`)**:
    - Workspace **ASOC** mendukung mode **Reporting** dan **Repeating** (*Markdown Saja*, *Ulang GDoc & Sheets*, *Update IRIS Existing*). Workspace **SOC** memakai alur *Charlie Reporter*.
+   - **Strip KPI status (`#stats`)**: `Selesai`, `Proses`, `Antre`, `Gagal`, ditambah badge jumlah di toolbar.
+   - **Aksi massal**: `Kirim Semua (N)` / `Jalankan Repeat (N)` (N = kartu idle + gagal), `Tutup semua` / `Buka semua` (`#btn-toggle-all`), `Hapus selesai (N)` (`#btn-clear-done`), dan `Batalkan Berjalan`.
+   - **Kartu lipat (accordion)**: header kartu dapat diklik untuk melipat seluruh isi (form, aksi, error, **dan hasil Markdown**) menjadi satu baris berisi nomor, mode, tenant, tiket, ringkasan/case name, Case ID, severity, dan status + durasi. Saat kartu selesai, form disembunyikan otomatis; tombol `Lihat Form` membukanya kembali. Tersedia juga `Duplikat`, `Ulangi (Repeat)` (ASOC), `Salin Case Name`, dan `Tutup Kartu`.
    - **Queue-Aware Auto-Numbering**: nomor tiket per tenant dan IRIS Case ID global otomatis lanjut berurutan antar-kartu, disertai **Shared Bar** sinkronisasi acuan terakhir lintas analis (`POST /api/counters/reserve`).
-   - **Ringkasan Laporan Markdown**: setiap kartu selesai menampilkan hasil HTML/Markdown dengan toggle **Ringkasan Laporan** (`Pratinjau` ter-render rapi via `DipteraMarkdown` dan `Teks Markdown`) serta tombol **Salin Markdown** & **Salin Case Name**.
+   - **Ringkasan Laporan Markdown**: setiap kartu selesai menampilkan hasil Markdown ter-render aman (`DipteraMarkdown`) serta tombol **Salin Markdown** & **Salin Case Name**.
 2. **Riwayat (`#tab-history`)**:
    - Riwayat laporan per workspace lengkap dengan filter tenant, pencarian, atribusi pembuat & reviewer, tautan langsung ke DFIR-IRIS, status approval/rejection, dan pratinjau **Ringkasan Laporan**.
 3. **Approval (`#tab-approvals`)**:
@@ -60,7 +63,7 @@ Navigasi sidebar konsol dibagi menjadi tiga kelompok (`Operasi`, `Deteksi & Tria
    - **Switch ON/OFF Polling Wazuh & AI Ollama** secara terpisah di bar status.
    - Tarik manual dengan pilihan rentang (`15m`, `1h`, `6h`, `Sejak Watermark`, `Rentang Kustom`).
    - Strip telemetri langsung (`#trg-telemetry-strip`: Tahap, Wazuh ditarik, Excluded, Dianalisis AI, Model AI) + status pill `#trg-worker-pill` & `#trg-ai-pill` real-time via SSE.
-   - Pengelompokan 2 tahap terisolasi per tenant: pre-grouping lokal `(tenant, ruleId, normalizedPath)` diikuti pengelompokan semantik Ollama micro-batch.
+   - Pengelompokan 2 tahap terisolasi per tenant: pre-grouping lokal `(tenant, ruleId, normalizedPath)` diikuti pengelompokan semantik Ollama micro-batch (`timeoutSec: 120`, auto-retry 1× error transien `503`/timeout/`ECONNRESET`/`ECONNREFUSED`, isolasi *poison batch* lewat *binary split*, commit inkremental `reanalyze_ai`, serta diagnostik `unanalyzedReasons`).
    - Filter tab verdict (**True Positive**, **Perlu Ditinjau**, **False Positive**, **Semua**), pencarian, filter tenant, penggabungan grup (*Merge*), pisah alert (*Split*), hapus alert/grup dengan konfirmasi 2-klik, **Abaikan + Exclude**, serta **Buat Case** yang hanya menghapus grup/alert yang dipromosikan (tidak mereset sisa antrean).
    - **Banner Proteksi Blind Spot**:
      - Saat **Polling Wazuh = OFF**, tampil `#trg-blindspot-banner` lengkap dengan timestamp sejak jeda dan tombol 1-klik **Aktifkan & Tarik Gap** (`resume_catch_up`).
@@ -80,7 +83,9 @@ Navigasi sidebar konsol dibagi menjadi tiga kelompok (`Operasi`, `Deteksi & Tria
 ### 2.3 Sistem (`Sistem`)
 1. **Pengaturan (`#tab-settings`)**: terbagi menjadi 3 sub-tab: **Workspace (ASOC/SOC)**, **Wazuh Indexer**, dan **Ollama AI** (termasuk checkbox sinkron polling/AI, parameter inferensi lanjutan VRAM/sampling dalam `<details>`, serta System Prompt editable).
 2. **Manajemen User (`#nav-users`)**: khusus role `Admin` untuk membuat user, mengubah role (`Admin`/`Analyst`), reset password user, atau menghapus user.
-3. **Form n8n (`#link-form`)**: tautan eksternal langsung ke Form Trigger workspace aktif.
+3. **Topbar**: switcher workspace `ASOC` / `SOC` (Alt+1 / Alt+2, dengan badge jumlah kartu berjalan), pilihan tema `Gelap` / `Terang` / `Sistem`, tombol akun, dan `Keluar`. Tautan langsung ke Form n8n (`#link-form`) dari UI lama belum dipindahkan ke UI React.
+
+> Label sidebar di UI React: **Antrian**, **Riwayat**, **Approval** (Operasi); **AI Triage**, **Tarik 24 Jam**, **Live Feed Wazuh**, **Audit Triage**, **Exclude Rules**, **Statistik AI** (Deteksi & Triage); **Pengaturan**, **Manajemen User** (Sistem). Setiap item menampilkan badge jumlah bila relevan.
 
 ---
 
@@ -141,8 +146,37 @@ sequenceDiagram
 | **RBAC & Rate Limiting** | Role `admin` dan `analyst`; proteksi agar admin terakhir tidak bisa dihapus/diturunkan; pembatasan laju percobaan login gagal (`429 Too Many Requests`). |
 | **Keamanan Webhook n8n** | Verifikasi header `X-Diptera-Secret` (`timingSafeEqual`), validasi protokol `http:`/`https:`, dan whitelist host opsional melalui `APPROVAL_ALLOWED_HOSTS`. |
 | **Sanitasi Markdown & HTML** | `DipteraMarkdown` (`src/services/markdown.js`) meng-escape seluruh tag HTML mentah terlebih dahulu dan memblokir skema URL berbahaya (`javascript:`, `data:`), hanya mengizinkan `http:`, `https:`, `mailto:`, atau anchor `#`/`/`. |
-| **Static Server & Container** | Static file whitelist ketat di `src/server.js`, menolak path traversal, header `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache`, dan container Docker berjalan sebagai user non-root `node`. |
-| **Kebersihan Repo** | `.gitignore` dan `.dockerignore` mengecualikan `.env`, `.env.*`, sertifikat/kunci, folder `data/`, `pgdata/`, dump SQL, workflow n8n lokal, dan file AI agent. |
+| **Static Server & Container** | Static file whitelist ketat di `src/server.js` (aset `dist/assets/` hanya nama file `[a-zA-Z0-9._-]`), menolak path traversal, header `X-Content-Type-Options: nosniff`, `Cache-Control: no-cache`, dan container Docker multi-stage berjalan sebagai user non-root `node`. |
+| **Kebersihan Repo** | `.gitignore` dan `.dockerignore` mengecualikan `.env`, `.env.*`, sertifikat/kunci, folder `data/`, `pgdata/`, dump SQL, `dist/`, workflow n8n lokal, dokumen internal (`update.md`, `finding.md`, `Dokumentasi Diptera.md`, `PERBANDINGAN-PLAYBOOK*.md`), dan file AI agent. |
+
+### 4.1 Endpoint Machine-to-Machine (Tanpa Cookie)
+
+| Endpoint | Proteksi |
+| --- | --- |
+| `POST /api/approvals`, `POST /api/rejections` | Header `X-Diptera-Secret` — **hanya jika** `APPROVAL_API_SECRET` / `APPROVAL_API_SECRET_HASH` diisi. Bila keduanya kosong, endpoint terbuka. |
+| `POST /api/n8n-callback` | **Belum ada autentikasi.** Siapa pun yang menjangkau port aplikasi dapat mengirim callback. |
+
+### 4.2 Checklist Wajib Sebelum Deploy Produksi
+
+1. Isi `ADMIN_PASSWORD_HASH` (`npm run hash-credential -- hash "<password>"`) dan kosongkan `ADMIN_PASSWORD`; jika tidak, admin awal memakai `admin123`.
+2. Isi `APPROVAL_API_SECRET_HASH` (`npm run hash-credential -- hash-secret "<secret>"`) dan `APPROVAL_ALLOWED_HOSTS`.
+3. Pasang reverse proxy HTTPS (Nginx/Caddy/Traefik) lalu set `COOKIE_SECURE=true`.
+4. Batasi port `8787` dan `5432` dengan firewall hanya untuk subnet internal / proxy.
+5. Ganti `POSTGRES_PASSWORD` dari nilai fallback `diptera_secret_change_me`.
+
+### 4.3 Catatan Hardening (Belum Diterapkan)
+
+Hasil audit autentikasi per 30 November 2026. Item berikut **belum** diperbaiki di kode:
+
+| Prioritas | Temuan | Lokasi | Saran |
+| --- | --- | --- | --- |
+| Tinggi | `POST /api/n8n-callback` tanpa autentikasi dapat mengubah status/markdown riwayat. | `src/server.js` | Wajibkan `X-Diptera-Secret` seperti endpoint approval. |
+| Tinggi | Endpoint approval/rejection terbuka bila secret kosong (default compose). | `checkApprovalSecret()` | Tolak request bila secret belum dikonfigurasi saat `AUTH_ENABLED=true`. |
+| Tinggi | Rate-limit login memakai `X-Forwarded-For` tanpa validasi proxy, sehingga bisa di-bypass dengan mengganti header. | `POST /api/auth/login` | Tambah opsi `TRUST_PROXY`; tanpa itu pakai `req.socket.remoteAddress`. |
+| Tinggi | Fallback `admin123` dan `COOKIE_SECURE=false`. | `docker-compose.yml`, `auth.js` | Tolak start bila password default dipakai di produksi. |
+| Sedang | RBAC hanya membatasi `/api/users`. Role `analyst` masih bisa mengubah config Wazuh/Ollama, `DELETE /api/history`, `DELETE /api/approvals`, `POST /api/triage/purge`, dan `test-wazuh` / `test-ollama` ke URL bebas (potensi SSRF internal). | `src/server.js` | Batasi endpoint konfigurasi & destruktif ke `admin`. |
+| Sedang | `/config.js` publik tanpa login (IP n8n/IRIS internal, tenant, nomor tiket & case terakhir). | `src/server.js` | Kirim konfigurasi minimal sebelum login. |
+| Rendah | Password minimal 6 karakter, `POST /api/auth/password` tanpa rate-limit, timing enumeration username, `Access-Control-Allow-Origin: *`, belum ada `X-Frame-Options` / `Referrer-Policy`. | `auth.js`, `sendJson()` | Naikkan minimal ke 12, dummy-scrypt saat user tidak ada, batasi CORS, tambah security headers. |
 
 ---
 
@@ -193,10 +227,16 @@ sequenceDiagram
 | `src/services/markdown.js` | Renderer Markdown GFM XSS-safe ke HTML (`DipteraMarkdown.renderMarkdownSafe`). |
 | `src/services/extract.js` | Parser halaman hasil Form Ending n8n (`IrisExtract`). |
 | `src/services/numbering.js` | Helper kenaikan angka terakhir ber-prefix/zero-padding (`IrisNumbering`). |
-| `public/index.html` | Struktur shell topbar, sidebar ber-ikon, seluruh view operasi/triage, dan modal. |
-| `public/css/styles.css`, `public/css/tenants.css` | Sistem desain Graphite/Obsidian (`Inter` + `JetBrains Mono`), komponen switch ON/OFF, tabel Discover, dan responsif mobile. |
-| `public/js/app.js` | Controller UI inti: auth, workspace switcher, form queue, riwayat, approval/rejection, modal akun. |
-| `public/js/triage-ui.js` | Controller UI AI Triage, Tarik 24 Jam, Live Wazuh, Exclude AND-Lock, Audit Triage, Statistik, Pengaturan Wazuh/Ollama & SSE. |
+| `public/index.html`, `public/css/*`, `public/js/*` | UI lama vanilla JS — hanya fallback bila `dist/` belum dibangun, tidak lagi dikembangkan. |
+| `web/src/App.tsx`, `web/src/main.tsx` | Root React: memuat tema Astryx, AuthScreen, AppShell, dan routing view. |
+| `web/src/context/AppContext.tsx` | State global: auth, workspace ASOC/SOC, kartu antrean + persist `localStorage`, counter bersama, polling state, snapshot triage, toast & modal. |
+| `web/src/components/AppShell.tsx` | Topbar, switcher workspace & tema, sidebar navigasi dengan badge jumlah, Shared Bar counter, dan Global Rejection Banner. |
+| `web/src/components/*` | `AuthScreen`, `CopyButton`, `DoubleConfirmButton`, `MarkdownView`, `NativeDialog`, serta modal `UserModal`, `ExcludePreviewModal`, `RawJsonModal`. |
+| `web/src/views/QueueView.tsx` | Antrian form: KPI status, aksi massal, kartu lipat, submit/polling n8n, recheck, hasil Markdown. |
+| `web/src/views/*View.tsx` | `History`, `Approvals`, `Triage` (+ `TriageGroupCard`), `Batch24h`, `LiveFeed`, `Inspector`, `Exclusions`, `TriageHistory`, `TriageStats`, `Settings`. |
+| `web/src/lib/api.ts`, `web/src/types/diptera.ts` | Konstanta workspace, default Ollama, helper URL/format waktu, polling visibilitas, dan tipe domain TypeScript. |
+| `web/src/styles/diptera.css` | Token aksen workspace & gaya tambahan dalam `@layer diptera` di atas tema Astryx. |
+| `vite.config.ts`, `tsconfig.json`, `Dockerfile` | Konfigurasi build Vite/TypeScript dan multi-stage Docker (`builder` → `runner`). |
 
 ---
 
@@ -208,14 +248,19 @@ sequenceDiagram
 cp .env.example .env
 # Edit .env (gunakan npm run hash-credential untuk ADMIN_PASSWORD_HASH & APPROVAL_API_SECRET_HASH)
 npm install
+npm run build        # compile web/ (React + Astryx) ke dist/
 npm start            # lokal: http://localhost:8787
-# atau menggunakan Docker Compose:
+# pengembangan UI: npm run dev:web (Vite) di terminal terpisah
+# atau menggunakan Docker Compose (multi-stage, build frontend di dalam image):
 docker compose up -d --build
 ```
 
 ### 7.2 Pengujian Otomatis (`npm test`)
 
 ```bash
+npm run typecheck                          # TypeScript, 0 error
+npm run build                              # Vite build
+npm run astryx -- doctor --built web/src   # validasi Astryx (fail: 0)
 npm test
 ```
 
@@ -225,9 +270,9 @@ Seluruh **8 suite test**:
 3. `test/numbering.test.js` (`7/7`) — unit test penomoran otomatis.
 4. `test/extract.test.js` (`12/12`) — unit test parser HTML n8n + sanitasi.
 5. `test/markdown.test.js` (`5/5`) — rendering heading, tabel GFM, checklist, code block & proteksi XSS.
-6. `test/server.test.js` (`7/7`) — whitelist aset statis, `/healthz`, `/config.js`, proteksi path traversal & LAN IP.
-7. `test/auth.test.js` — hash kredensial `scrypt`/SHA-256, sesi RBAC, atribusi pembuat/reviewer, scroll preservation, dan `.gitignore`.
-8. `test/triage.test.js` (`22/22`) — polling Wazuh, fallback Ollama error, micro-batch & split JSON recovery, pre-grouping, live feed parity, exclude AND-Lock per tenant, stats & pruning, promote non-destruktif, switch Polling/AI ON-OFF, `reanalyze_ai`, serta `resume_catch_up`.
+6. `test/server.test.js` (`7/7`) — whitelist aset statis (termasuk `dist/`), `/healthz`, `/config.js`, proteksi path traversal & LAN IP.
+7. `test/auth.test.js` — hash kredensial `scrypt`/SHA-256, sesi RBAC, atribusi pembuat/reviewer, dan `.gitignore`.
+8. `test/triage.test.js` (`23/23`) — polling Wazuh, fallback Ollama error, micro-batch & split JSON recovery, pre-grouping, live feed parity, exclude AND-Lock per tenant, stats & pruning, promote non-destruktif, switch Polling/AI ON-OFF, `reanalyze_ai`, serta `resume_catch_up`.
 
 ### 7.3 Catatan Operasional Penting (`ollama ps`)
 - Menyetel switch **AI Ollama = OFF** di Diptera menghentikan seluruh permintaan baru ke Ollama (`/api/chat`) dari mesin triage Diptera (`useAi = false`).

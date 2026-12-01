@@ -628,7 +628,123 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
       assert.ok(multipartDecoded.includes('"wazuh-alerts-4.x-2026.11.24"'));
     }
 
-    // 9. Bulk clear History & Approvals endpoints
+    // 9. Creator filter (createdBy, others, me, unknown, creators list)
+    await req(port, 'DELETE', '/api/approvals?workspace=all&status=all');
+    const c1 = await req(port, 'POST', '/api/approvals', {
+      workspace: 'asoc',
+      resumeUrl: `http://127.0.0.1:${mockPort}/webhook/creator-1`,
+      caseName: 'Case Analis Satu',
+      createdByUserId: 'usr_1',
+      createdByUsername: 'user1',
+      createdByName: 'Analis Satu',
+    });
+    assert.equal(c1.status, 201);
+    const c2 = await req(port, 'POST', '/api/approvals', {
+      workspace: 'asoc',
+      resumeUrl: `http://127.0.0.1:${mockPort}/webhook/creator-2`,
+      caseName: 'Case Analis Dua',
+      createdByUserId: 'usr_2',
+      createdByUsername: 'user2',
+      createdByName: 'Analis Dua',
+    });
+    assert.equal(c2.status, 201);
+    const c3 = await req(port, 'POST', '/api/approvals', {
+      workspace: 'asoc',
+      resumeUrl: `http://127.0.0.1:${mockPort}/webhook/creator-unknown`,
+      caseName: 'Case Tanpa Pembuat',
+    });
+    assert.equal(c3.status, 201);
+
+    const allCreatorsRes = await req(port, 'GET', '/api/approvals?status=pending');
+    assert.equal(allCreatorsRes.status, 200);
+    assert.equal(allCreatorsRes.json.items.length, 3);
+    assert.equal(allCreatorsRes.json.hasUnknownCreator, true);
+    assert.ok(Array.isArray(allCreatorsRes.json.creators));
+    assert.equal(allCreatorsRes.json.creators.length, 2);
+    assert.deepEqual(
+      allCreatorsRes.json.creators.map((x) => ({ name: x.name, pendingCount: x.pendingCount, totalCount: x.totalCount })),
+      [
+        { name: 'Analis Dua', pendingCount: 1, totalCount: 1 },
+        { name: 'Analis Satu', pendingCount: 1, totalCount: 1 },
+      ],
+    );
+
+    const byUser2 = await req(port, 'GET', '/api/approvals?status=pending&createdBy=user2');
+    assert.equal(byUser2.status, 200);
+    assert.deepEqual(byUser2.json.items.map((x) => x.caseName), ['Case Analis Dua']);
+
+    const othersForUser1 = await req(port, 'GET', '/api/approvals?status=pending&createdBy=others&currentAnalyst=Analis+Satu');
+    assert.equal(othersForUser1.status, 200);
+    assert.ok(!othersForUser1.json.items.some((x) => x.caseName === 'Case Analis Satu'));
+    assert.equal(othersForUser1.json.items.length, 2);
+
+    const meForUser1 = await req(port, 'GET', '/api/approvals?status=pending&createdBy=me&currentAnalyst=Analis+Satu');
+    assert.equal(meForUser1.status, 200);
+    assert.deepEqual(meForUser1.json.items.map((x) => x.caseName), ['Case Analis Satu']);
+
+    const unknownOnly = await req(port, 'GET', '/api/approvals?status=pending&createdBy=unknown');
+    assert.equal(unknownOnly.status, 200);
+    assert.deepEqual(unknownOnly.json.items.map((x) => x.caseName), ['Case Tanpa Pembuat']);
+
+    // 10. Resume host/port rewrite (auto same-host port fix & APPROVAL_REWRITE_RESUME_HOST=always)
+    const rewriteTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'diptera-approvals-rw-'));
+    const rwServerAuto = createServer({
+      dataDir: rewriteTmpDir,
+      env: {
+        DEFAULT_WORKSPACE: 'asoc',
+        ASOC_N8N_BASE_URL: mockBase,
+      },
+    });
+    await new Promise((r) => rwServerAuto.listen(0, '127.0.0.1', r));
+    const rwAutoPort = rwServerAuto.address().port;
+    try {
+      const mismatchedPortAppr = await req(rwAutoPort, 'POST', '/api/approvals', {
+        resumeUrl: 'http://127.0.0.1:5688/webhook-waiting/exec-port-fix',
+        caseName: 'Wrong Port Case',
+      });
+      assert.equal(mismatchedPortAppr.status, 201);
+      const beforeCalls = mockWebhookCalls.length;
+      const rwDecide = await req(rwAutoPort, 'POST', `/api/approvals/${mismatchedPortAppr.json.approval.id}/decide`, {
+        decision: 'approve',
+      });
+      assert.equal(rwDecide.status, 200);
+      assert.equal(mockWebhookCalls.length, beforeCalls + 1);
+      assert.equal(mockWebhookCalls[mockWebhookCalls.length - 1].pathname, '/webhook-waiting/exec-port-fix');
+    } finally {
+      rwServerAuto.close();
+      fs.rmSync(rewriteTmpDir, { recursive: true, force: true });
+    }
+
+    const rewriteAlwaysDir = fs.mkdtempSync(path.join(os.tmpdir(), 'diptera-approvals-rwa-'));
+    const rwServerAlways = createServer({
+      dataDir: rewriteAlwaysDir,
+      env: {
+        DEFAULT_WORKSPACE: 'asoc',
+        ASOC_N8N_BASE_URL: mockBase,
+        APPROVAL_REWRITE_RESUME_HOST: 'always',
+      },
+    });
+    await new Promise((r) => rwServerAlways.listen(0, '127.0.0.1', r));
+    const rwAlwaysPort = rwServerAlways.address().port;
+    try {
+      const remoteWrongPortAppr = await req(rwAlwaysPort, 'POST', '/api/approvals', {
+        resumeUrl: 'http://10.20.100.65:5688/webhook-waiting/exec-always-fix',
+        caseName: 'Always Rewrite Port Case',
+      });
+      assert.equal(remoteWrongPortAppr.status, 201);
+      const beforeCalls = mockWebhookCalls.length;
+      const rwAlwaysDecide = await req(rwAlwaysPort, 'POST', `/api/approvals/${remoteWrongPortAppr.json.approval.id}/decide`, {
+        decision: 'approve',
+      });
+      assert.equal(rwAlwaysDecide.status, 200);
+      assert.equal(mockWebhookCalls.length, beforeCalls + 1);
+      assert.equal(mockWebhookCalls[mockWebhookCalls.length - 1].pathname, '/webhook-waiting/exec-always-fix');
+    } finally {
+      rwServerAlways.close();
+      fs.rmSync(rewriteAlwaysDir, { recursive: true, force: true });
+    }
+
+    // 11. Bulk clear History & Approvals endpoints
     const clrHist = await req(port, 'DELETE', '/api/history?workspace=asoc');
     assert.equal(clrHist.status, 200);
     assert.equal(clrHist.json.ok, true);
@@ -638,7 +754,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(clrAppr.json.ok, true);
     assert.equal(clrAppr.json.counts.total, 0);
 
-    console.log('ALL_APPROVAL_TESTS_PASSED (9/9)');
+    console.log('ALL_APPROVAL_TESTS_PASSED (11/11)');
   } finally {
     server.close();
     secServer.close();

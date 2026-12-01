@@ -115,7 +115,7 @@ export function QueueView() {
     if (ws === 'asoc' && card.mode === 'repeating') {
       const r = card.repeatOptions || wsStore.repeatOptions;
       return {
-        caseIdMode: r.createIrisCase ? wsStore.settings.caseIdMode : 'manual',
+        caseIdMode: r.createIrisCase ? (card.forceManualCaseId ? 'manual' : wsStore.settings.caseIdMode) : 'manual',
         createIrisCase: Boolean(r.createIrisCase),
         updateIrisSummary: Boolean(r.updateIrisSummary),
         requireApproval: Boolean(r.requireApproval),
@@ -126,8 +126,8 @@ export function QueueView() {
       };
     }
     return {
-      caseIdMode: wsStore.settings.caseIdMode,
-      createIrisCase: ws === 'asoc' && wsStore.settings.caseIdMode === 'auto_iris',
+      caseIdMode: card.forceManualCaseId ? 'manual' : wsStore.settings.caseIdMode,
+      createIrisCase: ws === 'asoc',
       updateIrisSummary: true,
       requireApproval: true,
       sendEmailPdf: true,
@@ -137,11 +137,63 @@ export function QueueView() {
     };
   }
 
-  function needsManualCaseId(card: QueueCard, ws: WorkspaceId) {
-    if (ws === 'soc') return { showInput: true, required: true };
+  function caseIdControlSpec(card: QueueCard, ws: WorkspaceId) {
+    const wsStore = workspaces[ws];
+    if (ws === 'soc') {
+      return {
+        showInput: true,
+        required: true,
+        canOverride: false,
+        canReturnAuto: false,
+        autoLabel: '',
+        hint: 'Otomatis berurutan — bisa diubah manual.',
+      };
+    }
     const opts = getEffectiveOpts(card, ws);
-    if (opts.caseIdMode === 'auto_iris') return { showInput: false, required: false };
-    return { showInput: true, required: card.mode === 'reporting' || opts.updateIrisSummary };
+    if (card.mode === 'repeating' && !opts.createIrisCase) {
+      const needsExisting = opts.updateIrisSummary || opts.uploadGdoc || opts.appendSheet || opts.requireApproval;
+      if (needsExisting) {
+        return {
+          showInput: true,
+          required: true,
+          canOverride: false,
+          canReturnAuto: false,
+          autoLabel: '',
+          hint: 'Wajib isi Case ID IRIS existing untuk target repeating yang dipilih.',
+        };
+      }
+      if (!card.forceManualCaseId) {
+        return {
+          showInput: false,
+          required: false,
+          canOverride: true,
+          canReturnAuto: false,
+          autoLabel: 'Tidak diperlukan (Markdown saja)',
+          hint: 'Tidak membuat/mengubah case di IRIS.',
+        };
+      }
+    }
+    if (wsStore.settings.caseIdMode === 'auto_iris' && !card.forceManualCaseId) {
+      const N = getNumbering();
+      const lastCid = wsStore.counters?.lastIrisCaseId;
+      const nextEst = lastCid && N?.nextValue ? N.nextValue(lastCid) : null;
+      return {
+        showInput: false,
+        required: false,
+        canOverride: true,
+        canReturnAuto: false,
+        autoLabel: nextEst ? `Otomatis dari IRIS (estimasi ${formatCaseIdBadge(nextEst)})` : 'Otomatis dari IRIS (Mode Auto-IRIS)',
+        hint: '',
+      };
+    }
+    return {
+      showInput: true,
+      required: true,
+      canOverride: false,
+      canReturnAuto: wsStore.settings.caseIdMode === 'auto_iris',
+      autoLabel: '',
+      hint: 'Mode manual — nilai dikirim sebagai IRIS Case ID.',
+    };
   }
 
   async function checkHistoryCallback(historyId: string, curIrisId: string | null, opts: any): Promise<CardResult | null> {
@@ -258,7 +310,7 @@ export function QueueView() {
     const wsStore = workspaces[ws];
     if (card.busy) return;
 
-    const cidSpec = needsManualCaseId(card, ws);
+    const cidSpec = caseIdControlSpec(card, ws);
     for (const f of wsStore.settings.fields) {
       const req = f.role === 'caseId' ? cidSpec.required : Boolean(f.required);
       if (req && !String(card.values[f.key] ?? '').trim()) {
@@ -279,8 +331,10 @@ export function QueueView() {
     const tenant = String(card.values[localTnKey] || '').trim();
     const updatedValues = { ...card.values };
 
+    const shouldReserveCaseId = Boolean((ws === 'soc' || wsStore.settings.caseIdMode === 'manual') && card.caseIdAuto);
+
     // Atomic server counter reservation
-    if (card.mode === 'reporting' && serverOnline && ((tenant && (card.ticketAuto || !String(updatedValues[localTkKey] || '').trim())) || (ws === 'soc' && card.caseIdAuto))) {
+    if (card.mode === 'reporting' && serverOnline && ((tenant && (card.ticketAuto || !String(updatedValues[localTkKey] || '').trim())) || shouldReserveCaseId)) {
       try {
         const resv = await apiFetch<any>('/api/counters/reserve', {
           method: 'POST',
@@ -288,11 +342,11 @@ export function QueueView() {
             workspace: ws,
             tenant,
             reserveTicket: Boolean(tenant && (card.ticketAuto || !String(updatedValues[localTkKey] || '').trim())),
-            reserveCaseId: Boolean(ws === 'soc' && card.caseIdAuto),
+            reserveCaseId: shouldReserveCaseId,
           }),
         });
         if (resv?.ticketNumber) updatedValues[localTkKey] = resv.ticketNumber;
-        if (ws === 'soc' && resv?.irisCaseId) updatedValues[localCidKey] = resv.irisCaseId;
+        if (shouldReserveCaseId && resv?.irisCaseId) updatedValues[localCidKey] = resv.irisCaseId;
       } catch {}
     }
 
@@ -364,6 +418,7 @@ export function QueueView() {
           workspace: 'asoc',
           callbackUrl: effectiveCallbackUrl('asoc'),
           createdBy: currentUser ? (currentUser.displayName || currentUser.username) : null,
+          createdByUsername: currentUser?.username || null,
           createdByUserId: currentUser?.id || null,
         }));
       }
@@ -735,7 +790,7 @@ export function QueueView() {
             const tenantName = card.values[tnKey] || '';
             const ticketVal = card.values[tkKey] || '';
             const cidVal = card.irisCaseId || card.values[cidKey] || '';
-            const cidSpec = needsManualCaseId(card, activeWorkspace);
+            const cidSpec = caseIdControlSpec(card, activeWorkspace);
             const caseHref = cidVal ? irisCaseLink(cidVal, w.settings.irisBaseUrl) : null;
             const isDoneWithResult = card.status === 'done' && Boolean(card.result);
             const showForm = !isDoneWithResult || expandedFormsWhenDone.has(card.id);
@@ -837,8 +892,81 @@ export function QueueView() {
                                 return (
                                   <div key={field.key}>
                                     <Text type="supporting" color="secondary">{field.label}</Text>
-                                    <Text type="supporting">Otomatis dari IRIS (Mode Auto-IRIS)</Text>
+                                    <div className="dip-auto-case-box">
+                                      <Text type="supporting" className="mono">{cidSpec.autoLabel}</Text>
+                                      {cidSpec.canOverride ? (
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          label="Isi manual"
+                                          onClick={() => {
+                                            updateWorkspace(activeWorkspace, (prev) => {
+                                              const N = getNumbering();
+                                              const lastCid = prev.counters?.lastIrisCaseId || null;
+                                              const nextCards = prev.cards.map((c) => {
+                                                if (c.id !== card.id) return c;
+                                                const curVal = String(c.values[field.key] || '').trim();
+                                                const nextVal = !curVal && lastCid && N?.nextValue ? (N.nextValue(lastCid) || '') : curVal;
+                                                return {
+                                                  ...c,
+                                                  forceManualCaseId: true,
+                                                  caseIdAuto: !curVal,
+                                                  values: { ...c.values, [field.key]: nextVal },
+                                                };
+                                              });
+                                              return {
+                                                ...prev,
+                                                cards: recomputeTicketsFor(activeWorkspace, nextCards, prev.counters),
+                                              };
+                                            });
+                                          }}
+                                        />
+                                      ) : null}
+                                    </div>
+                                    {cidSpec.hint ? <Text type="supporting" color="secondary">{cidSpec.hint}</Text> : null}
                                   </div>
+                                );
+                              }
+                              if (field.role === 'caseId') {
+                                return (
+                                  <label key={field.key}>
+                                    <HStack hAlign="between" vAlign="center" style={{ marginBottom: 4 }}>
+                                      <Text type="supporting" color="secondary">{field.label}</Text>
+                                      {cidSpec.canReturnAuto ? (
+                                        <Button
+                                          size="sm"
+                                          variant="ghost"
+                                          label="Kembali otomatis"
+                                          onClick={() => {
+                                            updateWorkspace(activeWorkspace, (prev) => {
+                                              const nextCards = prev.cards.map((c) => {
+                                                if (c.id !== card.id) return c;
+                                                return {
+                                                  ...c,
+                                                  forceManualCaseId: false,
+                                                  caseIdAuto: false,
+                                                  values: { ...c.values, [field.key]: '' },
+                                                };
+                                              });
+                                              return {
+                                                ...prev,
+                                                cards: recomputeTicketsFor(activeWorkspace, nextCards, prev.counters),
+                                              };
+                                            });
+                                          }}
+                                        />
+                                      ) : null}
+                                    </HStack>
+                                    <input
+                                      type="text"
+                                      className="dip-native-input mono"
+                                      value={card.values[field.key] || ''}
+                                      placeholder={field.placeholder}
+                                      required={cidSpec.required}
+                                      onChange={(e) => updateFieldVal(card, field.key, field.role, e.target.value)}
+                                    />
+                                    {cidSpec.hint ? <Text type="supporting" color="secondary">{cidSpec.hint}</Text> : null}
+                                  </label>
                                 );
                               }
                               if (field.type === 'select') {
@@ -862,20 +990,7 @@ export function QueueView() {
                               if (field.type === 'textarea') {
                                 return (
                                   <label key={field.key} style={{ gridColumn: '1 / -1' }}>
-                                    <HStack hAlign="between" vAlign="center" style={{ marginBottom: 4 }}>
-                                      <Text type="supporting" color="secondary">{field.label}</Text>
-                                      <input
-                                        type="file"
-                                        accept=".json,.ndjson,.txt,.log"
-                                        aria-label="Muat file JSON alert"
-                                        onChange={async (e) => {
-                                          const file = e.target.files?.[0];
-                                          if (!file) return;
-                                          const text = await file.text();
-                                          updateFieldVal(card, field.key, field.role, text);
-                                        }}
-                                      />
-                                    </HStack>
+                                    <Text type="supporting" color="secondary">{field.label}</Text>
                                     <textarea
                                       className="dip-native-textarea mono"
                                       rows={6}
@@ -895,7 +1010,7 @@ export function QueueView() {
                                     className="dip-native-input mono"
                                     value={card.values[field.key] || ''}
                                     placeholder={field.placeholder}
-                                    required={field.role === 'caseId' ? cidSpec.required : Boolean(field.required)}
+                                    required={Boolean(field.required)}
                                     onChange={(e) => updateFieldVal(card, field.key, field.role, e.target.value)}
                                   />
                                 </label>

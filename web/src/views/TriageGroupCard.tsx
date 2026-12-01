@@ -240,8 +240,20 @@ export function TriageGroupCard({
           <Button size="sm" variant="ghost" label="Abaikan" onClick={() => handleDismiss(null)} />
           <Button
             size="sm"
+            variant="secondary"
+            label={`Lihat ${subAlerts.length} Alert (Discover)`}
+            onClick={() => openInspector({
+              source: isBatch24h ? 'batch24h' : 'queue',
+              backView,
+              groupId: group.group_id,
+              title: group.incident_title,
+              tenant: group.tenant_mapped || 'unassigned',
+            })}
+          />
+          <Button
+            size="sm"
             variant="ghost"
-            label={expanded ? `Sembunyikan Alert (${subAlerts.length})` : `Lihat ${subAlerts.length} Alert`}
+            label={expanded ? 'Tutup Pratinjau' : 'Pratinjau Cepat'}
             onClick={() => setExpanded((e) => !e)}
           />
         </HStack>
@@ -315,11 +327,12 @@ export function TriageGroupCard({
                               variant="secondary"
                               label="Inspeksi"
                               onClick={() => openInspector({
-                                alert: norm,
-                                backView,
-                                groupTitle: group.incident_title,
                                 source: isBatch24h ? 'batch24h' : 'queue',
+                                backView,
                                 groupId: group.group_id,
+                                title: group.incident_title,
+                                tenant: group.tenant_mapped || 'unassigned',
+                                initialExpandedAlertId: al.alert_id,
                               })}
                             />
                             <Button

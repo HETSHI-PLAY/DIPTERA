@@ -59,11 +59,18 @@ export interface ExcludePreviewContext {
 }
 
 export interface InspectorTarget {
-  alert: any;
+  source: 'queue' | 'batch24h' | 'history' | 'live';
   backView: ViewId;
-  groupTitle?: string;
-  source?: 'queue' | 'batch24h' | 'live' | 'history';
   groupId?: string;
+  title?: string;
+  tenant?: string;
+  alerts?: any[];
+  alert?: any;
+  badges?: Array<{
+    label: string;
+    variant?: 'error' | 'warning' | 'neutral' | 'success' | 'info' | 'teal' | 'purple' | 'cyan' | 'blue';
+  }>;
+  initialExpandedAlertId?: string;
 }
 
 interface AppContextValue {
@@ -162,7 +169,8 @@ function makeEmptyCard(ws: WorkspaceId, mode: AsocMode, settings: WorkspaceSetti
     values: cardValues,
     ticketAuto: Boolean(tk && !cardValues[tk]),
     ticketFor: null,
-    caseIdAuto: Boolean(ws === 'soc' && ck && !cardValues[ck]),
+    caseIdAuto: Boolean((ws === 'soc' || settings.caseIdMode === 'manual') && ck && !cardValues[ck]),
+    forceManualCaseId: false,
     status: 'idle',
     busy: false,
     collapsed: false,
@@ -351,6 +359,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               ticketAuto: c.ticketAuto,
               ticketFor: c.ticketFor,
               caseIdAuto: c.caseIdAuto,
+              forceManualCaseId: Boolean(c.forceManualCaseId),
               status: c.status,
               collapsed: c.collapsed,
               waitingUrl: c.waitingUrl,
@@ -375,6 +384,7 @@ export function AppProvider({ children }: { children: ReactNode }) {
               ticketAuto: c.ticketAuto,
               ticketFor: c.ticketFor,
               caseIdAuto: c.caseIdAuto,
+              forceManualCaseId: Boolean(c.forceManualCaseId),
               status: c.status,
               collapsed: c.collapsed,
               waitingUrl: c.waitingUrl,
@@ -431,10 +441,11 @@ export function AppProvider({ children }: { children: ReactNode }) {
       tenantKey: tn,
     });
 
-    if (ws === 'soc' && w.settings.autoNumber !== false && N.nextValue) {
+    if (w.settings.autoNumber !== false && N.nextValue) {
       let cursor = counters.lastIrisCaseId || null;
       for (const c of cards) {
-        if (c.status === 'idle' && c.caseIdAuto) {
+        const wantsAutoCid = ws === 'soc' || w.settings.caseIdMode === 'manual' || Boolean(c.forceManualCaseId);
+        if (c.status === 'idle' && c.caseIdAuto && wantsAutoCid) {
           const next = cursor ? N.nextValue(cursor) : '';
           c.values[cid] = next || '';
           if (next) cursor = next;

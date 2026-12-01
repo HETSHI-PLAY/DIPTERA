@@ -8,7 +8,6 @@ import { HStack } from '@astryxdesign/core/HStack';
 import { VStack } from '@astryxdesign/core/VStack';
 import { useApp } from '../context/AppContext';
 import { fmtWib, formatCaseIdBadge } from '../lib/api';
-import { normalizeSubAlertRow } from '../lib/flattenAlert';
 import { CopyButton } from '../components/CopyButton';
 
 export function TriageHistoryView() {
@@ -48,7 +47,18 @@ export function TriageHistoryView() {
         method: 'POST',
         body: '{}',
       });
-      toast({ type: 'info', title: `${res?.alerts?.length || 0} alert berhasil ditarik ulang dari Wazuh` });
+      const fetchedAlerts: any[] = Array.isArray(res?.alerts) ? res.alerts : [];
+      toast({ type: 'info', title: `${fetchedAlerts.length} alert berhasil ditarik ulang dari Wazuh` });
+      if (fetchedAlerts.length > 0) {
+        const entry = items.find((it) => it.history_id === historyId);
+        openInspector({
+          source: 'history',
+          backView: 'triage-history',
+          title: entry?.incident_title || `Audit Triage (${entry?.tenant_mapped || entry?.tenant || ''})`,
+          tenant: entry?.tenant_mapped || entry?.tenant || '—',
+          alerts: fetchedAlerts,
+        });
+      }
       await fetchHistory();
     } catch (err: any) {
       toast({ type: 'error', title: `Gagal menarik ulang dari Wazuh: ${err.message}` });
@@ -127,16 +137,18 @@ export function TriageHistoryView() {
                         isLoading={fetchingId === entry.history_id}
                         onClick={() => fetchFromWazuh(entry.history_id)}
                       />
-                      {firstAlert ? (
+                      {Array.isArray(entry.alerts) && entry.alerts.length > 0 ? (
                         <>
                           <Button
                             size="sm"
                             variant="ghost"
-                            label="Inspeksi Alert"
+                            label={`Inspeksi ${entry.alerts.length} Alert`}
                             onClick={() => openInspector({
-                              alert: normalizeSubAlertRow(firstAlert, entry.tenant_mapped),
-                              backView: 'triage-history',
                               source: 'history',
+                              backView: 'triage-history',
+                              title: entry.incident_title || entry.history_id,
+                              tenant: entry.tenant_mapped || entry.tenant || '—',
+                              alerts: entry.alerts,
                             })}
                           />
                           <Button
