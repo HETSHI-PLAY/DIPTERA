@@ -142,6 +142,16 @@ function parseBoolEnv(val) {
   return s === 'true' || s === '1' || s === 'yes';
 }
 
+function parseRewriteResumeMode(val) {
+  if (val === undefined || val === null || String(val).trim() === '') return 'port';
+  const s = String(val).trim().toLowerCase();
+  if (s === 'always' || s === 'all' || s === 'force') return 'always';
+  if (s === 'false' || s === '0' || s === 'no' || s === 'off') return 'false';
+  if (s === 'port') return 'port';
+  if (s === 'true' || s === '1' || s === 'yes' || s === 'on' || s === 'localhost' || s === 'auto') return 'auto';
+  return 'port';
+}
+
 function parseHttpUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return null;
@@ -166,12 +176,18 @@ function isHostAllowed(urlObj, allowedHosts) {
   return allowedHosts.includes(host) || allowedHosts.includes(hostname);
 }
 
-function resolveResumeUrl(rawUrl, wsBaseUrl, rewriteLocalhost) {
+function resolveResumeUrl(rawUrl, wsBaseUrl, rewriteMode) {
   const u = parseHttpUrl(rawUrl);
   if (!u) return null;
-  if (rewriteLocalhost && isLocalHostname(u.hostname)) {
-    const b = parseHttpUrl(wsBaseUrl);
-    if (b && !isLocalHostname(b.hostname)) {
+  const mode = rewriteMode === true
+    ? 'auto'
+    : (rewriteMode === false || rewriteMode === 'false' || !rewriteMode ? 'false' : String(rewriteMode));
+  if (mode === 'false') return u.toString();
+  const b = parseHttpUrl(wsBaseUrl);
+  if (b) {
+    const sameHostDiffPort = u.hostname.toLowerCase() === b.hostname.toLowerCase() && u.host.toLowerCase() !== b.host.toLowerCase();
+    const localToRemote = mode === 'auto' && isLocalHostname(u.hostname) && !isLocalHostname(b.hostname);
+    if (mode === 'always' || sameHostDiffPort || localToRemote) {
       u.protocol = b.protocol;
       u.host = b.host;
     }
@@ -253,6 +269,21 @@ function sendWebhookResume({ url, method = 'POST', payload = {}, timeoutMs = DEF
   });
 }
 
+function summarizeWebhookErrorBody(rawBody) {
+  const raw = String(rawBody || '').trim();
+  if (!raw) return '';
+  try {
+    const parsed = JSON.parse(raw);
+    if (parsed && typeof parsed === 'object') {
+      const parts = [parsed.message, parsed.hint, parsed.error]
+        .map((v) => (v == null ? '' : String(v).trim()))
+        .filter(Boolean);
+      if (parts.length) return parts.join(' — ').slice(0, 240);
+    }
+  } catch {}
+  return raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
+}
+
 function checkApprovalSecret(req, secret, secretHash = '') {
   if (!secret && !secretHash) return true;
   const provided = String(req.headers['x-diptera-secret'] || '').trim();
@@ -315,7 +346,7 @@ function parseEnvConfig(env = process.env) {
     approvalSecret: String(env.APPROVAL_API_SECRET || '').trim(),
     approvalSecretHash: String(env.APPROVAL_API_SECRET_HASH || '').trim(),
     approvalAllowedHosts,
-    approvalRewriteResumeHost: parseBoolEnv(env.APPROVAL_REWRITE_RESUME_HOST),
+    approvalRewriteResumeHost: parseRewriteResumeMode(env.APPROVAL_REWRITE_RESUME_HOST),
     approvalAllowInsecureTls: parseBoolEnv(env.APPROVAL_ALLOW_INSECURE_TLS),
     approvalResumeTimeoutMs: Math.max(2000, Number(env.APPROVAL_RESUME_TIMEOUT_MS) || DEFAULT_APPROVAL_RESUME_TIMEOUT_MS),
     hasPgConfig,
@@ -1897,9 +1928,11 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       }
 
       const n8nStatus = resp?.statusCode ?? null;
+      const bodyDetail = resp?.body ? summarizeWebhookErrorBody(resp.body) : '';
+      const methodLabel = String(rec.resumeMethod || 'POST').toUpperCase();
       const errMsg = netErr
-        ? netErr.message
-        : `Webhook n8n membalas HTTP ${n8nStatus}`;
+        ? `${netErr.message} (${methodLabel} ${prep.targetUrl})`
+        : `Webhook n8n membalas HTTP ${n8nStatus} (${methodLabel} ${prep.targetUrl})${bodyDetail ? ' — ' + bodyDetail : ''}`;
       const expiredHint = [404, 409, 410].includes(n8nStatus);
 
       const updatedRecord = await withLock(() => {
@@ -1921,6 +1954,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           error: errMsg,
           n8nStatus,
           expiredHint,
+          targetUrl: prep.targetUrl,
           approval: updatedRecord,
           counts: approvalCounts(),
         },
@@ -2217,7 +2251,11 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
 
         if (netErr || !resp || resp.statusCode < 200 || resp.statusCode >= 300) {
           const n8nStatus = resp?.statusCode ?? null;
-          const errMsg = netErr ? netErr.message : `Webhook n8n membalas HTTP ${n8nStatus}`;
+          const bodyDetail = resp?.body ? summarizeWebhookErrorBody(resp.body) : '';
+          const methodLabel = String(rec.resumeMethod || 'POST').toUpperCase();
+          const errMsg = netErr
+            ? `${netErr.message} (${methodLabel} ${prep.targetUrl})`
+            : `Webhook n8n membalas HTTP ${n8nStatus} (${methodLabel} ${prep.targetUrl})${bodyDetail ? ' — ' + bodyDetail : ''}`;
           const expiredHint = [404, 409, 410].includes(n8nStatus);
           const updatedRecord = await withLock(() => {
             const target = rejections.find((x) => x.id === id);

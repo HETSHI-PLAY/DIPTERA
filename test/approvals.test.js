@@ -416,6 +416,9 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(staleDecide.status, 502);
     assert.equal(staleDecide.json.expiredHint, true);
     assert.equal(staleDecide.json.n8nStatus, 404);
+    assert.ok(staleDecide.json.error.includes('HTTP 404'));
+    assert.ok(staleDecide.json.error.includes('/webhook-waiting/exec-gone-505'));
+    assert.ok(staleDecide.json.error.includes('Execution not found'));
 
     const markExp = await req(port, 'PATCH', `/api/approvals/${staleId}`, { status: 'expired' });
     assert.equal(markExp.status, 200);
@@ -633,7 +636,65 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
       assert.ok(multipartDecoded.includes('"wazuh-alerts-4.x-2026.11.24"'));
     }
 
-    // 9. Bulk clear History & Approvals endpoints
+    // 9. Resume host/port rewrite (default port fix & APPROVAL_REWRITE_RESUME_HOST=always)
+    const rewriteTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'diptera-approvals-rw-'));
+    const rwServerAuto = createServer({
+      dataDir: rewriteTmpDir,
+      env: {
+        DEFAULT_WORKSPACE: 'asoc',
+        ASOC_N8N_BASE_URL: mockBase,
+      },
+    });
+    await new Promise((r) => rwServerAuto.listen(0, '127.0.0.1', r));
+    const rwAutoPort = rwServerAuto.address().port;
+    try {
+      const mismatchedPortAppr = await req(rwAutoPort, 'POST', '/api/approvals', {
+        resumeUrl: 'http://127.0.0.1:5688/webhook-waiting/exec-port-fix',
+        caseName: 'Wrong Port Case',
+      });
+      assert.equal(mismatchedPortAppr.status, 201);
+      const beforeCalls = mockWebhookCalls.length;
+      const rwDecide = await req(rwAutoPort, 'POST', `/api/approvals/${mismatchedPortAppr.json.approval.id}/decide`, {
+        decision: 'approve',
+      });
+      assert.equal(rwDecide.status, 200);
+      assert.equal(mockWebhookCalls.length, beforeCalls + 1);
+      assert.equal(mockWebhookCalls[mockWebhookCalls.length - 1].pathname, '/webhook-waiting/exec-port-fix');
+    } finally {
+      rwServerAuto.close();
+      fs.rmSync(rewriteTmpDir, { recursive: true, force: true });
+    }
+
+    const rewriteAlwaysDir = fs.mkdtempSync(path.join(os.tmpdir(), 'diptera-approvals-rwa-'));
+    const rwServerAlways = createServer({
+      dataDir: rewriteAlwaysDir,
+      env: {
+        DEFAULT_WORKSPACE: 'asoc',
+        ASOC_N8N_BASE_URL: mockBase,
+        APPROVAL_REWRITE_RESUME_HOST: 'always',
+      },
+    });
+    await new Promise((r) => rwServerAlways.listen(0, '127.0.0.1', r));
+    const rwAlwaysPort = rwServerAlways.address().port;
+    try {
+      const remoteWrongPortAppr = await req(rwAlwaysPort, 'POST', '/api/approvals', {
+        resumeUrl: 'http://10.20.100.65:5688/webhook-waiting/exec-always-fix',
+        caseName: 'Always Rewrite Port Case',
+      });
+      assert.equal(remoteWrongPortAppr.status, 201);
+      const beforeCalls = mockWebhookCalls.length;
+      const rwAlwaysDecide = await req(rwAlwaysPort, 'POST', `/api/approvals/${remoteWrongPortAppr.json.approval.id}/decide`, {
+        decision: 'approve',
+      });
+      assert.equal(rwAlwaysDecide.status, 200);
+      assert.equal(mockWebhookCalls.length, beforeCalls + 1);
+      assert.equal(mockWebhookCalls[mockWebhookCalls.length - 1].pathname, '/webhook-waiting/exec-always-fix');
+    } finally {
+      rwServerAlways.close();
+      fs.rmSync(rewriteAlwaysDir, { recursive: true, force: true });
+    }
+
+    // 10. Bulk clear History & Approvals endpoints
     const clrHist = await req(port, 'DELETE', '/api/history?workspace=asoc');
     assert.equal(clrHist.status, 200);
     assert.equal(clrHist.json.ok, true);
@@ -643,7 +704,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(clrAppr.json.ok, true);
     assert.equal(clrAppr.json.counts.total, 0);
 
-    console.log('ALL_APPROVAL_TESTS_PASSED (9/9)');
+    console.log('ALL_APPROVAL_TESTS_PASSED (10/10)');
   } finally {
     server.close();
     secServer.close();
