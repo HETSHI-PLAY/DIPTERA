@@ -3296,11 +3296,13 @@
       triggerBtn.textContent = 'Mengirim…';
     }
     try {
+      const rejItem = (state.openRejections || []).find((r) => r.id === rejectionId);
       const resp = await apiFetch('/api/rejections/' + encodeURIComponent(rejectionId) + '/complete', {
         method: 'POST',
         body: JSON.stringify({
           completedBy: state.analystName.trim() || null,
           skipResume: Boolean(opts.skipResume),
+          n8nBaseUrl: (wsState(rejItem?.workspace).settings.baseUrl || '').trim() || undefined,
         }),
       });
       if (resp?.resumedN8n) {
@@ -3378,6 +3380,7 @@
           decision,
           reason: String(reason || '').trim(),
           decidedBy: state.analystName.trim(),
+          n8nBaseUrl: (wsState(item.workspace).settings.baseUrl || '').trim() || undefined,
         }),
       });
       state.approvalDraftReasons.delete(item.id);

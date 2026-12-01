@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 
-const { createServer } = require('../src/server.js');
+const { createServer, resolveResumeUrl } = require('../src/server.js');
 
 function req(port, method, urlPath, body, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
@@ -636,7 +636,26 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
       assert.ok(multipartDecoded.includes('"wazuh-alerts-4.x-2026.11.24"'));
     }
 
-    // 9. Resume host/port rewrite (default port fix & APPROVAL_REWRITE_RESUME_HOST=always)
+    // 9. Resume host/port rewrite (default port fix, auto cross-host preservation, & APPROVAL_REWRITE_RESUME_HOST=always)
+    assert.equal(
+      resolveResumeUrl(
+        'http://10.20.100.65:5688/webhook-waiting/6295?signature=abc',
+        'http://10.20.100.134:5678',
+        'auto',
+        ['http://10.20.100.65:5678', 'http://10.20.100.134:5678'],
+      ),
+      'http://10.20.100.65:5678/webhook-waiting/6295?signature=abc',
+    );
+    assert.equal(
+      resolveResumeUrl(
+        'http://10.20.100.65:5678/webhook-waiting/6295',
+        'http://10.20.100.134:5678',
+        'auto',
+        ['http://10.20.100.65:5678'],
+      ),
+      'http://10.20.100.65:5678/webhook-waiting/6295',
+    );
+
     const rewriteTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'diptera-approvals-rw-'));
     const rwServerAuto = createServer({
       dataDir: rewriteTmpDir,
@@ -649,7 +668,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     const rwAutoPort = rwServerAuto.address().port;
     try {
       const mismatchedPortAppr = await req(rwAutoPort, 'POST', '/api/approvals', {
-        resumeUrl: 'http://127.0.0.1:5688/webhook-waiting/exec-port-fix',
+        resumeUrl: 'http://127.0.0.1:5678/webhook-waiting/exec-port-fix',
         caseName: 'Wrong Port Case',
       });
       assert.equal(mismatchedPortAppr.status, 201);
@@ -678,7 +697,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     const rwAlwaysPort = rwServerAlways.address().port;
     try {
       const remoteWrongPortAppr = await req(rwAlwaysPort, 'POST', '/api/approvals', {
-        resumeUrl: 'http://10.20.100.65:5688/webhook-waiting/exec-always-fix',
+        resumeUrl: 'http://10.20.100.65:5678/webhook-waiting/exec-always-fix',
         caseName: 'Always Rewrite Port Case',
       });
       assert.equal(remoteWrongPortAppr.status, 201);

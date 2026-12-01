@@ -176,20 +176,41 @@ function isHostAllowed(urlObj, allowedHosts) {
   return allowedHosts.includes(host) || allowedHosts.includes(hostname);
 }
 
-function resolveResumeUrl(rawUrl, wsBaseUrl, rewriteMode) {
+function resolveResumeUrl(rawUrl, wsBaseUrl, rewriteMode, extraBaseUrls = []) {
   const u = parseHttpUrl(rawUrl);
   if (!u) return null;
   const mode = rewriteMode === true
     ? 'auto'
     : (rewriteMode === false || rewriteMode === 'false' || !rewriteMode ? 'false' : String(rewriteMode));
   if (mode === 'false') return u.toString();
-  const b = parseHttpUrl(wsBaseUrl);
-  if (b) {
-    const sameHostDiffPort = u.hostname.toLowerCase() === b.hostname.toLowerCase() && u.host.toLowerCase() !== b.host.toLowerCase();
-    const localToRemote = mode === 'auto' && isLocalHostname(u.hostname) && !isLocalHostname(b.hostname);
-    if (mode === 'always' || sameHostDiffPort || localToRemote) {
-      u.protocol = b.protocol;
-      u.host = b.host;
+
+  const candidates = [wsBaseUrl, ...(Array.isArray(extraBaseUrls) ? extraBaseUrls : [])]
+    .map(parseHttpUrl)
+    .filter(Boolean);
+  if (!candidates.length) return u.toString();
+
+  if (mode === 'always') {
+    const b = candidates[0];
+    u.protocol = b.protocol;
+    u.host = b.host;
+    return u.toString();
+  }
+
+  const targetHost = u.hostname.toLowerCase();
+  const sameHost = candidates.find(
+    (b) => b.hostname.toLowerCase() === targetHost && b.host.toLowerCase() !== u.host.toLowerCase(),
+  );
+  if (sameHost) {
+    u.protocol = sameHost.protocol;
+    u.host = sameHost.host;
+    return u.toString();
+  }
+
+  if (mode === 'auto' && isLocalHostname(u.hostname)) {
+    const remote = candidates.find((b) => !isLocalHostname(b.hostname));
+    if (remote) {
+      u.protocol = remote.protocol;
+      u.host = remote.host;
     }
   }
   return u.toString();
@@ -1841,7 +1862,13 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           });
         }
         const wsBase = envCfg.workspaces[normalizeWorkspace(record.workspace, 'asoc')]?.baseUrl;
-        const targetUrl = resolveResumeUrl(record.resumeUrl, wsBase, envCfg.approvalRewriteResumeHost);
+        const allWsBases = [
+          wsBase,
+          envCfg.workspaces.asoc?.baseUrl,
+          envCfg.workspaces.soc?.baseUrl,
+          payload?.n8nBaseUrl,
+        ].filter(Boolean);
+        const targetUrl = resolveResumeUrl(record.resumeUrl, wsBase, envCfg.approvalRewriteResumeHost, allWsBases);
         const parsedTarget = parseHttpUrl(targetUrl);
         if (!parsedTarget) {
           throw Object.assign(new Error('resumeUrl approval tidak valid'), { status: 400 });
@@ -2195,7 +2222,13 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         let targetUrl = null;
         if (needResume) {
           const wsBase = envCfg.workspaces[normalizeWorkspace(record.workspace, 'asoc')]?.baseUrl;
-          targetUrl = resolveResumeUrl(record.resumeUrl, wsBase, envCfg.approvalRewriteResumeHost);
+          const allWsBases = [
+            wsBase,
+            envCfg.workspaces.asoc?.baseUrl,
+            envCfg.workspaces.soc?.baseUrl,
+            payload?.n8nBaseUrl,
+          ].filter(Boolean);
+          targetUrl = resolveResumeUrl(record.resumeUrl, wsBase, envCfg.approvalRewriteResumeHost, allWsBases);
           const parsedTarget = parseHttpUrl(targetUrl);
           if (!parsedTarget) {
             throw Object.assign(new Error('resumeUrl penolakan tidak valid'), { status: 400 });
@@ -3111,4 +3144,4 @@ if (require.main === module) {
   process.on('SIGTERM', stop);
 }
 
-module.exports = { createServer, createStore, parseEnvConfig, normalizeWorkspace, lanUrls, isLocalHostname, isVirtualInterface, inContainer };
+module.exports = { createServer, createStore, parseEnvConfig, normalizeWorkspace, resolveResumeUrl, lanUrls, isLocalHostname, isVirtualInterface, inContainer };
