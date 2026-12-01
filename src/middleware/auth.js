@@ -224,14 +224,6 @@ function createAuthStore(options = {}) {
     failedAttempts.delete(rateLimitKey(clientIp, username));
   }
 
-  function clearFailedAttemptsForUsername(username) {
-    const suffix = `|${String(username || '').trim().replace(/^@+/, '').toLowerCase()}`;
-    if (suffix === '|') return;
-    for (const k of failedAttempts.keys()) {
-      if (k.endsWith(suffix)) failedAttempts.delete(k);
-    }
-  }
-
   async function countUsers() {
     if (pgBackend) {
       const res = await pgBackend.query('SELECT COUNT(*)::int AS cnt FROM users');
@@ -357,7 +349,7 @@ function createAuthStore(options = {}) {
   }
 
   async function login({ username, password, userAgent = '', clientIp = '' }) {
-    const cleanUser = String(username || '').trim().replace(/^@+/, '');
+    const cleanUser = String(username || '').trim();
     const rawPw = typeof password === 'string' ? password : '';
     if (!cleanUser || !rawPw) {
       throw Object.assign(new Error('Username dan password wajib diisi'), { status: 400 });
@@ -487,7 +479,6 @@ function createAuthStore(options = {}) {
       user.updated_at = now;
     }
 
-    clearFailedAttemptsForUsername(user.username);
     await revokeUserSessions(userId, currentToken);
     return { ok: true };
   }
@@ -534,7 +525,6 @@ function createAuthStore(options = {}) {
         passwordHash,
         isActive: true,
       });
-      clearFailedAttemptsForUsername(cleanUsername);
       return sanitizeUser(inserted);
     } catch (err) {
       if (err && err.code === '23505') {
@@ -554,10 +544,7 @@ function createAuthStore(options = {}) {
       ? validateDisplayName(payload.displayName, target.username)
       : target.display_name;
     const nextRole = payload.role !== undefined ? validateRole(payload.role) : target.role;
-    const hasActiveFlag = payload.isActive !== undefined || payload.active !== undefined;
-    const nextIsActive = hasActiveFlag
-      ? Boolean(payload.isActive !== undefined ? payload.isActive : payload.active)
-      : Boolean(target.is_active);
+    const nextIsActive = payload.isActive !== undefined ? Boolean(payload.isActive) : Boolean(target.is_active);
     const hasPasswordChange = payload.password !== undefined && payload.password !== null && payload.password !== '';
     const nextPasswordHash = hasPasswordChange ? hashPassword(validatePassword(payload.password)) : target.password_hash;
 
@@ -597,10 +584,7 @@ function createAuthStore(options = {}) {
     if (!nextIsActive) {
       await revokeUserSessions(targetId, null);
     } else if (hasPasswordChange) {
-      clearFailedAttemptsForUsername(target.username);
       await revokeUserSessions(targetId, actorUser && actorUser.id === targetId ? currentToken : null);
-    } else if (!target.is_active && nextIsActive) {
-      clearFailedAttemptsForUsername(target.username);
     }
 
     return sanitizeUser(updatedRow);

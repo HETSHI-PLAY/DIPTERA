@@ -1,16 +1,3 @@
-FROM node:22-alpine AS builder
-
-WORKDIR /app
-
-COPY package.json package-lock.json ./
-RUN npm ci
-
-COPY tsconfig.json vite.config.ts ./
-COPY web/ ./web/
-COPY src/services/ ./src/services/
-
-RUN npm run build
-
 FROM node:22-alpine
 
 WORKDIR /app
@@ -25,8 +12,7 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 
 COPY src/ ./src/
-COPY public/favicon.svg ./public/favicon.svg
-COPY --from=builder /app/dist ./dist
+COPY public/ ./public/
 
 RUN mkdir -p /app/data && chown -R node:node /app
 

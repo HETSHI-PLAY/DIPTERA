@@ -416,9 +416,6 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(staleDecide.status, 502);
     assert.equal(staleDecide.json.expiredHint, true);
     assert.equal(staleDecide.json.n8nStatus, 404);
-    assert.ok(staleDecide.json.error.includes('HTTP 404'));
-    assert.ok(staleDecide.json.error.includes('/webhook-waiting/exec-gone-505'));
-    assert.ok(staleDecide.json.error.includes('Execution not found'));
 
     const markExp = await req(port, 'PATCH', `/api/approvals/${staleId}`, { status: 'expired' });
     assert.equal(markExp.status, 200);
@@ -443,21 +440,26 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     const rejSecOk = await req(secPort, 'POST', '/api/rejections', { caseName: 'Auth Rejection' }, { 'X-Diptera-Secret': 'super-secret-token' });
     assert.equal(rejSecOk.status, 201);
 
-    // 7. Built React + Astryx UI assets contain Approval menu, Global Rejection Banner, and handlers
+    // 7. UI assets contain Approval menu, Global Rejection Banner, and handlers
     const htmlRes = await req(port, 'GET', '/');
     assert.equal(htmlRes.status, 200);
-    const jsAssets = [...htmlRes.text.matchAll(/\/assets\/[a-zA-Z0-9._-]+\.js/g)].map((m) => m[0]);
-    const cssAssets = [...htmlRes.text.matchAll(/\/assets\/[a-zA-Z0-9._-]+\.css/g)].map((m) => m[0]);
-    assert.ok(jsAssets.length >= 1 && cssAssets.length >= 1);
-    const jsText = (await Promise.all(jsAssets.map((p) => req(port, 'GET', p)))).map((r) => r.text).join('\n');
-    const cssText = (await Promise.all(cssAssets.map((p) => req(port, 'GET', p)))).map((r) => r.text).join('\n');
-    assert.ok(jsText.includes('tab-approvals'));
-    assert.ok(jsText.includes('view-approvals'));
-    assert.ok(jsText.includes('approvals-list'));
-    assert.ok(jsText.includes('rejection-banner'));
-    assert.ok(jsText.includes('/decide'));
-    assert.ok(jsText.includes('/complete'));
-    assert.ok(cssText.includes('dip-shell'));
+    assert.ok(htmlRes.text.includes('id="tab-approvals"'));
+    assert.ok(htmlRes.text.includes('id="view-approvals"'));
+    assert.ok(htmlRes.text.includes('id="approvals-list"'));
+    assert.ok(htmlRes.text.includes('id="rejection-banner"'));
+
+    const jsRes = await req(port, 'GET', '/js/app.js');
+    assert.equal(jsRes.status, 200);
+    assert.ok(jsRes.text.includes('submitApprovalDecision'));
+    assert.ok(jsRes.text.includes('renderApprovalsList'));
+    assert.ok(jsRes.text.includes('renderRejectionBanner'));
+    assert.ok(jsRes.text.includes('completeRejection'));
+    assert.ok(jsRes.text.includes('markApprovalRevised'));
+
+    const cssRes = await req(port, 'GET', '/css/styles.css');
+    assert.equal(cssRes.status, 200);
+    assert.ok(cssRes.text.includes('.approval-card'));
+    assert.ok(cssRes.text.includes('.rejection-banner'));
 
     // 8. Validate Alpha Reporter v2 (1).json structure and IF expressions (if present locally)
     const wfPath = path.join(__dirname, '..', 'workflows', 'Alpha Reporter v2 (1).json');
@@ -631,123 +633,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
       assert.ok(multipartDecoded.includes('"wazuh-alerts-4.x-2026.11.24"'));
     }
 
-    // 9. Creator filter (createdBy, others, me, unknown, creators list)
-    await req(port, 'DELETE', '/api/approvals?workspace=all&status=all');
-    const c1 = await req(port, 'POST', '/api/approvals', {
-      workspace: 'asoc',
-      resumeUrl: `http://127.0.0.1:${mockPort}/webhook/creator-1`,
-      caseName: 'Case Analis Satu',
-      createdByUserId: 'usr_1',
-      createdByUsername: 'user1',
-      createdByName: 'Analis Satu',
-    });
-    assert.equal(c1.status, 201);
-    const c2 = await req(port, 'POST', '/api/approvals', {
-      workspace: 'asoc',
-      resumeUrl: `http://127.0.0.1:${mockPort}/webhook/creator-2`,
-      caseName: 'Case Analis Dua',
-      createdByUserId: 'usr_2',
-      createdByUsername: 'user2',
-      createdByName: 'Analis Dua',
-    });
-    assert.equal(c2.status, 201);
-    const c3 = await req(port, 'POST', '/api/approvals', {
-      workspace: 'asoc',
-      resumeUrl: `http://127.0.0.1:${mockPort}/webhook/creator-unknown`,
-      caseName: 'Case Tanpa Pembuat',
-    });
-    assert.equal(c3.status, 201);
-
-    const allCreatorsRes = await req(port, 'GET', '/api/approvals?status=pending');
-    assert.equal(allCreatorsRes.status, 200);
-    assert.equal(allCreatorsRes.json.items.length, 3);
-    assert.equal(allCreatorsRes.json.hasUnknownCreator, true);
-    assert.ok(Array.isArray(allCreatorsRes.json.creators));
-    assert.equal(allCreatorsRes.json.creators.length, 2);
-    assert.deepEqual(
-      allCreatorsRes.json.creators.map((x) => ({ name: x.name, pendingCount: x.pendingCount, totalCount: x.totalCount })),
-      [
-        { name: 'Analis Dua', pendingCount: 1, totalCount: 1 },
-        { name: 'Analis Satu', pendingCount: 1, totalCount: 1 },
-      ],
-    );
-
-    const byUser2 = await req(port, 'GET', '/api/approvals?status=pending&createdBy=user2');
-    assert.equal(byUser2.status, 200);
-    assert.deepEqual(byUser2.json.items.map((x) => x.caseName), ['Case Analis Dua']);
-
-    const othersForUser1 = await req(port, 'GET', '/api/approvals?status=pending&createdBy=others&currentAnalyst=Analis+Satu');
-    assert.equal(othersForUser1.status, 200);
-    assert.ok(!othersForUser1.json.items.some((x) => x.caseName === 'Case Analis Satu'));
-    assert.equal(othersForUser1.json.items.length, 2);
-
-    const meForUser1 = await req(port, 'GET', '/api/approvals?status=pending&createdBy=me&currentAnalyst=Analis+Satu');
-    assert.equal(meForUser1.status, 200);
-    assert.deepEqual(meForUser1.json.items.map((x) => x.caseName), ['Case Analis Satu']);
-
-    const unknownOnly = await req(port, 'GET', '/api/approvals?status=pending&createdBy=unknown');
-    assert.equal(unknownOnly.status, 200);
-    assert.deepEqual(unknownOnly.json.items.map((x) => x.caseName), ['Case Tanpa Pembuat']);
-
-    // 10. Resume host/port rewrite (auto same-host port fix & APPROVAL_REWRITE_RESUME_HOST=always)
-    const rewriteTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'diptera-approvals-rw-'));
-    const rwServerAuto = createServer({
-      dataDir: rewriteTmpDir,
-      env: {
-        DEFAULT_WORKSPACE: 'asoc',
-        ASOC_N8N_BASE_URL: mockBase,
-      },
-    });
-    await new Promise((r) => rwServerAuto.listen(0, '127.0.0.1', r));
-    const rwAutoPort = rwServerAuto.address().port;
-    try {
-      const mismatchedPortAppr = await req(rwAutoPort, 'POST', '/api/approvals', {
-        resumeUrl: 'http://127.0.0.1:5688/webhook-waiting/exec-port-fix',
-        caseName: 'Wrong Port Case',
-      });
-      assert.equal(mismatchedPortAppr.status, 201);
-      const beforeCalls = mockWebhookCalls.length;
-      const rwDecide = await req(rwAutoPort, 'POST', `/api/approvals/${mismatchedPortAppr.json.approval.id}/decide`, {
-        decision: 'approve',
-      });
-      assert.equal(rwDecide.status, 200);
-      assert.equal(mockWebhookCalls.length, beforeCalls + 1);
-      assert.equal(mockWebhookCalls[mockWebhookCalls.length - 1].pathname, '/webhook-waiting/exec-port-fix');
-    } finally {
-      rwServerAuto.close();
-      fs.rmSync(rewriteTmpDir, { recursive: true, force: true });
-    }
-
-    const rewriteAlwaysDir = fs.mkdtempSync(path.join(os.tmpdir(), 'diptera-approvals-rwa-'));
-    const rwServerAlways = createServer({
-      dataDir: rewriteAlwaysDir,
-      env: {
-        DEFAULT_WORKSPACE: 'asoc',
-        ASOC_N8N_BASE_URL: mockBase,
-        APPROVAL_REWRITE_RESUME_HOST: 'always',
-      },
-    });
-    await new Promise((r) => rwServerAlways.listen(0, '127.0.0.1', r));
-    const rwAlwaysPort = rwServerAlways.address().port;
-    try {
-      const remoteWrongPortAppr = await req(rwAlwaysPort, 'POST', '/api/approvals', {
-        resumeUrl: 'http://10.20.100.65:5688/webhook-waiting/exec-always-fix',
-        caseName: 'Always Rewrite Port Case',
-      });
-      assert.equal(remoteWrongPortAppr.status, 201);
-      const beforeCalls = mockWebhookCalls.length;
-      const rwAlwaysDecide = await req(rwAlwaysPort, 'POST', `/api/approvals/${remoteWrongPortAppr.json.approval.id}/decide`, {
-        decision: 'approve',
-      });
-      assert.equal(rwAlwaysDecide.status, 200);
-      assert.equal(mockWebhookCalls.length, beforeCalls + 1);
-      assert.equal(mockWebhookCalls[mockWebhookCalls.length - 1].pathname, '/webhook-waiting/exec-always-fix');
-    } finally {
-      rwServerAlways.close();
-      fs.rmSync(rewriteAlwaysDir, { recursive: true, force: true });
-    }
-
-    // 11. Bulk clear History & Approvals endpoints
+    // 9. Bulk clear History & Approvals endpoints
     const clrHist = await req(port, 'DELETE', '/api/history?workspace=asoc');
     assert.equal(clrHist.status, 200);
     assert.equal(clrHist.json.ok, true);
@@ -757,7 +643,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(clrAppr.json.ok, true);
     assert.equal(clrAppr.json.counts.total, 0);
 
-    console.log('ALL_APPROVAL_TESTS_PASSED (11/11)');
+    console.log('ALL_APPROVAL_TESTS_PASSED (9/9)');
   } finally {
     server.close();
     secServer.close();

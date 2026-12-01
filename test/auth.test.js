@@ -437,39 +437,13 @@ function createMockPgPool() {
     assert.equal(newPwOk.status, 200);
     const analystCookie2 = newPwOk.cookie;
 
-    // 3l. Repeated failed attempts + Admin resets analyst password -> lifts lockout, revokes old sessions, new password & @username login succeed
-    for (let i = 0; i < 10; i++) {
-      const badTry = await req(port, 'POST', '/api/auth/login', { username: 'budi.soc', password: 'WrongPassword!' });
-      assert.equal(badTry.status, 401);
-    }
-    const lockedTry = await req(port, 'POST', '/api/auth/login', { username: 'budi.soc', password: 'AnalystNewPass!9' });
-    assert.equal(lockedTry.status, 429);
-
+    // 3l. Admin resets analyst password -> revokes analyst's existing sessions
     const adminReset = await req(port, 'PATCH', `/api/users/${analystId}`, {
       password: 'ResetByAdmin!2',
     }, adminCookie);
     assert.equal(adminReset.status, 200);
     const revokedCheck = await req(port, 'GET', '/api/state', undefined, analystCookie2);
     assert.equal(revokedCheck.status, 401);
-
-    const loginWithAtAndResetPw = await req(port, 'POST', '/api/auth/login', {
-      username: '@budi.soc',
-      password: 'ResetByAdmin!2',
-    });
-    assert.equal(loginWithAtAndResetPw.status, 200);
-
-    // 3l-2. Toggle isActive: false blocks login (401), then true re-enables login (200)
-    const deactRes = await req(port, 'PATCH', `/api/users/${analystId}`, { isActive: false }, adminCookie);
-    assert.equal(deactRes.status, 200);
-    assert.equal(deactRes.json.user.isActive, false);
-    const deactLogin = await req(port, 'POST', '/api/auth/login', { username: 'budi.soc', password: 'ResetByAdmin!2' });
-    assert.equal(deactLogin.status, 401);
-
-    const reactRes = await req(port, 'PATCH', `/api/users/${analystId}`, { isActive: true }, adminCookie);
-    assert.equal(reactRes.status, 200);
-    assert.equal(reactRes.json.user.isActive, true);
-    const reactLogin = await req(port, 'POST', '/api/auth/login', { username: 'budi.soc', password: 'ResetByAdmin!2' });
-    assert.equal(reactLogin.status, 200);
 
     // 3m. Admin safety rules: cannot self-delete, cannot demote last active admin
     const adminRow = (await req(port, 'GET', '/api/users', undefined, adminCookie)).json.users.find((u) => u.username === 'superadmin');
@@ -490,20 +464,23 @@ function createMockPgPool() {
     const afterLogout = await req(port, 'GET', '/api/state', undefined, adminCookie);
     assert.equal(afterLogout.status, 401);
 
-    // 3p. Verify built React + Astryx UI assets contain login, user management, attribution & dialog overscroll hooks
+    // 3p. Verify UI HTML/CSS/JS contain login, user management, attribution & scroll-preservation hooks
     const html = (await req(port, 'GET', '/')).text;
-    assert.ok(html.includes('Diptera'));
-    const jsAssets = [...html.matchAll(/\/assets\/[a-zA-Z0-9._-]+\.js/g)].map((m) => m[0]);
-    const cssAssets = [...html.matchAll(/\/assets\/[a-zA-Z0-9._-]+\.css/g)].map((m) => m[0]);
-    assert.ok(jsAssets.length >= 1 && cssAssets.length >= 1);
-    const jsBundles = (await Promise.all(jsAssets.map((p) => req(port, 'GET', p)))).map((r) => r.text).join('\n');
-    const cssBundles = (await Promise.all(cssAssets.map((p) => req(port, 'GET', p)))).map((r) => r.text).join('\n');
-    assert.ok(jsBundles.includes('auth-screen'));
-    assert.ok(jsBundles.includes('user-modal'));
-    assert.ok(jsBundles.includes('Analis / Reviewer'));
-    assert.ok(jsBundles.includes('createdByName'));
-    assert.ok(cssBundles.includes('dip-dialog'));
-    assert.ok(cssBundles.includes('overscroll-behavior:contain') || cssBundles.includes('overscroll-behavior: contain'));
+    assert.ok(html.includes('id="auth-screen"'));
+    assert.ok(html.includes('id="user-modal"'));
+    assert.ok(html.includes('Analis / Reviewer'));
+    const js = (await req(port, 'GET', '/js/app.js')).text;
+    assert.ok(js.includes('handleLoginSubmit'));
+    assert.ok(js.includes('handleCreateUser'));
+    assert.ok(js.includes('createdByName'));
+    assert.ok(js.includes('updateApprovalCountdownsInPlace'));
+    assert.ok(js.includes('data-pre-kind'));
+    assert.ok(js.includes('domAlreadyRendered'));
+    assert.ok(js.includes('replaceChildren'));
+    const css = (await req(port, 'GET', '/css/styles.css')).text;
+    assert.ok(css.includes('.auth-screen'));
+    assert.ok(css.includes('.modal-card'));
+    assert.ok(css.includes('overscroll-behavior: contain'));
 
     // 4. Hash-only bootstrap (ADMIN_PASSWORD_HASH) & hashed API secret (APPROVAL_API_SECRET_HASH) + CLI helper
     const cliAdminHash = execFileSync('node', [path.join(__dirname, '..', 'src', 'middleware', 'auth.js'), 'hash', 'PreHashedAdmin!9'], { encoding: 'utf8' }).trim();

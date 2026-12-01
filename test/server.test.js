@@ -59,17 +59,14 @@ async function main() {
       assert.match(root.body, /Diptera/);
       assert.match(root.body, /config\.js/);
 
-      const assetMatches = [...root.body.matchAll(/\/assets\/[a-zA-Z0-9._-]+/g)].map((m) => m[0]);
-      assert.ok(assetMatches.length >= 2, 'dist/index.html harus mereferensikan bundle JS dan CSS');
-      for (const assetPath of assetMatches) {
-        const assetRes = await request(port, assetPath);
-        assert.equal(assetRes.status, 200, `${assetPath} harus 200`);
-        if (assetPath.endsWith('.js')) {
-          assert.match(assetRes.headers['content-type'] || '', /javascript/);
-        } else if (assetPath.endsWith('.css')) {
-          assert.match(assetRes.headers['content-type'] || '', /text\/css/);
-        }
-      }
+      const app = await request(port, '/js/app.js');
+      assert.equal(app.status, 200);
+      assert.match(app.headers['content-type'] || '', /javascript/);
+      assert.match(app.body, /Diptera/);
+
+      const triageUi = await request(port, '/js/triage-ui.js');
+      assert.equal(triageUi.status, 200);
+      assert.match(triageUi.headers['content-type'] || '', /javascript/);
 
       const extractJs = await request(port, '/js/extract.js');
       assert.equal(extractJs.status, 200);
@@ -79,9 +76,13 @@ async function main() {
       assert.equal(numberingJs.status, 200);
       assert.match(numberingJs.headers['content-type'] || '', /javascript/);
 
-      const markdownJs = await request(port, '/js/markdown.js');
-      assert.equal(markdownJs.status, 200);
-      assert.match(markdownJs.headers['content-type'] || '', /javascript/);
+      const css = await request(port, '/css/styles.css');
+      assert.equal(css.status, 200);
+      assert.match(css.headers['content-type'] || '', /text\/css/);
+
+      const tenantsCss = await request(port, '/css/tenants.css');
+      assert.equal(tenantsCss.status, 200);
+      assert.match(tenantsCss.headers['content-type'] || '', /text\/css/);
 
       const favicon = await request(port, '/favicon.svg');
       assert.equal(favicon.status, 200);
@@ -116,7 +117,7 @@ async function main() {
     });
 
     await test('file di luar whitelist & path traversal ditolak', async () => {
-      for (const p of ['/package.json', '/src/server.js', '/node_modules/jsdom/package.json', '/../package.json', '/assets/../package.json', '/test/e2e.test.js']) {
+      for (const p of ['/package.json', '/src/server.js', '/node_modules/jsdom/package.json', '/../package.json', '/test/e2e.test.js']) {
         const res = await request(port, p);
         assert.equal(res.status, 404, p + ' harus 404');
       }

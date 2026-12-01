@@ -80,15 +80,9 @@ const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.css': 'text/css; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
-  '.mjs': 'text/javascript; charset=utf-8',
   '.json': 'application/json; charset=utf-8',
-  '.map': 'application/json; charset=utf-8',
   '.svg': 'image/svg+xml',
   '.ico': 'image/x-icon',
-  '.png': 'image/png',
-  '.webp': 'image/webp',
-  '.woff2': 'font/woff2',
-  '.woff': 'font/woff',
 };
 
 function normalizeWorkspace(val, fallback = 'asoc') {
@@ -148,16 +142,6 @@ function parseBoolEnv(val) {
   return s === 'true' || s === '1' || s === 'yes';
 }
 
-function parseRewriteResumeMode(val) {
-  if (val === undefined || val === null || String(val).trim() === '') return 'port';
-  const s = String(val).trim().toLowerCase();
-  if (s === 'always' || s === 'all' || s === 'force') return 'always';
-  if (s === 'false' || s === '0' || s === 'no' || s === 'off') return 'false';
-  if (s === 'port') return 'port';
-  if (s === 'true' || s === '1' || s === 'yes' || s === 'on' || s === 'localhost' || s === 'auto') return 'auto';
-  return 'port';
-}
-
 function parseHttpUrl(raw) {
   const s = String(raw || '').trim();
   if (!s) return null;
@@ -182,18 +166,12 @@ function isHostAllowed(urlObj, allowedHosts) {
   return allowedHosts.includes(host) || allowedHosts.includes(hostname);
 }
 
-function resolveResumeUrl(rawUrl, wsBaseUrl, rewriteMode) {
+function resolveResumeUrl(rawUrl, wsBaseUrl, rewriteLocalhost) {
   const u = parseHttpUrl(rawUrl);
   if (!u) return null;
-  const mode = rewriteMode === true
-    ? 'auto'
-    : (rewriteMode === false || rewriteMode === 'false' || !rewriteMode ? 'false' : String(rewriteMode));
-  if (mode === 'false') return u.toString();
-  const b = parseHttpUrl(wsBaseUrl);
-  if (b) {
-    const sameHostDiffPort = u.hostname.toLowerCase() === b.hostname.toLowerCase() && u.host.toLowerCase() !== b.host.toLowerCase();
-    const localToRemote = mode === 'auto' && isLocalHostname(u.hostname) && !isLocalHostname(b.hostname);
-    if (mode === 'always' || sameHostDiffPort || localToRemote) {
+  if (rewriteLocalhost && isLocalHostname(u.hostname)) {
+    const b = parseHttpUrl(wsBaseUrl);
+    if (b && !isLocalHostname(b.hostname)) {
       u.protocol = b.protocol;
       u.host = b.host;
     }
@@ -275,21 +253,6 @@ function sendWebhookResume({ url, method = 'POST', payload = {}, timeoutMs = DEF
   });
 }
 
-function summarizeWebhookErrorBody(rawBody) {
-  const raw = String(rawBody || '').trim();
-  if (!raw) return '';
-  try {
-    const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === 'object') {
-      const parts = [parsed.message, parsed.hint, parsed.error]
-        .map((v) => (v == null ? '' : String(v).trim()))
-        .filter(Boolean);
-      if (parts.length) return parts.join(' — ').slice(0, 240);
-    }
-  } catch {}
-  return raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 240);
-}
-
 function checkApprovalSecret(req, secret, secretHash = '') {
   if (!secret && !secretHash) return true;
   const provided = String(req.headers['x-diptera-secret'] || '').trim();
@@ -352,7 +315,7 @@ function parseEnvConfig(env = process.env) {
     approvalSecret: String(env.APPROVAL_API_SECRET || '').trim(),
     approvalSecretHash: String(env.APPROVAL_API_SECRET_HASH || '').trim(),
     approvalAllowedHosts,
-    approvalRewriteResumeHost: parseRewriteResumeMode(env.APPROVAL_REWRITE_RESUME_HOST),
+    approvalRewriteResumeHost: parseBoolEnv(env.APPROVAL_REWRITE_RESUME_HOST),
     approvalAllowInsecureTls: parseBoolEnv(env.APPROVAL_ALLOW_INSECURE_TLS),
     approvalResumeTimeoutMs: Math.max(2000, Number(env.APPROVAL_RESUME_TIMEOUT_MS) || DEFAULT_APPROVAL_RESUME_TIMEOUT_MS),
     hasPgConfig,
@@ -1585,7 +1548,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       });
     },
 
-    listApprovals(filters = {}, actorUser = null) {
+    listApprovals(filters = {}) {
       refreshExpiredApprovals();
       const limit = Math.min(Math.max(Number(filters.limit) || 200, 1), MAX_APPROVALS);
       const wsRaw = String(filters.workspace || 'all').trim().toLowerCase();
@@ -1594,72 +1557,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       const statusFilter = statusRaw === 'all' ? null : statusRaw;
       const tenant = String(filters.tenant || '').trim().toLowerCase();
       const severity = String(filters.severity || '').trim().toUpperCase();
-      const createdByRaw = String(filters.createdBy || '').trim();
-      const createdByLower = createdByRaw.toLowerCase();
-      const currentAnalyst = String(filters.currentAnalyst || '').trim();
       const q = String(filters.q || '').trim().toLowerCase();
-
-      const selfIdentity = actorUser
-        ? {
-            id: actorUser.id || null,
-            username: actorUser.username || null,
-            name: actorUser.displayName || actorUser.username || null,
-          }
-        : (currentAnalyst ? { id: null, username: currentAnalyst, name: currentAnalyst } : null);
-
-      const matchesCreatorIdentity = (item, identity) => {
-        if (!identity) return false;
-        const itemId = item.createdByUserId ? String(item.createdByUserId) : '';
-        const itemUser = item.createdByUsername ? String(item.createdByUsername).toLowerCase() : '';
-        const itemName = item.createdByName ? String(item.createdByName).toLowerCase() : '';
-        if (identity.id && itemId && itemId === String(identity.id)) return true;
-        if (identity.username && itemUser && itemUser === String(identity.username).toLowerCase()) return true;
-        if (identity.name && itemName && itemName === String(identity.name).toLowerCase()) return true;
-        if (identity.username && itemName && itemName === String(identity.username).toLowerCase()) return true;
-        return false;
-      };
-
-      const creatorKeyOf = (item) => {
-        if (item.createdByUserId) return String(item.createdByUserId);
-        if (item.createdByUsername) return String(item.createdByUsername).toLowerCase();
-        if (item.createdByName) return String(item.createdByName).toLowerCase();
-        return null;
-      };
-
-      const creatorMap = new Map();
-      let hasUnknownCreator = false;
-      for (const item of approvals) {
-        const itemWs = normalizeWorkspace(item.workspace, 'asoc');
-        if (wsFilter && itemWs !== wsFilter) continue;
-        const cKey = creatorKeyOf(item);
-        if (!cKey) {
-          hasUnknownCreator = true;
-          continue;
-        }
-        let entry = creatorMap.get(cKey);
-        if (!entry) {
-          entry = {
-            key: cKey,
-            userId: item.createdByUserId || null,
-            username: item.createdByUsername || null,
-            name: item.createdByName || item.createdByUsername || item.createdByUserId || cKey,
-            pendingCount: 0,
-            totalCount: 0,
-          };
-          creatorMap.set(cKey, entry);
-        } else {
-          if (!entry.username && item.createdByUsername) entry.username = item.createdByUsername;
-          if (!entry.userId && item.createdByUserId) entry.userId = item.createdByUserId;
-          if (item.createdByName && entry.name === entry.key) entry.name = item.createdByName;
-        }
-        entry.totalCount += 1;
-        if (String(item.status || '').toLowerCase() === 'pending') {
-          entry.pendingCount += 1;
-        }
-      }
-      const creators = Array.from(creatorMap.values()).sort((a, b) =>
-        String(a.name || '').localeCompare(String(b.name || ''), 'id', { sensitivity: 'base' }),
-      );
 
       const filtered = approvals.filter((item) => {
         const itemWs = normalizeWorkspace(item.workspace, 'asoc');
@@ -1667,23 +1565,6 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         if (statusFilter && String(item.status || '').toLowerCase() !== statusFilter) return false;
         if (tenant && String(item.tenant || '').toLowerCase() !== tenant) return false;
         if (severity && String(item.severity || '').toUpperCase() !== severity) return false;
-        if (createdByLower) {
-          if (createdByLower === 'others' || createdByLower === 'not_me') {
-            if (selfIdentity && matchesCreatorIdentity(item, selfIdentity)) return false;
-          } else if (createdByLower === 'me') {
-            if (!selfIdentity || !matchesCreatorIdentity(item, selfIdentity)) return false;
-          } else if (createdByLower === 'unknown') {
-            if (creatorKeyOf(item) !== null) return false;
-          } else {
-            const cKey = creatorKeyOf(item);
-            const matchDirect =
-              (cKey && cKey.toLowerCase() === createdByLower) ||
-              (item.createdByUserId && String(item.createdByUserId).toLowerCase() === createdByLower) ||
-              (item.createdByUsername && String(item.createdByUsername).toLowerCase() === createdByLower) ||
-              (item.createdByName && String(item.createdByName).toLowerCase() === createdByLower);
-            if (!matchDirect) return false;
-          }
-        }
         if (q) {
           const hay = [
             item.id,
@@ -1723,8 +1604,6 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         items: sorted.slice(0, limit),
         total: sorted.length,
         counts: approvalCounts(),
-        creators,
-        hasUnknownCreator,
       };
     },
 
@@ -2018,11 +1897,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       }
 
       const n8nStatus = resp?.statusCode ?? null;
-      const bodyDetail = resp?.body ? summarizeWebhookErrorBody(resp.body) : '';
-      const methodLabel = String(rec.resumeMethod || 'POST').toUpperCase();
       const errMsg = netErr
-        ? `${netErr.message} (${methodLabel} ${prep.targetUrl})`
-        : `Webhook n8n membalas HTTP ${n8nStatus} (${methodLabel} ${prep.targetUrl})${bodyDetail ? ' — ' + bodyDetail : ''}`;
+        ? netErr.message
+        : `Webhook n8n membalas HTTP ${n8nStatus}`;
       const expiredHint = [404, 409, 410].includes(n8nStatus);
 
       const updatedRecord = await withLock(() => {
@@ -2044,8 +1921,6 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           error: errMsg,
           n8nStatus,
           expiredHint,
-          targetUrl: prep.targetUrl,
-          resumeResponse: updatedRecord?.resumeResponse || null,
           approval: updatedRecord,
           counts: approvalCounts(),
         },
@@ -2342,11 +2217,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
 
         if (netErr || !resp || resp.statusCode < 200 || resp.statusCode >= 300) {
           const n8nStatus = resp?.statusCode ?? null;
-          const bodyDetail = resp?.body ? summarizeWebhookErrorBody(resp.body) : '';
-          const methodLabel = String(rec.resumeMethod || 'POST').toUpperCase();
-          const errMsg = netErr
-            ? `${netErr.message} (${methodLabel} ${prep.targetUrl})`
-            : `Webhook n8n membalas HTTP ${n8nStatus} (${methodLabel} ${prep.targetUrl})${bodyDetail ? ' — ' + bodyDetail : ''}`;
+          const errMsg = netErr ? netErr.message : `Webhook n8n membalas HTTP ${n8nStatus}`;
           const expiredHint = [404, 409, 410].includes(n8nStatus);
           const updatedRecord = await withLock(() => {
             const target = rejections.find((x) => x.id === id);
@@ -2780,19 +2651,14 @@ function createServer(options = {}) {
           }
         }
         if (method === 'GET' && pathname === '/api/approvals') {
-          const data = store.listApprovals(
-            {
-              workspace: urlObj.searchParams.get('workspace') || 'all',
-              status: urlObj.searchParams.get('status') || 'all',
-              tenant: urlObj.searchParams.get('tenant'),
-              severity: urlObj.searchParams.get('severity'),
-              createdBy: urlObj.searchParams.get('createdBy'),
-              currentAnalyst: urlObj.searchParams.get('currentAnalyst'),
-              q: urlObj.searchParams.get('q'),
-              limit: urlObj.searchParams.get('limit'),
-            },
-            reqUser,
-          );
+          const data = store.listApprovals({
+            workspace: urlObj.searchParams.get('workspace') || 'all',
+            status: urlObj.searchParams.get('status') || 'all',
+            tenant: urlObj.searchParams.get('tenant'),
+            severity: urlObj.searchParams.get('severity'),
+            q: urlObj.searchParams.get('q'),
+            limit: urlObj.searchParams.get('limit'),
+          });
           return sendJson(res, method, 200, data);
         }
         if (method === 'DELETE' && pathname === '/api/approvals') {
@@ -3131,30 +2997,7 @@ function createServer(options = {}) {
       return send(res, method, 200, MIME['.js'], configScript(store, env));
     }
 
-    if (pathname.startsWith('/assets/')) {
-      const assetName = pathname.slice('/assets/'.length);
-      if (/^[a-zA-Z0-9._-]+$/.test(assetName)) {
-        const assetPath = path.join(ROOT, 'dist', 'assets', assetName);
-        if (fs.existsSync(assetPath)) {
-          fs.readFile(assetPath, (err, buf) => {
-            if (err) {
-              return send(res, method, 500, 'text/plain; charset=utf-8', 'Gagal membaca asset\n');
-            }
-            send(res, method, 200, MIME[path.extname(assetPath).toLowerCase()] || 'application/octet-stream', buf);
-          });
-          return;
-        }
-      }
-      return send(
-        res,
-        method,
-        404,
-        'text/plain; charset=utf-8',
-        '404 — asset tidak ditemukan.\n',
-      );
-    }
-
-    let rel = APP_FILES[pathname];
+    const rel = APP_FILES[pathname];
     if (!rel) {
       return send(
         res,
@@ -3163,11 +3006,6 @@ function createServer(options = {}) {
         'text/plain; charset=utf-8',
         '404 — hanya file aplikasi yang dilayani. Buka / untuk halaman utama.\n',
       );
-    }
-
-    if (pathname === '/' || pathname === '/index.html') {
-      const distIndex = path.join(ROOT, 'dist', 'index.html');
-      if (fs.existsSync(distIndex)) rel = 'dist/index.html';
     }
 
     const full = path.join(ROOT, rel);
@@ -3209,9 +3047,6 @@ function printBanner(port, host, info = {}) {
   }
   console.log('  Storage   : ' + (envCfg.hasPgConfig ? 'PostgreSQL' : ('JSON lokal (' + DEFAULT_DATA_DIR + ')')));
   console.log('  Auth      : ' + (envCfg.authEnabled ? 'Aktif (Login Wajib)' : 'Nonaktif (Mode Terbuka)'));
-  if (envCfg.authEnabled && !envCfg.hasPgConfig) {
-    console.log('  PERINGATAN: Auth berjalan in-memory (tanpa PostgreSQL); user baru & password reset hilang saat restart.');
-  }
   if (info.seedInfo?.seeded) {
     console.log('  Admin awal: ' + info.seedInfo.username + (info.seedInfo.usingDefaultPassword ? ' (password default: admin123 — segera ganti!)' : ''));
   }

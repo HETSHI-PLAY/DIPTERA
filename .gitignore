@@ -44,8 +44,7 @@ backups/
 *.sqlite3
 *.db
 
-# Dependencies, Build Outputs & Logs
-dist/
+# Dependencies & Logs
 node_modules/
 npm-debug.log*
 *.log
@@ -71,9 +70,6 @@ Charlie Reporter*.json
 update.md
 finding.md
 Dokumentasi Diptera.md
-PERBANDINGAN-PLAYBOOK*.md
-docs/PERBANDINGAN-*.md
-design/
 
 # Knowledge Graph Outputs (graphify)
 graphify-out/
