@@ -4,15 +4,16 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
-  <meta name="color-scheme" content="dark" />
+  <meta name="color-scheme" content="light" />
   <meta name="description" content="Diptera unified operational console for ASOC Alpha Reporter and SOC Charlie Reporter." />
   <title>Diptera — ASOC (Alpha Reporter)</title>
+  <script>(function(){try{var t=localStorage.getItem('diptera.theme.v1')==='dark'?'dark':'light';document.documentElement.dataset.theme=t;var m=document.querySelector('meta[name="color-scheme"]');if(m)m.setAttribute('content',t);}catch(e){document.documentElement.dataset.theme='light';}})();</script>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261203a" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261203a" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261203a" />
+  <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261203b" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261203b" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261203b" />
 </head>
 
 <body>
@@ -78,6 +79,17 @@
       </div>
 
       <div class="topbar-right">
+        <button class="btn ghost btn-sm theme-toggle-btn" id="btn-theme-toggle" type="button" aria-label="Ganti tema tampilan" aria-pressed="false" title="Beralih ke tema Dark Glacier">
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+          </svg>
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" />
+            <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+          </svg>
+          <span id="theme-toggle-label">Dark</span>
+        </button>
+
         <div class="ws-switcher" role="group" aria-label="Pilih Workspace">
           <button class="ws-btn active" id="ws-asoc" type="button" data-ws="asoc" aria-pressed="true" title="ASOC — Alpha Reporter v2 (Alt+1)">
             <span class="ws-label">ASOC</span>
@@ -619,6 +631,21 @@
                 Hanya Analis Lain
               </button>
 
+              <div class="appr-sort-group" role="group" aria-label="Urutan daftar approval">
+                <select id="appr-sort" aria-label="Urutan approval">
+                  <option value="newest">Terbaru → Terlama</option>
+                  <option value="oldest">Terlama → Terbaru</option>
+                  <option value="case_desc">IRIS ID: Besar → Kecil</option>
+                  <option value="case_asc">IRIS ID: Kecil → Besar</option>
+                </select>
+                <button class="btn ghost btn-sm icon-btn appr-sort-dir-btn" id="btn-appr-sort-dir" type="button" data-dir="desc" title="Balik arah urutan (Terbaru ↔ Terlama)" aria-label="Balik arah urutan">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 5v14" />
+                    <path d="m19 12-7 7-7-7" />
+                  </svg>
+                </button>
+              </div>
+
               <button class="btn ghost btn-sm" id="btn-appr-refresh" type="button">Segarkan</button>
               <button class="btn danger btn-sm" id="btn-appr-clear" type="button">Kosongkan Approval</button>
 
@@ -761,11 +788,11 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script src="/config.js?v=20261203a"></script>
-  <script src="/js/numbering.js?v=20261203a"></script>
-  <script src="/js/extract.js?v=20261203a"></script>
-  <script src="/js/markdown.js?v=20261203a"></script>
-  <script src="/js/app.js?v=20261203a"></script>
+  <script src="/config.js?v=20261203b"></script>
+  <script src="/js/numbering.js?v=20261203b"></script>
+  <script src="/js/extract.js?v=20261203b"></script>
+  <script src="/js/markdown.js?v=20261203b"></script>
+  <script src="/js/app.js?v=20261203b"></script>
 </body>
 
 </html>

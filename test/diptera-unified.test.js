@@ -186,7 +186,93 @@ function req(port, method, urlPath, body) {
     assert.equal(html.includes('triage-ui.js'), false);
     assert.equal(appJs.includes('consumeProvidenceHandoffFromUrl'), true);
 
-    console.log('ALL_UNIFIED_DIPTERA_TESTS_PASSED (9/9)');
+    // 10. Raw log storage & retrieval without leaking into /api/history list
+    const sampleRawLog = JSON.stringify({ rule: { id: '5710', level: 10 }, srcip: '203.0.113.42' });
+    const createWithLog = await req(port, 'POST', '/api/history', {
+      id: 'log_job_1',
+      workspace: 'asoc',
+      tenant: 'petra',
+      ticketNumber: '30199',
+      status: 'done',
+      caseName: '[HIGH] Log Retention Test',
+      rawLog: sampleRawLog,
+    });
+    assert.equal(createWithLog.status, 201);
+    assert.equal(createWithLog.json.record.hasRawLog, true);
+    assert.ok(createWithLog.json.record.rawLogExpiresAt);
+    assert.equal(createWithLog.json.record.rawLog, undefined);
+
+    const listWithLog = await req(port, 'GET', '/api/history?workspace=asoc&q=Log%20Retention');
+    assert.equal(listWithLog.status, 200);
+    assert.equal(listWithLog.json.items.length, 1);
+    assert.equal(listWithLog.json.items[0].hasRawLog, true);
+    assert.equal(listWithLog.json.items[0].rawLog, undefined);
+
+    const fetchLog = await req(port, 'GET', '/api/history/log_job_1/log');
+    assert.equal(fetchLog.status, 200);
+    assert.equal(fetchLog.json.ok, true);
+    assert.equal(fetchLog.json.rawLog, sampleRawLog);
+
+    // 11. Raw log auto-expiry after TTL passes (410 Gone + cleanup)
+    const tmpDirTtl = fs.mkdtempSync(path.join(os.tmpdir(), 'diptera-ttl-test-'));
+    const ttlServer = createServer({
+      dataDir: tmpDirTtl,
+      env: {
+        DEFAULT_WORKSPACE: 'asoc',
+        RAW_LOG_TTL_MS: '120',
+      },
+    });
+    try {
+      await ttlServer.ready;
+      await new Promise((resolve) => ttlServer.listen(0, '127.0.0.1', resolve));
+      const ttlPort = ttlServer.address().port;
+      const ttlCreate = await req(ttlPort, 'POST', '/api/history', {
+        id: 'ttl_job_1',
+        workspace: 'asoc',
+        tenant: 'petra',
+        status: 'done',
+        rawLog: '{"alert":"short-ttl-test"}',
+      });
+      assert.equal(ttlCreate.status, 201);
+      assert.equal(ttlCreate.json.record.hasRawLog, true);
+
+      await new Promise((r) => setTimeout(r, 180));
+
+      const afterExpiryList = await req(ttlPort, 'GET', '/api/history?workspace=asoc');
+      assert.equal(afterExpiryList.status, 200);
+      assert.equal(afterExpiryList.json.items[0].hasRawLog, false);
+
+      const expiredFetch = await req(ttlPort, 'GET', '/api/history/ttl_job_1/log');
+      assert.equal(expiredFetch.status, 410);
+      assert.equal(expiredFetch.json.expired, true);
+
+      await ttlServer.store.pruneExpiredRawLogs();
+      const logFileRaw = JSON.parse(fs.readFileSync(path.join(tmpDirTtl, 'history-logs.json'), 'utf8'));
+      assert.equal(logFileRaw.length, 0);
+    } finally {
+      ttlServer.close();
+      fs.rmSync(tmpDirTtl, { recursive: true, force: true });
+    }
+
+    // 12. Verify Glacier Sky UI, theme toggle, IndexedDB persistence & Copy Log assets
+    const indexRes = await req(port, 'GET', '/');
+    assert.equal(indexRes.status, 200);
+    assert.match(indexRes.text, /Space[+ ]Grotesk/);
+    assert.match(indexRes.text, /btn-theme-toggle/);
+    assert.match(indexRes.text, /20261203[a-z]/);
+
+    const cssRes = await req(port, 'GET', '/css/styles.css');
+    assert.equal(cssRes.status, 200);
+    assert.match(cssRes.text, /#0ea5e9/);
+    assert.match(cssRes.text, /data-theme="dark"/);
+
+    const appRes = await req(port, 'GET', '/js/app.js');
+    assert.equal(appRes.status, 200);
+    assert.match(appRes.text, /diptera_state_v1/);
+    assert.match(appRes.text, /Salin Log/);
+    assert.match(appRes.text, /resumeQueuedBatch/);
+
+    console.log('ALL_UNIFIED_DIPTERA_TESTS_PASSED (12/12)');
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

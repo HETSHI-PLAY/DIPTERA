@@ -45,6 +45,7 @@ function createMockPgPool() {
     sessions: new Map(),
     workspace_counters: new Map(),
     history_entries: new Map(),
+    history_raw_logs: new Map(),
     approvals: new Map(),
     rejections: new Map(),
   };
@@ -180,6 +181,39 @@ function createMockPgPool() {
       }
       if (s.startsWith('DELETE FROM history_entries')) {
         tables.history_entries.delete(params[0]);
+        tables.history_raw_logs.delete(params[0]);
+        return { rows: [] };
+      }
+      if (s.startsWith('INSERT INTO history_raw_logs')) {
+        const [history_id, workspace, raw_log, size_bytes, created_at, expires_at] = params;
+        tables.history_raw_logs.set(history_id, { history_id, workspace, raw_log, size_bytes, created_at, expires_at });
+        return { rows: [] };
+      }
+      if (s.startsWith('SELECT history_id, workspace, raw_log, size_bytes, created_at, expires_at FROM history_raw_logs')) {
+        const row = tables.history_raw_logs.get(params[0]);
+        if (!row || Date.parse(row.expires_at) <= Date.now()) return { rows: [] };
+        return { rows: [row] };
+      }
+      if (s.startsWith('SELECT history_id, workspace, size_bytes, created_at, expires_at FROM history_raw_logs')) {
+        const now = Date.now();
+        const rows = Array.from(tables.history_raw_logs.values())
+          .filter((r) => Date.parse(r.expires_at) > now)
+          .map(({ history_id, workspace, size_bytes, created_at, expires_at }) => ({ history_id, workspace, size_bytes, created_at, expires_at }));
+        return { rows };
+      }
+      if (s.startsWith('DELETE FROM history_raw_logs WHERE expires_at')) {
+        const now = Date.now();
+        const pruned = [];
+        for (const [id, r] of tables.history_raw_logs.entries()) {
+          if (Date.parse(r.expires_at) <= now) {
+            tables.history_raw_logs.delete(id);
+            pruned.push({ history_id: id });
+          }
+        }
+        return { rows: pruned };
+      }
+      if (s.startsWith('DELETE FROM history_raw_logs WHERE history_id')) {
+        tables.history_raw_logs.delete(params[0]);
         return { rows: [] };
       }
       if (s.startsWith('SELECT data FROM approvals')) {

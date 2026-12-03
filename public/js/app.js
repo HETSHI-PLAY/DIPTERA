@@ -12,6 +12,12 @@
   const X = window.IrisExtract || {};
   const N = window.IrisNumbering || {};
   const STORAGE_KEY = 'diptera.unified.v3';
+  const THEME_STORAGE_KEY = 'diptera.theme.v1';
+  const IDB_NAME = 'diptera_state_v1';
+  const IDB_STORE = 'kv';
+  const IDB_STATE_KEY = 'app_state';
+  const RAW_LOG_TTL_MS = 24 * 60 * 60 * 1000;
+  const LS_MAX_FIELD_CHARS = 16384;
   const CONFIG = window.DIPTERA_CONFIG || {};
 
   const WORKSPACE_META = {
@@ -338,7 +344,7 @@
     return base ? (base + '/case?cid=' + encodeURIComponent(d)) : null;
   }
 
-  async function copyText(text, label) {
+  async function copyText(text, label, copyOpts = {}) {
     const str = String(text ?? '');
     if (!str) return false;
     let ok = false;
@@ -361,9 +367,42 @@
         document.body.removeChild(ta);
       } catch {}
     }
-    if (ok) toast({ type: 'success', title: (label || 'Teks') + ' disalin', body: str.length > 80 ? str.slice(0, 77) + '…' : str });
-    else toast({ type: 'error', title: 'Gagal menyalin', body: 'Silakan salin manual dari kotak teks.' });
+    const hidePreview = Boolean(copyOpts.hidePreview || label === 'Log');
+    if (ok) {
+      const bodyMsg = hidePreview
+        ? `${(str.length / 1024).toFixed(1)} KB disalin ke clipboard.`
+        : (str.length > 80 ? str.slice(0, 77) + '…' : str);
+      toast({ type: 'success', title: (label || 'Teks') + ' disalin', body: bodyMsg });
+    } else {
+      toast({ type: 'error', title: 'Gagal menyalin', body: hidePreview ? 'Gagal mengakses clipboard browser.' : 'Silakan salin manual dari kotak teks.' });
+    }
     return ok;
+  }
+
+  function getSavedTheme() {
+    try {
+      return localStorage.getItem(THEME_STORAGE_KEY) === 'dark' ? 'dark' : 'light';
+    } catch {
+      return 'light';
+    }
+  }
+
+  function applyTheme(theme) {
+    const next = theme === 'dark' ? 'dark' : 'light';
+    document.documentElement.dataset.theme = next;
+    const csMeta = document.querySelector('meta[name="color-scheme"]');
+    if (csMeta) csMeta.setAttribute('content', next);
+    const btn = $('#btn-theme-toggle');
+    if (btn) {
+      btn.setAttribute('aria-pressed', String(next === 'dark'));
+      const labelEl = $('#theme-toggle-label');
+      if (labelEl) labelEl.textContent = next === 'dark' ? 'Light' : 'Dark';
+      btn.title = next === 'dark' ? 'Beralih ke tema Light Glacier Sky' : 'Beralih ke tema Dark Glacier';
+    }
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, next);
+    } catch {}
+    return next;
   }
 
   /* ---------------- JSON inspector (advisory) ---------------- */
@@ -423,6 +462,7 @@
     approvalCreatorFilter: '',
     approvalCreators: [],
     approvalHasUnknownCreator: false,
+    approvalSort: 'newest',
     analystName: '',
     knownPendingApprovalIds: null,
     expandedApprovalMdIds: new Set(),
@@ -446,6 +486,62 @@
   const refs = new Map();
 
   const wsState = (ws = state.activeWorkspace) => state.workspaces[ws === 'soc' ? 'soc' : 'asoc'];
+
+  let idbPromise = null;
+  function openStateDb() {
+    if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+    if (idbPromise) return idbPromise;
+    idbPromise = new Promise((resolve) => {
+      try {
+        const req = indexedDB.open(IDB_NAME, 1);
+        req.onupgradeneeded = () => {
+          const db = req.result;
+          if (!db.objectStoreNames.contains(IDB_STORE)) {
+            db.createObjectStore(IDB_STORE);
+          }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+        req.onblocked = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+    return idbPromise;
+  }
+
+  async function idbGet(key) {
+    const db = await openStateDb();
+    if (!db) return null;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readonly');
+        const store = tx.objectStore(IDB_STORE);
+        const req = store.get(key);
+        req.onsuccess = () => resolve(req.result || null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  }
+
+  async function idbSet(key, val) {
+    const db = await openStateDb();
+    if (!db) return false;
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction(IDB_STORE, 'readwrite');
+        const store = tx.objectStore(IDB_STORE);
+        store.put(val, key);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+        tx.onabort = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  }
 
   function normalizeCard(raw, ws = 'asoc') {
     const meta = WORKSPACE_META[ws];
@@ -478,28 +574,95 @@
       errorMsg: raw.errorMsg || null,
       errorHint: raw.errorHint || null,
       errorDetail: raw.errorDetail || null,
+      rawLogSavedAt: raw.rawLogSavedAt || null,
+      rawLogExpiresAt: raw.rawLogExpiresAt || null,
+      hasServerLog: Boolean(raw.hasServerLog),
+      localLogPurged: Boolean(raw.localLogPurged),
     };
-    if (card.status === 'running' || card.status === 'queued') {
-      if (!card.waitingUrl && !card.historyId) {
-        card.status = 'error';
-        card.errorMsg = 'Terputus saat halaman dimuat ulang';
-      }
+    if (card.status === 'running' && !card.waitingUrl && !card.historyId) {
+      // Terhenti sesaat sebelum POST /api/history atau formWaitingUrl kembali; simpan isian untuk dikirim ulang
+      card.status = 'idle';
+      card.nsStatus = null;
     }
     return card;
   }
 
-  function loadLocalState() {
+  function pruneExpiredCardLogs() {
+    const now = Date.now();
+    for (const ws of ['asoc', 'soc']) {
+      const w = state.workspaces[ws];
+      const alertKey = (w.settings?.fields || []).find((f) => f.role === 'alert')?.key || 'field-3';
+      for (const c of w.cards) {
+        if (c.status === 'done' && c.rawLogExpiresAt && now >= c.rawLogExpiresAt) {
+          if (c.values && alertKey in c.values) c.values[alertKey] = '';
+          c.hasServerLog = false;
+          c.localLogPurged = true;
+        }
+      }
+    }
+  }
+
+  function mergeDeferredCardValues(primarySnap, secondarySnap) {
+    if (!primarySnap || !secondarySnap) return primarySnap || secondarySnap;
+    const secondaryCards = new Map();
+    for (const ws of ['asoc', 'soc']) {
+      for (const c of secondarySnap.workspaces?.[ws]?.cards || []) {
+        if (c?.id) secondaryCards.set(c.id, c);
+      }
+    }
+    for (const ws of ['asoc', 'soc']) {
+      for (const c of primarySnap.workspaces?.[ws]?.cards || []) {
+        if (!Array.isArray(c.__idbDeferredFields) || !c.__idbDeferredFields.length) continue;
+        const backup = secondaryCards.get(c.id);
+        if (!backup?.values) continue;
+        if (!c.values || typeof c.values !== 'object') c.values = {};
+        for (const fk of c.__idbDeferredFields) {
+          if (!c.values[fk] && backup.values[fk]) {
+            c.values[fk] = backup.values[fk];
+          }
+        }
+        delete c.__idbDeferredFields;
+      }
+    }
+    return primarySnap;
+  }
+
+  async function loadLocalState() {
+    let lsSnap = null;
     try {
       const raw = localStorage.getItem(STORAGE_KEY);
-      if (!raw) return;
-      const saved = JSON.parse(raw);
+      if (raw) lsSnap = JSON.parse(raw);
+    } catch {}
+
+    let idbSnap = null;
+    try {
+      idbSnap = await idbGet(IDB_STATE_KEY);
+    } catch {}
+
+    let saved = null;
+    if (idbSnap && lsSnap) {
+      const idbTs = Number(idbSnap.savedAt) || 0;
+      const lsTs = Number(lsSnap.savedAt) || 0;
+      saved = lsTs > idbTs ? mergeDeferredCardValues(lsSnap, idbSnap) : idbSnap;
+    } else {
+      saved = idbSnap || lsSnap;
+    }
+    if (!saved) return;
+
+    try {
       if (saved.activeWorkspace === 'soc' || saved.activeWorkspace === 'asoc') {
         state.activeWorkspace = saved.activeWorkspace;
         state.settingsWorkspace = saved.activeWorkspace;
         state.historyWorkspace = saved.activeWorkspace;
       }
+      if (typeof saved.activeView === 'string' && saved.activeView) {
+        state.view = saved.activeView;
+      }
       if (typeof saved.analystName === 'string') {
         state.analystName = saved.analystName;
+      }
+      if (['newest', 'oldest', 'case_desc', 'case_asc'].includes(saved.approvalSort)) {
+        state.approvalSort = saved.approvalSort;
       }
       for (const ws of ['asoc', 'soc']) {
         const sWs = saved.workspaces?.[ws];
@@ -534,60 +697,120 @@
           target.cards = sWs.cards.map((c) => normalizeCard(c, ws));
         }
       }
+      pruneExpiredCardLogs();
     } catch {}
   }
 
-  function serializeWorkspace(ws) {
+  function serializeWorkspace(ws, { compact = false, stripResultMd = false } = {}) {
     const w = state.workspaces[ws];
     return {
       activeMode: w.activeMode,
       repeatOptions: w.repeatOptions,
       settings: w.settings,
-      cards: w.cards.map((c) => ({
-        id: c.id,
-        workspace: ws,
-        mode: c.mode,
-        repeatOptions: c.repeatOptions,
-        forceManualCaseId: c.forceManualCaseId,
-        values: c.values,
-        status: c.status,
-        collapsed: c.collapsed,
-        ticketAuto: c.ticketAuto,
-        ticketFor: c.ticketFor,
-        caseIdAuto: c.caseIdAuto,
-        historyId: c.historyId,
-        waitingUrl: c.waitingUrl,
-        execId: c.execId,
-        irisCaseId: c.irisCaseId,
-        nsStatus: c.nsStatus,
-        resumed: c.resumed,
-        startedAt: c.startedAt,
-        elapsedMs: c.elapsedMs,
-        result: c.result,
-        errorMsg: c.errorMsg,
-        errorHint: c.errorHint,
-        errorDetail: c.errorDetail,
-      })),
+      cards: w.cards.map((c) => {
+        let valuesOut = c.values;
+        let deferred = null;
+        if (compact && c.values && typeof c.values === 'object') {
+          valuesOut = {};
+          for (const [k, v] of Object.entries(c.values)) {
+            if (typeof v === 'string' && v.length > LS_MAX_FIELD_CHARS) {
+              valuesOut[k] = '';
+              deferred = deferred || [];
+              deferred.push(k);
+            } else {
+              valuesOut[k] = v;
+            }
+          }
+        }
+        let resultOut = c.result;
+        if (stripResultMd && c.result && typeof c.result === 'object' && typeof c.result.markdown === 'string' && c.result.markdown.length > LS_MAX_FIELD_CHARS) {
+          resultOut = { ...c.result, markdown: c.result.markdown.slice(0, LS_MAX_FIELD_CHARS) };
+        }
+        const out = {
+          id: c.id,
+          workspace: ws,
+          mode: c.mode,
+          repeatOptions: c.repeatOptions,
+          forceManualCaseId: c.forceManualCaseId,
+          values: valuesOut,
+          status: c.status,
+          collapsed: c.collapsed,
+          ticketAuto: c.ticketAuto,
+          ticketFor: c.ticketFor,
+          caseIdAuto: c.caseIdAuto,
+          historyId: c.historyId,
+          waitingUrl: c.waitingUrl,
+          execId: c.execId,
+          irisCaseId: c.irisCaseId,
+          nsStatus: c.nsStatus,
+          resumed: c.resumed,
+          startedAt: c.startedAt,
+          elapsedMs: c.elapsedMs,
+          result: resultOut,
+          errorMsg: c.errorMsg,
+          errorHint: c.errorHint,
+          errorDetail: c.errorDetail,
+          rawLogSavedAt: c.rawLogSavedAt,
+          rawLogExpiresAt: c.rawLogExpiresAt,
+          hasServerLog: c.hasServerLog,
+          localLogPurged: c.localLogPurged,
+        };
+        if (deferred) out.__idbDeferredFields = deferred;
+        return out;
+      }),
     };
   }
 
   function persist() {
     clearTimeout(persistTimer);
-    persistTimer = setTimeout(flushPersist, 350);
+    persistTimer = setTimeout(flushPersist, 250);
   }
 
   function flushPersist() {
     clearTimeout(persistTimer);
+    pruneExpiredCardLogs();
+    const savedAt = Date.now();
+    const fullSnapshot = {
+      savedAt,
+      activeWorkspace: state.activeWorkspace,
+      activeView: state.view,
+      analystName: state.analystName,
+      approvalSort: state.approvalSort,
+      workspaces: {
+        asoc: serializeWorkspace('asoc'),
+        soc: serializeWorkspace('soc'),
+      },
+    };
+    idbSet(IDB_STATE_KEY, fullSnapshot).catch(() => {});
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({
+      const compactSnapshot = {
+        savedAt,
         activeWorkspace: state.activeWorkspace,
+        activeView: state.view,
         analystName: state.analystName,
+        approvalSort: state.approvalSort,
         workspaces: {
-          asoc: serializeWorkspace('asoc'),
-          soc: serializeWorkspace('soc'),
+          asoc: serializeWorkspace('asoc', { compact: true }),
+          soc: serializeWorkspace('soc', { compact: true }),
         },
-      }));
-    } catch {}
+      };
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(compactSnapshot));
+    } catch {
+      try {
+        const trimmedSnapshot = {
+          savedAt,
+          activeWorkspace: state.activeWorkspace,
+          activeView: state.view,
+          analystName: state.analystName,
+          approvalSort: state.approvalSort,
+          workspaces: {
+            asoc: serializeWorkspace('asoc', { compact: true, stripResultMd: true }),
+            soc: serializeWorkspace('soc', { compact: true, stripResultMd: true }),
+          },
+        };
+        localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmedSnapshot));
+      } catch {}
+    }
   }
 
   /* ---------------- Server API (Dual-Workspace Counters & History) ---------------- */
@@ -603,7 +826,13 @@
     if (res.status === 401 && json?.code === 'AUTH_REQUIRED') {
       handleUnauthorized();
     }
-    if (!res.ok) throw new Error(json?.error || ('HTTP ' + res.status));
+    if (!res.ok) {
+      const err = new Error(json?.error || ('HTTP ' + res.status));
+      err.status = res.status;
+      err.code = json?.code || null;
+      err.data = json || null;
+      throw err;
+    }
     return json;
   }
 
@@ -1956,6 +2185,7 @@
       const cid = card.irisCaseId || card.result.caseId || readVal(card, 'caseId', ws);
       const irisHref = irisCaseLink(cid, ws);
       const execHref = card.execId ? joinUrl(wsState(ws).settings.baseUrl, '/executions/' + encodeURIComponent(card.execId)) : null;
+      const canCopyLog = hasActiveCardLog(card, ws);
       const approvalNote = (ws === 'asoc' && card.result.awaitingApproval)
         ? '<button class="chip status-queued act-open-approvals" type="button" title="Buka menu Approval di Diptera">Menunggu approval di Diptera ↗</button>'
         : '';
@@ -1974,6 +2204,7 @@
         </div>
         <div class="result-actions">
           ${card.result.markdown ? '<button class="btn primary btn-sm act-copy-md" type="button">Salin Markdown</button>' : ''}
+          ${canCopyLog ? '<button class="btn ghost btn-sm act-copy-log" type="button" title="Salin raw alert log ke clipboard (tersedia 24 jam)">Salin Log</button>' : ''}
           ${card.result.caseName ? '<button class="btn ghost btn-sm act-copy-title" type="button">Salin Case Name</button>' : ''}
           ${ws === 'asoc' ? '<button class="btn ghost btn-sm act-repeat-card" type="button">Ulangi (Repeat)</button>' : ''}
           ${execHref ? `<a class="btn ghost btn-sm" href="${esc(execHref)}" target="_blank" rel="noopener">Eksekusi n8n ↗</a>` : ''}
@@ -1986,6 +2217,8 @@
       wireMarkdownViewers(r.resultBox);
       const copyMdBtn = $('.act-copy-md', r.resultBox);
       if (copyMdBtn) copyMdBtn.addEventListener('click', () => copyText(card.result.markdown, 'Markdown'));
+      const copyLogBtn = $('.act-copy-log', r.resultBox);
+      if (copyLogBtn) copyLogBtn.addEventListener('click', () => copyCardRawLog(card, ws, copyLogBtn));
       const copyTitleBtn = $('.act-copy-title', r.resultBox);
       if (copyTitleBtn) copyTitleBtn.addEventListener('click', () => copyText(card.result.caseName, 'Case Name'));
       const repBtn = $('.act-repeat-card', r.resultBox);
@@ -1999,6 +2232,59 @@
       if (openApprBtn) openApprBtn.addEventListener('click', () => switchView('approvals'));
     } else {
       r.resultBox.hidden = true;
+    }
+  }
+
+  function hasActiveCardLog(card, ws = card.workspace || state.activeWorkspace) {
+    if (!card || card.localLogPurged) return false;
+    if (card.rawLogExpiresAt && Date.now() >= card.rawLogExpiresAt) {
+      const alertKey = roleKey('alert', ws);
+      if (alertKey && card.values && alertKey in card.values) card.values[alertKey] = '';
+      card.hasServerLog = false;
+      card.localLogPurged = true;
+      return false;
+    }
+    if (card.hasServerLog && card.historyId) return true;
+    return Boolean(readVal(card, 'alert', ws));
+  }
+
+  async function copyCardRawLog(card, ws = card.workspace || state.activeWorkspace, btn = null) {
+    if (!hasActiveCardLog(card, ws)) {
+      if (ws === state.activeWorkspace) refreshCard(card);
+      persist();
+      toast({ type: 'warn', title: 'Log sudah kedaluwarsa (>24 jam)', body: 'Raw log telah otomatis dihapus.' });
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      if (state.serverOnline && card.historyId && card.hasServerLog) {
+        try {
+          const res = await apiFetch('/api/history/' + encodeURIComponent(card.historyId) + '/log');
+          if (res?.rawLog) {
+            await copyText(res.rawLog, 'Log', { hidePreview: true });
+            return;
+          }
+        } catch (err) {
+          if (err?.status === 410 || err?.status === 404) {
+            const alertKey = roleKey('alert', ws);
+            if (alertKey && card.values && alertKey in card.values) card.values[alertKey] = '';
+            card.hasServerLog = false;
+            card.localLogPurged = true;
+            if (ws === state.activeWorkspace) refreshCard(card);
+            persist();
+            toast({ type: 'warn', title: 'Log sudah kedaluwarsa (>24 jam)', body: 'Raw log telah otomatis dihapus dari server.' });
+            return;
+          }
+        }
+      }
+      const localLog = readVal(card, 'alert', ws);
+      if (localLog) {
+        await copyText(localLog, 'Log', { hidePreview: true });
+      } else {
+        toast({ type: 'warn', title: 'Log tidak tersedia', body: 'Log sudah dibersihkan atau belum tersimpan.' });
+      }
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -2204,36 +2490,75 @@
     }
   }
 
-  async function submitAll() {
-    const ws = state.activeWorkspace;
+  async function runQueuedCards(ws, list) {
     const w = wsState(ws);
-    if (w.submitAllRunning) return;
-    const list = w.cards.filter((c) => c.status === 'idle' || c.status === 'error');
-    if (!list.length) return;
+    if (!list.length || w.submitAllRunning) return;
     w.submitAllRunning = true;
-    updateToolbar();
+    if (ws === state.activeWorkspace) updateToolbar();
     try {
       if (w.settings.submitMode === 'parallel') {
         await Promise.all(list.map((c) => submitCard(c, ws)));
       } else {
         for (const c of list) {
           if (!w.submitAllRunning) break;
+          if (!w.cards.includes(c)) continue;
           await submitCard(c, ws);
         }
       }
     } finally {
       w.submitAllRunning = false;
-      updateToolbar();
+      if (ws === state.activeWorkspace) updateToolbar();
+      flushPersist();
     }
   }
 
+  async function submitAll() {
+    const ws = state.activeWorkspace;
+    const w = wsState(ws);
+    if (w.submitAllRunning) return;
+    const list = w.cards.filter((c) => c.status === 'idle' || c.status === 'error' || c.status === 'queued');
+    if (!list.length) return;
+    for (const c of list) {
+      c.status = 'queued';
+      c.errorMsg = c.errorHint = c.errorDetail = null;
+      refreshCard(c);
+    }
+    updateStats();
+    updateWorkspaceBadges();
+    flushPersist();
+    await runQueuedCards(ws, list);
+  }
+
+  async function resumeQueuedBatch(ws, runningPromises = []) {
+    const w = wsState(ws);
+    const queued = w.cards.filter((c) => c.status === 'queued' && !c.busy);
+    if (!queued.length) return;
+    toast({
+      type: 'info',
+      title: `Melanjutkan antrean (${WORKSPACE_META[ws].code})`,
+      body: `${queued.length} case yang tertunda sedang dilanjutkan otomatis.`,
+    });
+    if (w.settings.submitMode !== 'parallel' && runningPromises.length) {
+      await Promise.allSettled(runningPromises);
+    }
+    await runQueuedCards(ws, queued);
+  }
+
   function cancelAll() {
-    const w = wsState(state.activeWorkspace);
+    const ws = state.activeWorkspace;
+    const w = wsState(ws);
     w.submitAllRunning = false;
     for (const c of w.cards) {
       if (c.busy && c.abort) c.abort.abort();
+      else if (c.status === 'queued') {
+        c.status = 'idle';
+        refreshCard(c);
+      }
     }
+    updateStats();
     updateToolbar();
+    updateWorkspaceBadges();
+    flushPersist();
   }
 
   async function submitCard(card, explicitWs) {
@@ -2325,6 +2650,12 @@
 
     const ticketNumber = readVal(card, 'ticket', ws);
     const manualCid = caseIdControlSpec(card).showInput ? readVal(card, 'caseId', ws) : '';
+    const rawAlertText = readVal(card, 'alert', ws);
+    const nowMs = Date.now();
+    card.rawLogSavedAt = nowMs;
+    card.rawLogExpiresAt = nowMs + RAW_LOG_TTL_MS;
+    card.localLogPurged = false;
+    card.hasServerLog = false;
 
     card.historyId = 'job_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 7);
     if (state.serverOnline) {
@@ -2340,8 +2671,10 @@
             ticketNumber: ticketNumber || null,
             irisCaseId: manualCid || null,
             status: 'running',
+            rawLog: rawAlertText || null,
           }),
         });
+        card.hasServerLog = Boolean(created?.record?.hasRawLog ?? rawAlertText);
         if (created?.counters) {
           w.counters = created.counters;
           if (ws === state.activeWorkspace) renderSharedBar();
@@ -2375,7 +2708,7 @@
       updateToolbar();
     }
     updateWorkspaceBadges();
-    persist();
+    flushPersist();
 
     const ctrl = new AbortController();
     card.abort = ctrl;
@@ -2419,8 +2752,19 @@
         card.waitingUrl = X.resolveResultUrl(json.formWaitingUrl, w.settings.baseUrl, w.settings.rewriteHost);
         card.execId = X.execIdFromWaitingUrl(card.waitingUrl);
         card.nsStatus = 'workflow berjalan';
+        if (state.serverOnline && card.historyId) {
+          apiFetch('/api/history/' + encodeURIComponent(card.historyId), {
+            method: 'PATCH',
+            body: JSON.stringify({
+              workspace: ws,
+              status: 'running',
+              waitingUrl: card.waitingUrl,
+              execId: card.execId,
+            }),
+          }).catch(() => {});
+        }
         if (ws === state.activeWorkspace) refreshCard(card);
-        persist();
+        flushPersist();
         const parsed = await pollForResult(card, ctrl.signal, opts, ws);
         await finishCardDone(card, parsed, ws);
       } else {
@@ -2471,7 +2815,10 @@
         if ((card.workspace || state.activeWorkspace) === state.activeWorkspace) refreshCard(card);
         fetchSharedState(true);
       }
-      if (rec.status === 'done' && (rec.markdown || rec.caseName)) {
+      if (rec.waitingUrl && !card.waitingUrl) card.waitingUrl = rec.waitingUrl;
+      if (rec.execId && !card.execId) card.execId = rec.execId;
+      if (rec.hasRawLog != null) card.hasServerLog = Boolean(rec.hasRawLog);
+      if (rec.status === 'done' && (rec.markdown || rec.caseName || rec.irisCaseId)) {
         return {
           found: true,
           caseId: rec.irisCaseId || card.irisCaseId,
@@ -2479,7 +2826,7 @@
           severity: rec.severity,
           classification: rec.classification,
           markdown: rec.markdown,
-          awaitingApproval: Boolean(opts.requireApproval),
+          awaitingApproval: rec.approvalStatus ? rec.approvalStatus === 'pending' : Boolean(opts.requireApproval),
           fromCallback: true,
         };
       }
@@ -2614,7 +2961,7 @@
       try { new Notification(`Diptera ${WORKSPACE_META[ws].code} · ${cardLabel(card)} selesai`, { body: parsed?.caseName || 'Laporan siap' }); } catch {}
     }
     fetchSharedState(true);
-    persist();
+    flushPersist();
   }
 
   async function failCard(card, e, ws = card.workspace || state.activeWorkspace) {
@@ -2638,7 +2985,7 @@
 
     if (ws === state.activeWorkspace) refreshCard(card);
     toast({ type: 'error', title: `[${WORKSPACE_META[ws].code}] ${cardLabel(card)} gagal`, body: card.errorMsg });
-    persist();
+    flushPersist();
   }
 
   async function recheckCard(card) {
@@ -2735,7 +3082,7 @@
           : `<span class="mono">${esc(formatCaseIdBadge(item.irisCaseId))}</span>`)
         : '<span class="field-hint">—</span>';
 
-      const apprLabels = { pending: 'Approval', approved: 'Approved', denied: 'Denied', revised: 'Diperbaiki', expired: 'Expired' };
+      const apprLabels = { pending: 'Approval', approved: 'Approved', denied: 'Denied', revised: 'Diperbaiki', expired: 'Expired', deleted: 'Case Dihapus', cancelled: 'Dibatalkan' };
       const apprBadge = item.approvalStatus
         ? ` <span class="chip appr-${esc(item.approvalStatus)}">${esc(apprLabels[item.approvalStatus] || item.approvalStatus)}</span>`
         : '';
@@ -2748,6 +3095,8 @@
             ${reviewerName ? `<div class="actor-line" title="Direview oleh ${esc(reviewerName)}${item.reviewedAt ? ' · ' + fmtWib(item.reviewedAt) : ''}"><span class="actor-tag">Review</span><span class="actor-name">${esc(reviewerName)}</span></div>` : ''}
           </div>`
         : '<span class="field-hint">—</span>';
+
+      const histHasLog = Boolean(item.hasRawLog) && (!item.rawLogExpiresAt || Date.parse(item.rawLogExpiresAt) > Date.now());
 
       tr.innerHTML = `
         <td class="mono">${esc(fmtWib(item.createdAt))}</td>
@@ -2768,6 +3117,7 @@
           <div class="hist-actions">
             ${item.markdown ? `<button class="btn ghost btn-xs act-toggle-md" type="button">${state.expandedHistoryId === item.id ? 'Tutup MD' : 'Lihat MD'}</button>` : ''}
             ${item.markdown ? '<button class="btn ghost btn-xs act-copy-md" type="button">Salin MD</button>' : ''}
+            ${histHasLog ? '<button class="btn ghost btn-xs act-copy-log" type="button" title="Salin raw alert log ke clipboard (tersedia 24 jam)">Salin Log</button>' : ''}
             <button class="btn ghost btn-xs act-repeat" type="button">${ws === 'asoc' ? 'Ulangi' : 'Duplikat'}</button>
           </div>
         </td>
@@ -2782,6 +3132,30 @@
       }
       const copyBtn = $('.act-copy-md', tr);
       if (copyBtn) copyBtn.addEventListener('click', () => copyText(item.markdown, 'Markdown'));
+      const copyLogBtn = $('.act-copy-log', tr);
+      if (copyLogBtn) {
+        copyLogBtn.addEventListener('click', async () => {
+          copyLogBtn.disabled = true;
+          const prevLabel = copyLogBtn.textContent;
+          copyLogBtn.textContent = 'Menyalin…';
+          try {
+            const res = await apiFetch('/api/history/' + encodeURIComponent(item.id) + '/log');
+            await copyText(res?.rawLog || '', 'Log', { hidePreview: true });
+          } catch (err) {
+            if (err?.status === 410 || err?.status === 404) {
+              item.hasRawLog = false;
+              item.rawLogExpiresAt = null;
+              renderHistoryTable();
+              toast({ type: 'warn', title: 'Log sudah kedaluwarsa (>24 jam)', body: 'Raw log telah otomatis dihapus.' });
+            } else {
+              toast({ type: 'error', title: 'Gagal mengambil log', body: err?.message || 'Coba lagi sebentar.' });
+            }
+          } finally {
+            copyLogBtn.disabled = false;
+            copyLogBtn.textContent = prevLabel;
+          }
+        });
+      }
       const repeatBtn = $('.act-repeat', tr);
       if (repeatBtn) {
         repeatBtn.addEventListener('click', () => createRepeatFromMeta({
@@ -2811,6 +3185,8 @@
     denied: 'Ditolak',
     revised: 'Diperbaiki',
     expired: 'Kedaluwarsa',
+    deleted: 'Case Dihapus',
+    cancelled: 'Dibatalkan',
   };
 
   function safeExternalHref(rawUrl) {
@@ -2917,6 +3293,20 @@
     sel.value = curVal;
   }
 
+  function creatorInitials(name) {
+    const parts = String(name || '').trim().split(/[\s._-]+/).filter(Boolean);
+    if (!parts.length) return '?';
+    if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+    return (parts[0][0] + parts[parts.length - 1][0]).toUpperCase();
+  }
+
+  function creatorToneIndex(name) {
+    const s = String(name || '');
+    let h = 0;
+    for (let i = 0; i < s.length; i++) h = ((h * 31) + s.charCodeAt(i)) >>> 0;
+    return h % 6;
+  }
+
   function syncApprovalFilterControls() {
     document.querySelectorAll('.appr-status-btn[data-appr-status]').forEach((btn) => {
       const active = btn.dataset.apprStatus === state.approvalStatusFilter;
@@ -2928,6 +3318,16 @@
     const sevSel = $('#appr-filter-sev');
     if (sevSel && sevSel.value !== state.approvalSeverityFilter) sevSel.value = state.approvalSeverityFilter;
     renderApprovalCreatorOptions();
+    const sortSel = $('#appr-sort');
+    if (sortSel && sortSel.value !== state.approvalSort) sortSel.value = state.approvalSort;
+    const dirBtn = $('#btn-appr-sort-dir');
+    if (dirBtn) {
+      const isAsc = state.approvalSort === 'oldest' || state.approvalSort === 'case_asc';
+      dirBtn.dataset.dir = isAsc ? 'asc' : 'desc';
+      dirBtn.title = state.approvalSort.startsWith('case_')
+        ? (isAsc ? 'IRIS ID: Kecil → Besar (klik untuk balik)' : 'IRIS ID: Besar → Kecil (klik untuk balik)')
+        : (isAsc ? 'Terlama → Terbaru (klik untuk balik)' : 'Terbaru → Terlama (klik untuk balik)');
+    }
   }
 
   function notifyNewApprovals(pendingItems) {
@@ -3000,11 +3400,13 @@
     const ws = state.approvalWorkspaceFilter || 'all';
     const sev = state.approvalSeverityFilter || '';
     const creator = state.approvalCreatorFilter || '';
+    const sort = state.approvalSort || 'newest';
     const q = ($('#appr-search')?.value || '').trim();
 
     const params = new URLSearchParams({
       status,
       workspace: ws,
+      sort,
       limit: '200',
     });
     if (sev) params.set('severity', sev);
@@ -3022,9 +3424,9 @@
     const activeCardId = typingTextarea ? typingTextarea.closest('.approval-card')?.dataset?.apprId : null;
     const selStart = typingTextarea ? typingTextarea.selectionStart : null;
     const selEnd = typingTextarea ? typingTextarea.selectionEnd : null;
-    const apprSig = (list) =>
-      list.map((x) => `${x.id}:${x.status}:${x.updatedAt}:${x.lastError || ''}:${x.rejectionStatus || ''}:${x.decidedBy || ''}:${x.createdByName || ''}:${x.createdByUsername || ''}`).join('|');
-    const prevSig = apprSig(state.approvals);
+    const apprSig = (list, sMode = sort, cFilter = creator) =>
+      `${sMode}|${cFilter}|` + list.map((x) => `${x.id}:${x.status}:${x.updatedAt}:${x.lastError || ''}:${x.rejectionStatus || ''}:${x.decidedBy || ''}:${x.createdByName || ''}:${x.createdByUsername || ''}`).join('|');
+    const prevSig = apprSig(state.approvals, state.lastApprRenderSort || sort, state.lastApprRenderCreator ?? creator);
 
     if (!silent && listEl) {
       if (emptyEl) emptyEl.hidden = true;
@@ -3039,12 +3441,18 @@
       state.approvalHasUnknownCreator = Boolean(data?.hasUnknownCreator);
       renderApprovalCreatorOptions();
 
-      const nextSig = apprSig(nextItems);
+      const nextSig = apprSig(nextItems, sort, creator);
       const domAlreadyRendered = nextItems.length === 0
         ? Boolean(emptyEl && !emptyEl.hidden)
         : Boolean(listEl && !listEl.hidden && listEl.querySelectorAll('.approval-card').length === nextItems.length && !listEl.querySelector('.hist-loading-cell'));
 
       state.approvals = nextItems;
+      state.lastApprRenderSort = sort;
+      state.lastApprRenderCreator = creator;
+      if (Array.isArray(data?.creators)) {
+        state.approvalCreators = data.creators;
+        syncApprovalFilterControls();
+      }
       if (data?.counts) {
         state.approvalCounts = data.counts;
         updateApprovalTabCounts();
@@ -3154,10 +3562,17 @@
         : (item.reason || '');
 
       const isOwn = isApprovalCreatedBySelf(item);
+      const creatorName = String(item.createdByName || item.createdByUsername || '').trim();
+      const creatorKey = item.createdByUserId
+        ? String(item.createdByUserId)
+        : (item.createdByUsername
+          ? String(item.createdByUsername).toLowerCase()
+          : (creatorName ? creatorName.toLowerCase() : 'unknown'));
+      const creatorBadgeHtml = creatorName
+        ? `<button type="button" class="appr-creator-badge tone-${creatorToneIndex(creatorName)}${isOwn ? ' appr-creator-self' : ''}" data-creator-filter="${esc(creatorKey)}" title="Dibuat oleh ${esc(creatorName)} — klik untuk filter">${'<span class="appr-creator-avatar" aria-hidden="true">' + esc(creatorInitials(creatorName)) + '</span>'}<span class="appr-creator-name">Oleh: ${esc(creatorName)}</span>${isOwn ? '<span class="appr-creator-you">Anda</span>' : ''}</button>`
+        : `<button type="button" class="appr-creator-badge appr-creator-system" data-creator-filter="unknown" title="Case masuk otomatis dari workflow n8n tanpa user Diptera">n8n / Otomatis</button>`;
+
       const kvParts = [];
-      if (item.createdByName || item.createdByUsername) {
-        kvParts.push(`<span class="approval-kv-item"><strong>Dibuat oleh:</strong> ${esc(item.createdByName || item.createdByUsername)}${isOwn ? ' <span class="chip appr-self-chip">Case Anda</span>' : ''}</span>`);
-      }
       if (item.workflowName) kvParts.push(`<span class="approval-kv-item"><strong>Workflow:</strong> ${esc(item.workflowName)}</span>`);
       if (item.tenant) kvParts.push(`<span class="approval-kv-item"><strong>Tenant:</strong> ${esc(item.tenant)}</span>`);
       if (item.clientName) kvParts.push(`<span class="approval-kv-item"><strong>Client:</strong> ${esc(item.clientName)}</span>`);
@@ -3166,7 +3581,13 @@
 
       const auditActionLabel = item.status === 'approved'
         ? 'Disetujui'
-        : (item.status === 'denied' ? 'Ditolak' : (item.status === 'revised' ? 'Diperbaiki' : 'Kedaluwarsa'));
+        : (item.status === 'denied'
+          ? 'Ditolak'
+          : (item.status === 'revised'
+            ? 'Diperbaiki'
+            : (item.status === 'deleted'
+              ? 'Case Dihapus'
+              : (item.status === 'cancelled' ? 'Dibatalkan' : 'Kedaluwarsa'))));
       const auditMetaParts = [
         auditActionLabel,
         item.decidedBy ? `oleh ${item.decidedBy}` : '',
@@ -3189,11 +3610,18 @@
         }
       }
 
+      const isExpiredItem = Boolean(item.isExpired || item.status === 'expired');
+      const canApproveOrDeny = item.status === 'pending' || (item.status === 'expired' && !item.deleteBlocked);
+      const showDeleteCaseBtn = isExpiredItem && (item.status === 'pending' || item.status === 'expired');
+
       cardEl.innerHTML = `
         <div class="approval-card-head">
           <div class="approval-card-badges">
             <span class="shared-ws-pill">${esc(wsMeta.code)}</span>
             <span class="chip appr-${esc(item.status)}">${esc(APPROVAL_STATUS_LABEL[item.status] || item.status)}</span>
+            ${creatorBadgeHtml}
+            ${isExpiredItem && item.status === 'pending' ? '<span class="chip appr-denied">Kedaluwarsa (&gt;18:00)</span>' : ''}
+            ${item.deleteBlocked ? '<span class="chip appr-denied">Closed di IRIS</span>' : ''}
             ${item.severity ? `<span class="chip sev-${esc(item.severity)}">${esc(item.severity)}</span>` : ''}
             ${item.classification ? `<span class="chip">${esc(item.classification)}</span>` : ''}
             ${item.irisCaseId ? (caseHref
@@ -3216,6 +3644,13 @@
 
         ${item.summary ? `<div class="approval-summary-box">${esc(item.summary)}</div>` : ''}
 
+        ${item.deleteBlocked ? `
+          <div class="error-box">
+            <strong>⚠️ Penghapusan Case Diblokir</strong>
+            <div>${esc(item.deleteBlockedReason || 'Case sudah berstatus Closed di DFIR-IRIS dan tidak boleh dihapus.')}</div>
+          </div>
+        ` : ''}
+
         ${(item.markdown || hasData) ? `
           <div class="approval-details">
             <div class="approval-details-actions">
@@ -3228,14 +3663,14 @@
           </div>
         ` : ''}
 
-        ${item.status === 'pending' ? `
+        ${(canApproveOrDeny || showDeleteCaseBtn) ? `
           <div class="approval-decision-bar">
             ${isOwn ? `
               <div class="appr-self-warn">
                 Perhatian: Case ini dibuat oleh Anda sendiri — sebaiknya di-approve oleh analis lain.
               </div>
             ` : ''}
-            ${item.lastError ? `
+            ${item.lastError && !item.deleteBlocked ? `
               <div class="error-box">
                 <strong>Gagal mengirim keputusan ke n8n: ${esc(item.lastError)}</strong>
                 <div>Pastikan workflow n8n masih aktif menunggu webhook resume. Jika eksekusi n8n sudah kedaluwarsa, tandai item ini sebagai kedaluwarsa.</div>
@@ -3245,13 +3680,21 @@
               </div>
             ` : ''}
             <div class="approval-decision-controls">
-              <div class="approval-reason-wrap">
-                <label class="field-label" for="appr-reason-${esc(item.id)}">Catatan (wajib saat Deny)</label>
-                <textarea id="appr-reason-${esc(item.id)}" class="appr-reason-input" rows="2" placeholder="Catatan keputusan"></textarea>
-              </div>
+              ${canApproveOrDeny ? `
+                <div class="approval-reason-wrap">
+                  <label class="field-label" for="appr-reason-${esc(item.id)}">Catatan (wajib saat Deny)</label>
+                  <textarea id="appr-reason-${esc(item.id)}" class="appr-reason-input" rows="2" placeholder="Catatan keputusan"></textarea>
+                </div>
+              ` : ''}
               <div class="approval-decision-btns">
-                <button class="btn accent act-appr-approve" type="button">Approve</button>
-                <button class="btn danger act-appr-deny" type="button">Deny</button>
+                ${canApproveOrDeny ? `
+                  <button class="btn accent act-appr-approve" type="button">Approve</button>
+                  <button class="btn danger act-appr-deny" type="button">Deny</button>
+                ` : ''}
+                ${showDeleteCaseBtn ? `
+                  <button class="btn danger act-appr-delete-case" type="button" ${item.deleteBlocked ? 'disabled' : ''}>${item.deleteBlocked ? 'Case Closed (Tidak Bisa Dihapus)' : 'Hapus Case IRIS'}</button>
+                ` : ''}
+                <button class="btn ghost btn-xs act-appr-delete" type="button" title="Hapus dari daftar Diptera &amp; batalkan eksekusi n8n">Hapus</button>
               </div>
             </div>
           </div>
@@ -3270,6 +3713,16 @@
           </div>
         `}
       `;
+
+      const creatorFilterBtn = $('.appr-creator-badge[data-creator-filter]', cardEl);
+      if (creatorFilterBtn) {
+        creatorFilterBtn.addEventListener('click', () => {
+          const val = creatorFilterBtn.dataset.creatorFilter || '';
+          state.approvalCreatorFilter = state.approvalCreatorFilter === val ? '' : val;
+          syncApprovalFilterControls();
+          fetchApprovals(false);
+        });
+      }
 
       const reasonInput = $('.appr-reason-input', cardEl);
       if (reasonInput) {
@@ -3324,6 +3777,13 @@
       const expireBtn = $('.act-appr-expire', cardEl);
       if (expireBtn) {
         expireBtn.addEventListener('click', () => markApprovalExpired(item));
+      }
+
+      const deleteCaseBtn = $('.act-appr-delete-case', cardEl);
+      if (deleteCaseBtn && !item.deleteBlocked) {
+        wireConfirmClick(deleteCaseBtn, 'Konfirmasi Hapus Case?', () =>
+          submitApprovalDecision(item, 'delete', reasonInput ? reasonInput.value : '', cardEl)
+        );
       }
 
       const deleteBtn = $('.act-appr-delete', cardEl);
@@ -3586,6 +4046,7 @@
   async function submitApprovalDecision(item, decision, reason, cardEl) {
     const approveBtn = cardEl ? $('.act-appr-approve', cardEl) : null;
     const denyBtn = cardEl ? $('.act-appr-deny', cardEl) : null;
+    const deleteCaseBtn = cardEl ? $('.act-appr-delete-case', cardEl) : null;
     if (approveBtn) {
       approveBtn.disabled = true;
       if (decision === 'approve') approveBtn.textContent = 'Mengirim…';
@@ -3594,9 +4055,13 @@
       denyBtn.disabled = true;
       if (decision === 'deny') denyBtn.textContent = 'Mengirim…';
     }
+    if (deleteCaseBtn) {
+      deleteCaseBtn.disabled = true;
+      if (decision === 'delete') deleteCaseBtn.textContent = 'Memeriksa…';
+    }
 
     try {
-      await apiFetch('/api/approvals/' + encodeURIComponent(item.id) + '/decide', {
+      const res = await apiFetch('/api/approvals/' + encodeURIComponent(item.id) + '/decide', {
         method: 'POST',
         body: JSON.stringify({
           decision,
@@ -3606,17 +4071,28 @@
         }),
       });
       state.approvalDraftReasons.delete(item.id);
-      toast({
-        type: 'success',
-        title: decision === 'approve' ? 'Approval disetujui' : 'Approval ditolak',
-        body: `${item.caseName || formatCaseIdBadge(item.irisCaseId)} — workflow n8n dilanjutkan.`,
-      });
+      if (decision === 'delete') {
+        toast({
+          type: res?.pendingCheck ? 'info' : 'success',
+          title: res?.pendingCheck ? 'Memeriksa status case di DFIR-IRIS…' : 'Case IRIS dihapus',
+          body: res?.pendingCheck
+            ? `${item.caseName || formatCaseIdBadge(item.irisCaseId)} — menunggu konfirmasi status Open/Closed dari DFIR-IRIS.`
+            : `${item.caseName || formatCaseIdBadge(item.irisCaseId)} — case berhasil dihapus dari DFIR-IRIS.`,
+        });
+      } else {
+        toast({
+          type: 'success',
+          title: decision === 'approve' ? 'Approval disetujui' : 'Approval ditolak',
+          body: `${item.caseName || formatCaseIdBadge(item.irisCaseId)} — workflow n8n dilanjutkan.`,
+        });
+      }
       await fetchApprovals(true, { notifyNew: false });
       fetchSharedState(true);
     } catch (e) {
+      const isBlocked = e?.status === 409 || /closed|diblokir|tidak boleh dihapus/i.test(String(e?.message || ''));
       toast({
         type: 'error',
-        title: 'Gagal mengirim keputusan ke n8n',
+        title: decision === 'delete' && isBlocked ? 'Penghapusan Case Diblokir' : 'Gagal mengirim keputusan ke n8n',
         body: e.message,
       });
       await fetchApprovals(true, { notifyNew: false });
@@ -3641,13 +4117,19 @@
 
   async function deleteApprovalItem(item) {
     try {
-      await apiFetch('/api/approvals/' + encodeURIComponent(item.id), {
+      const res = await apiFetch('/api/approvals/' + encodeURIComponent(item.id), {
         method: 'DELETE',
       });
       state.approvalDraftReasons.delete(item.id);
       state.expandedApprovalMdIds.delete(item.id);
       state.expandedApprovalDataIds.delete(item.id);
-      toast({ type: 'info', title: 'Item approval dihapus' });
+      toast({
+        type: 'info',
+        title: 'Item approval dihapus',
+        body: res?.cancelledExecutions
+          ? `Eksekusi n8n terkait (${res.cancelledExecutions}) ikut dibatalkan.`
+          : undefined,
+      });
       await fetchApprovals(true, { notifyNew: false });
       fetchSharedState(true);
     } catch (e) {
@@ -3929,7 +4411,7 @@
     else el.removeAttribute('aria-current');
   }
 
-  function switchView(view) {
+  function switchView(view, opts = {}) {
     const allowed = ['queue', 'history', 'approvals', 'settings'];
     state.view = allowed.includes(view) ? view : 'queue';
     const isQueue = state.view === 'queue';
@@ -3967,6 +4449,7 @@
       const epEl = $('#appr-endpoint-url');
       if (epEl) epEl.textContent = 'POST ' + approvalEndpointUrl();
     }
+    if (!opts?.skipPersist) persist();
   }
 
   function updateFormLink() {
@@ -3997,7 +4480,7 @@
   function updateToolbar() {
     const ws = state.activeWorkspace;
     const w = wsState(ws);
-    const eligible = w.cards.filter((c) => c.status === 'idle' || c.status === 'error');
+    const eligible = w.cards.filter((c) => c.status === 'idle' || c.status === 'error' || c.status === 'queued');
     const anyBusy = w.cards.some((c) => c.busy);
     $('#btn-submit-all').disabled = w.submitAllRunning || anyBusy || !eligible.length;
     $('#btn-submit-all').className = 'btn ' + (ws === 'asoc' && w.activeMode === 'repeating' ? 'amber' : 'accent');
@@ -4164,7 +4647,7 @@
       $('#cards').appendChild(buildCardElement(card));
       updateStats();
       updateToolbar();
-      persist();
+      flushPersist();
     };
     $('#btn-add').addEventListener('click', addFormAction);
     $('#btn-add-empty').addEventListener('click', addFormAction);
@@ -4188,7 +4671,7 @@
       w.cards = w.cards.filter((c) => c.status !== 'done');
       if (!w.cards.length) w.cards.push(newCard({}, ws));
       renderAllCards();
-      persist();
+      flushPersist();
       const removed = before - w.cards.length;
       if (removed > 0) {
         toast({ type: 'info', title: `${removed} kartu selesai dibersihkan` });
@@ -4281,6 +4764,25 @@
     $('#btn-appr-others-only')?.addEventListener('click', () => {
       state.approvalCreatorFilter = state.approvalCreatorFilter === 'others' ? '' : 'others';
       syncApprovalFilterControls();
+      fetchApprovals(false);
+    });
+    $('#appr-sort')?.addEventListener('change', (e) => {
+      const val = e.target.value;
+      state.approvalSort = ['newest', 'oldest', 'case_desc', 'case_asc'].includes(val) ? val : 'newest';
+      syncApprovalFilterControls();
+      flushPersist();
+      fetchApprovals(false);
+    });
+    $('#btn-appr-sort-dir')?.addEventListener('click', () => {
+      const toggleMap = {
+        newest: 'oldest',
+        oldest: 'newest',
+        case_desc: 'case_asc',
+        case_asc: 'case_desc',
+      };
+      state.approvalSort = toggleMap[state.approvalSort] || 'oldest';
+      syncApprovalFilterControls();
+      flushPersist();
       fetchApprovals(false);
     });
     $('#btn-appr-refresh').addEventListener('click', () => fetchApprovals(false));
@@ -4411,7 +4913,15 @@
       }
     });
 
+    $('#btn-theme-toggle')?.addEventListener('click', () => {
+      const cur = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
+      applyTheme(cur === 'dark' ? 'light' : 'dark');
+    });
     window.addEventListener('focus', () => fetchSharedState(true));
+    window.addEventListener('pagehide', flushPersist);
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'hidden') flushPersist();
+    });
     window.addEventListener('beforeunload', flushPersist);
   }
 
@@ -4430,6 +4940,7 @@
   async function startAppSession() {
     if (!state.appStarted) {
       state.appStarted = true;
+      applyTheme(getSavedTheme());
       updateWorkspaceChrome();
       setActiveMode(wsState(state.activeWorkspace).activeMode, { skipPersist: true });
       updateFormLink();
@@ -4437,6 +4948,9 @@
       updateApprovalTabCounts();
       const epEl = $('#appr-endpoint-url');
       if (epEl) epEl.textContent = 'POST ' + approvalEndpointUrl();
+      if (state.view && state.view !== 'queue') {
+        switchView(state.view, { skipPersist: true });
+      }
     }
 
     const nameEl = $('#appr-analyst-name');
@@ -4452,10 +4966,14 @@
     }, 5000);
 
     for (const ws of ['asoc', 'soc']) {
+      const runningPromises = [];
       for (const card of state.workspaces[ws].cards) {
         if (card.status === 'running' && (card.waitingUrl || card.historyId)) {
-          recheckCard(card);
+          runningPromises.push(recheckCard(card));
         }
+      }
+      if (state.workspaces[ws].cards.some((c) => c.status === 'queued' && !c.busy)) {
+        resumeQueuedBatch(ws, runningPromises);
       }
     }
     await consumeProvidenceHandoffFromUrl();
@@ -4519,7 +5037,7 @@
         alertInp.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
     }
-    persist();
+    flushPersist();
 
     return {
       workspace: targetWs,
@@ -4585,7 +5103,8 @@
   }
 
   async function init() {
-    loadLocalState();
+    applyTheme(getSavedTheme());
+    await loadLocalState();
     bindEvents();
     syncRepeatPanelInputs();
 
