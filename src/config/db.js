@@ -109,6 +109,36 @@ const SCHEMA_STATEMENTS = [
     expires_at TIMESTAMPTZ NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_history_raw_logs_expires ON history_raw_logs (expires_at)`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_data BYTEA`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_mime TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMPTZ`,
+  `CREATE TABLE IF NOT EXISTS case_queue_jobs (
+    id TEXT PRIMARY KEY,
+    workspace TEXT NOT NULL DEFAULT 'asoc',
+    mode TEXT NOT NULL DEFAULT 'reporting',
+    gpu_profile TEXT NOT NULL DEFAULT 'a30',
+    template_profile TEXT NOT NULL DEFAULT 'asoc',
+    status TEXT NOT NULL DEFAULT 'queued',
+    submit_mode TEXT NOT NULL DEFAULT 'sequential',
+    enters_approval BOOLEAN NOT NULL DEFAULT TRUE,
+    dismissed_from_queue BOOLEAN NOT NULL DEFAULT FALSE,
+    tenant TEXT,
+    ticket_number TEXT,
+    iris_case_id TEXT,
+    history_id TEXT,
+    exec_id TEXT,
+    waiting_url TEXT,
+    payload JSONB NOT NULL,
+    result JSONB,
+    error_info JSONB,
+    created_by_user_id TEXT,
+    created_by_name TEXT,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    started_at TIMESTAMPTZ,
+    finished_at TIMESTAMPTZ,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_case_queue_ws_status ON case_queue_jobs (workspace, status, created_at)`,
 ];
 
 function hasPostgresConfig(env = process.env) {
@@ -476,6 +506,124 @@ function createPostgresBackend(options = {}) {
     return (res.rows || []).map((r) => String(r.history_id));
   }
 
+  function mapQueueJobRow(row) {
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      workspace: String(row.workspace || 'asoc'),
+      mode: String(row.mode || 'reporting'),
+      gpuProfile: String(row.gpu_profile || 'a30'),
+      templateProfile: String(row.template_profile || row.workspace || 'asoc'),
+      status: String(row.status || 'queued'),
+      submitMode: String(row.submit_mode || 'sequential'),
+      entersApproval: Boolean(row.enters_approval),
+      dismissedFromQueue: Boolean(row.dismissed_from_queue),
+      tenant: row.tenant || null,
+      ticketNumber: row.ticket_number || null,
+      irisCaseId: row.iris_case_id || null,
+      historyId: row.history_id || null,
+      execId: row.exec_id || null,
+      waitingUrl: row.waiting_url || null,
+      payload: parseJsonValue(row.payload, {}),
+      result: row.result ? parseJsonValue(row.result, null) : null,
+      errorInfo: row.error_info ? parseJsonValue(row.error_info, null) : null,
+      createdByUserId: row.created_by_user_id || null,
+      createdByName: row.created_by_name || null,
+      createdAt: asIso(row.created_at),
+      startedAt: row.started_at ? asIso(row.started_at) : null,
+      finishedAt: row.finished_at ? asIso(row.finished_at) : null,
+      updatedAt: asIso(row.updated_at),
+    };
+  }
+
+  async function loadQueueJobs() {
+    const res = await query(
+      `SELECT id, workspace, mode, gpu_profile, template_profile, status, submit_mode,
+              enters_approval, dismissed_from_queue, tenant, ticket_number, iris_case_id,
+              history_id, exec_id, waiting_url, payload, result, error_info,
+              created_by_user_id, created_by_name, created_at, started_at, finished_at, updated_at
+       FROM case_queue_jobs
+       ORDER BY created_at ASC
+       LIMIT 1000`,
+    );
+    return (res.rows || []).map(mapQueueJobRow).filter(Boolean);
+  }
+
+  async function upsertQueueJob(job) {
+    const now = new Date().toISOString();
+    await query(
+      `INSERT INTO case_queue_jobs (
+         id, workspace, mode, gpu_profile, template_profile, status, submit_mode,
+         enters_approval, dismissed_from_queue, tenant, ticket_number, iris_case_id,
+         history_id, exec_id, waiting_url, payload, result, error_info,
+         created_by_user_id, created_by_name, created_at, started_at, finished_at, updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16::jsonb, $17::jsonb, $18::jsonb, $19, $20, $21::timestamptz, $22::timestamptz, $23::timestamptz, $24::timestamptz)
+       ON CONFLICT (id) DO UPDATE SET
+         workspace = EXCLUDED.workspace,
+         mode = EXCLUDED.mode,
+         gpu_profile = EXCLUDED.gpu_profile,
+         template_profile = EXCLUDED.template_profile,
+         status = EXCLUDED.status,
+         submit_mode = EXCLUDED.submit_mode,
+         enters_approval = EXCLUDED.enters_approval,
+         dismissed_from_queue = EXCLUDED.dismissed_from_queue,
+         tenant = EXCLUDED.tenant,
+         ticket_number = EXCLUDED.ticket_number,
+         iris_case_id = EXCLUDED.iris_case_id,
+         history_id = EXCLUDED.history_id,
+         exec_id = EXCLUDED.exec_id,
+         waiting_url = EXCLUDED.waiting_url,
+         payload = EXCLUDED.payload,
+         result = EXCLUDED.result,
+         error_info = EXCLUDED.error_info,
+         created_by_user_id = EXCLUDED.created_by_user_id,
+         created_by_name = EXCLUDED.created_by_name,
+         started_at = EXCLUDED.started_at,
+         finished_at = EXCLUDED.finished_at,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        String(job.id),
+        String(job.workspace || 'asoc'),
+        String(job.mode || 'reporting'),
+        String(job.gpuProfile || 'a30'),
+        String(job.templateProfile || job.workspace || 'asoc'),
+        String(job.status || 'queued'),
+        String(job.submitMode || 'sequential'),
+        job.entersApproval !== false,
+        Boolean(job.dismissedFromQueue),
+        job.tenant || null,
+        job.ticketNumber || null,
+        job.irisCaseId || null,
+        job.historyId || null,
+        job.execId || null,
+        job.waitingUrl || null,
+        JSON.stringify(job.payload || {}),
+        job.result ? JSON.stringify(job.result) : null,
+        job.errorInfo ? JSON.stringify(job.errorInfo) : null,
+        job.createdByUserId || null,
+        job.createdByName || null,
+        asIso(job.createdAt, now),
+        job.startedAt ? asIso(job.startedAt) : null,
+        job.finishedAt ? asIso(job.finishedAt) : null,
+        asIso(job.updatedAt, now),
+      ],
+    );
+  }
+
+  async function deleteQueueJob(id) {
+    await query('DELETE FROM case_queue_jobs WHERE id = $1', [String(id)]);
+  }
+
+  async function clearQueueJobs(workspace = 'all') {
+    const ws = String(workspace || 'all').trim().toLowerCase();
+    if (ws === 'all') {
+      await query('DELETE FROM case_queue_jobs');
+    } else {
+      await query('DELETE FROM case_queue_jobs WHERE workspace = $1', [ws]);
+    }
+  }
+
   async function close() {
     if (closed) return;
     closed = true;
@@ -501,6 +649,10 @@ function createPostgresBackend(options = {}) {
     deleteApproval,
     upsertRejection,
     deleteRejection,
+    loadQueueJobs,
+    upsertQueueJob,
+    deleteQueueJob,
+    clearQueueJobs,
     close,
   };
 }

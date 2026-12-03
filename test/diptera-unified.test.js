@@ -254,23 +254,47 @@ function req(port, method, urlPath, body) {
       fs.rmSync(tmpDirTtl, { recursive: true, force: true });
     }
 
-    // 12. Verify Glacier Sky UI, theme toggle, IndexedDB persistence & Copy Log assets
+    // 12. Verify Glacier Sky UI, theme toggle, IndexedDB persistence, GPU route, server queue, 3FA purge & avatar assets
     const indexRes = await req(port, 'GET', '/');
     assert.equal(indexRes.status, 200);
     assert.match(indexRes.text, /Space[+ ]Grotesk/);
     assert.match(indexRes.text, /btn-theme-toggle/);
     assert.match(indexRes.text, /20261203[a-z]/);
+    for (const id of [
+      'view-ws-badge',
+      'gpu-route-switch',
+      'queue-route-pill',
+      'btn-queue-purge',
+      'queue-server-banner',
+      'server-queue-cards',
+      'btn-appr-filter-menu',
+      'appr-filter-popover',
+      'btn-appr-quick-sort',
+      'btn-appr-purge',
+      'appr-active-pills',
+      'avatar-file-input',
+      'purge-modal',
+      'set-gpu-a30-url',
+      'set-gpu-gtx-url',
+      'set-iris-classification-webhook',
+    ]) {
+      assert.ok(indexRes.text.includes(`id="${id}"`), `Missing #${id} in public/index.html`);
+    }
 
     const cssRes = await req(port, 'GET', '/css/styles.css');
     assert.equal(cssRes.status, 200);
     assert.match(cssRes.text, /#0ea5e9/);
     assert.match(cssRes.text, /data-theme="dark"/);
+    assert.match(cssRes.text, /appr-class-select/);
 
     const appRes = await req(port, 'GET', '/js/app.js');
     assert.equal(appRes.status, 200);
     assert.match(appRes.text, /diptera_state_v1/);
     assert.match(appRes.text, /Salin Log/);
-    assert.match(appRes.text, /resumeQueuedBatch/);
+    assert.match(appRes.text, /fetchServerQueue/);
+    assert.match(appRes.text, /enqueueCardsToServer/);
+    assert.match(appRes.text, /PURGE ANTRIAN/);
+    assert.match(appRes.text, /PURGE APPROVAL/);
 
     console.log('ALL_UNIFIED_DIPTERA_TESTS_PASSED (12/12)');
   } finally {

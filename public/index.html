@@ -206,7 +206,8 @@
     <main class="main-canvas">
       <div class="canvas-inner">
         <header class="view-header">
-          <h2 id="view-heading" class="view-title">Reporting</h2>
+          <h2 id="view-heading" class="view-title">Antrian</h2>
+          <span class="view-ws-badge" id="view-ws-badge" data-ws="asoc">ASOC · Alpha Reporter</span>
         </header>
 
         <!-- Live Rejection Alert Banner (Pengganti Telegram - Inform Rejection, tampil lintas tab) -->
@@ -367,6 +368,24 @@
                     <option value="false">Nonaktif — pakai resumeUrl asli dari n8n</option>
                   </select>
                 </label>
+
+                <label class="field">
+                  <span class="field-label">Ollama GPU A30 URL</span>
+                  <input type="text" id="set-gpu-a30-url" placeholder="http://10.20.100.10:11434" spellcheck="false" />
+                  <span class="field-hint">Model A30: Qwen3.5-9B + Qwen3.8-27B + Gemma-4-12B (Think ON).</span>
+                </label>
+
+                <label class="field">
+                  <span class="field-label">Ollama GPU GTX URL</span>
+                  <input type="text" id="set-gpu-gtx-url" placeholder="http://192.168.30.178:11434" spellcheck="false" />
+                  <span class="field-hint">Model GTX: RedSage-8B + Foundation-Sec-8B + Qwen3.5-9B (Model lama).</span>
+                </label>
+
+                <label class="field field-full">
+                  <span class="field-label">Webhook Sinkronisasi Klasifikasi TP ↔ FP IRIS (Opsional)</span>
+                  <input type="text" id="set-iris-classification-webhook" placeholder="Otomatis: <ASOC Base URL>/webhook/diptera-iris-classification" spellcheck="false" />
+                  <span class="field-hint">Dipanggil saat analis mengubah klasifikasi TP/FP dari Diptera agar DFIR-IRIS ikut ter-update.</span>
+                </label>
               </div>
               <p class="field-hint" id="settings-sync-meta" hidden></p>
               <div class="approval-endpoint-row">
@@ -438,6 +457,18 @@
               </button>
             </div>
 
+            <div class="gpu-route-group" role="group" aria-label="Pilih target GPU AI">
+              <div class="mode-switch gpu-switch" id="gpu-route-switch">
+                <button class="mode-btn gpu-btn active" id="gpu-a30" type="button" data-gpu="a30" aria-pressed="true" title="A30 (10.20.100.10) — Qwen3.5-9B + Qwen3.8-27B + Gemma-4-12B">
+                  <span>A30</span>
+                </button>
+                <button class="mode-btn gpu-btn" id="gpu-gtx" type="button" data-gpu="gtx" aria-pressed="false" title="GTX (192.168.30.178) — RedSage-8B + Foundation-Sec-8B + Qwen3.5-9B">
+                  <span>GTX</span>
+                </button>
+              </div>
+              <span class="chip route-pill" id="queue-route-pill" title="Kombinasi Template Workspace dan GPU aktif">Template ASOC → A30</span>
+            </div>
+
             <button class="btn accent" id="btn-submit-all" type="button" title="Kirim semua form siap (Ctrl+Enter di luar kartu)">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M4.5 12.5 10 18 19.5 6.5" />
@@ -456,6 +487,12 @@
             <button class="btn ghost" id="btn-toggle-all" type="button">Tutup semua</button>
             <button class="btn ghost" id="btn-clear-done" type="button" hidden>Hapus selesai</button>
             <span class="spacer"></span>
+            <button class="btn danger btn-sm" id="btn-queue-purge" type="button" title="Hentikan paksa &amp; hapus semua proses/case di antrean (3-step konfirmasi)">Purge</button>
+          </div>
+
+          <div class="queue-server-banner" id="queue-server-banner" hidden>
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="queue-server-banner-text">Antrean berjalan di server — aman jika laptop atau browser ditutup.</span>
           </div>
 
           <!-- Live Shared Reference Bar (Acuan Nomor Bersama Lintas Analis per Workspace) -->
@@ -508,6 +545,7 @@
             <div class="repeat-hint" id="repeat-dependency-hint"></div>
           </section>
 
+          <section id="server-queue-cards" class="cards server-queue-cards" aria-live="polite" hidden></section>
           <section id="cards" class="cards" aria-live="polite"></section>
 
           <div id="empty-state" class="empty" hidden>
@@ -593,7 +631,7 @@
               </button>
             </div>
 
-            <div class="approval-filters">
+            <div class="approval-filters approval-filters-unified">
               <div class="search-box">
                 <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                   <circle cx="11" cy="11" r="7" />
@@ -602,59 +640,95 @@
                 <input type="search" id="appr-search" placeholder="Cari Case / Tenant / Pembuat" aria-label="Cari di Approval Center" />
               </div>
 
-              <select id="appr-filter-ws" aria-label="Filter workspace approval">
-                <option value="all">Semua Workspace</option>
-                <option value="asoc">ASOC</option>
-                <option value="soc">SOC</option>
-              </select>
+              <div class="appr-filter-popover-wrap">
+                <button class="btn ghost btn-sm" id="btn-appr-filter-menu" type="button" aria-expanded="false" aria-controls="appr-filter-popover">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3" />
+                  </svg>
+                  <span>Filter &amp; Urutkan</span>
+                  <span class="tab-count" id="appr-filter-badge" hidden>0</span>
+                </button>
 
-              <select id="appr-filter-sev" aria-label="Filter severity approval">
-                <option value="">Semua Severity</option>
-                <option value="CRITICAL">CRITICAL</option>
-                <option value="HIGH">HIGH</option>
-                <option value="MEDIUM">MEDIUM</option>
-                <option value="LOW">LOW</option>
-              </select>
+                <div class="appr-filter-popover" id="appr-filter-popover" hidden role="region" aria-label="Menu filter dan urutan approval">
+                  <div class="appr-pop-section">
+                    <div class="appr-pop-label">Urutkan <span class="field-hint">(tap ulang untuk balik ↑/↓)</span></div>
+                    <div class="appr-pop-chips" id="appr-sort-chips">
+                      <button type="button" class="pop-chip active" data-sort-field="time">Waktu <span class="sort-arrow">↓</span></button>
+                      <button type="button" class="pop-chip" data-sort-field="case">IRIS ID <span class="sort-arrow">↕</span></button>
+                      <button type="button" class="pop-chip" data-sort-field="sev">Severity <span class="sort-arrow">↕</span></button>
+                    </div>
+                  </div>
 
-              <select id="appr-filter-creator" aria-label="Filter pembuat case approval">
-                <option value="">Semua Pembuat</option>
-              </select>
+                  <div class="appr-pop-section">
+                    <div class="appr-pop-label">Workspace</div>
+                    <div class="appr-pop-chips" id="appr-ws-chips">
+                      <button type="button" class="pop-chip" data-ws-filter="all">Semua</button>
+                      <button type="button" class="pop-chip" data-ws-filter="asoc">ASOC</button>
+                      <button type="button" class="pop-chip" data-ws-filter="soc">SOC</button>
+                    </div>
+                  </div>
 
-              <button
-                class="btn ghost btn-sm"
-                id="btn-appr-others-only"
-                type="button"
-                aria-pressed="false"
-                title="Tampilkan hanya case yang dibuat analis lain"
-                hidden
-              >
-                Hanya Analis Lain
+                  <div class="appr-pop-section">
+                    <div class="appr-pop-label">Severity</div>
+                    <div class="appr-pop-chips" id="appr-sev-chips">
+                      <button type="button" class="pop-chip" data-sev-filter="">Semua</button>
+                      <button type="button" class="pop-chip" data-sev-filter="CRITICAL">CRITICAL</button>
+                      <button type="button" class="pop-chip" data-sev-filter="HIGH">HIGH</button>
+                      <button type="button" class="pop-chip" data-sev-filter="MEDIUM">MEDIUM</button>
+                      <button type="button" class="pop-chip" data-sev-filter="LOW">LOW</button>
+                    </div>
+                  </div>
+
+                  <div class="appr-pop-section">
+                    <div class="appr-pop-label">Klasifikasi</div>
+                    <div class="appr-pop-chips" id="appr-class-chips">
+                      <button type="button" class="pop-chip" data-class-filter="">Semua</button>
+                      <button type="button" class="pop-chip" data-class-filter="tp">True Positive</button>
+                      <button type="button" class="pop-chip" data-class-filter="fp">False Positive</button>
+                    </div>
+                  </div>
+
+                  <div class="appr-pop-section">
+                    <div class="appr-pop-label">Pembuat Case</div>
+                    <div class="appr-pop-creator-row">
+                      <select id="appr-filter-creator" aria-label="Filter pembuat case approval">
+                        <option value="">Semua Pembuat</option>
+                      </select>
+                      <button type="button" class="pop-chip" id="btn-appr-others-only" aria-pressed="false">Analis Lain</button>
+                    </div>
+                  </div>
+
+                  <div class="appr-pop-foot">
+                    <button type="button" class="btn ghost btn-xs" id="btn-appr-filter-reset">Reset Filter</button>
+                    <button type="button" class="btn primary btn-xs" id="btn-appr-filter-close">Tutup</button>
+                  </div>
+                </div>
+              </div>
+
+              <button class="btn ghost btn-sm appr-quick-sort-btn" id="btn-appr-quick-sort" type="button" title="Tap untuk membalik urutan (ASC ↔ DESC)">
+                <span id="appr-quick-sort-label">Waktu: Terbaru → Terlama</span>
+                <svg class="sort-dir-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 5v14" />
+                  <path d="m19 12-7 7-7-7" />
+                </svg>
               </button>
 
-              <div class="appr-sort-group" role="group" aria-label="Urutan daftar approval">
-                <select id="appr-sort" aria-label="Urutan approval">
-                  <option value="newest">Terbaru → Terlama</option>
-                  <option value="oldest">Terlama → Terbaru</option>
-                  <option value="case_desc">IRIS ID: Besar → Kecil</option>
-                  <option value="case_asc">IRIS ID: Kecil → Besar</option>
-                </select>
-                <button class="btn ghost btn-sm icon-btn appr-sort-dir-btn" id="btn-appr-sort-dir" type="button" data-dir="desc" title="Balik arah urutan (Terbaru ↔ Terlama)" aria-label="Balik arah urutan">
-                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 5v14" />
-                    <path d="m19 12-7 7-7-7" />
-                  </svg>
-                </button>
-              </div>
+              <button class="btn ghost btn-sm icon-btn" id="btn-appr-refresh" type="button" title="Segarkan daftar approval" aria-label="Segarkan approval">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                  <path d="M21 3v6h-6" />
+                </svg>
+              </button>
 
-              <button class="btn ghost btn-sm" id="btn-appr-refresh" type="button">Segarkan</button>
-              <button class="btn danger btn-sm" id="btn-appr-clear" type="button">Kosongkan Approval</button>
+              <button class="btn danger btn-sm" id="btn-appr-purge" type="button" title="Purge approval (3-step konfirmasi)">Purge</button>
 
-              <div class="approval-reviewer">
+              <div class="approval-reviewer" id="appr-reviewer-wrap">
                 <label class="sr-only" for="appr-analyst-name">Reviewer</label>
                 <input type="text" id="appr-analyst-name" placeholder="Nama reviewer (opsional)" spellcheck="false" />
-                <div class="reviewer-locked-pill" id="appr-reviewer-pill" hidden></div>
               </div>
             </div>
+
+            <div class="appr-active-pills" id="appr-active-pills" hidden></div>
           </div>
 
           <div id="approvals-list" class="approvals-list" aria-live="polite"></div>
@@ -693,12 +767,21 @@
       <div class="modal-body">
         <section id="um-panel-account" role="tabpanel" aria-labelledby="um-tab-account">
           <div class="um-profile-card">
-            <div class="um-profile-meta">
-              <strong id="um-profile-name">—</strong>
-              <span class="mono field-hint" id="um-profile-username">@—</span>
+            <div class="um-profile-left">
+              <div class="um-avatar-preview" id="um-profile-avatar" aria-hidden="true"></div>
+              <div class="um-profile-meta">
+                <strong id="um-profile-name">—</strong>
+                <span class="mono field-hint" id="um-profile-username">@—</span>
+                <div class="um-avatar-actions">
+                  <input type="file" id="avatar-file-input" accept="image/png,image/jpeg,image/webp" hidden />
+                  <button type="button" class="btn ghost btn-xs" id="btn-avatar-upload">Ubah Foto</button>
+                  <button type="button" class="btn ghost btn-xs" id="btn-avatar-remove" hidden>Hapus Foto</button>
+                </div>
+              </div>
             </div>
             <span class="role-badge" id="um-profile-role">Analyst</span>
           </div>
+          <div id="avatar-msg" class="um-msg" hidden></div>
 
           <form id="form-change-pw" class="um-form-stack" novalidate>
             <h3 class="um-section-title">Ganti Password Saya</h3>
@@ -786,13 +869,65 @@
     </div>
   </div>
 
+  <!-- Modal Purge 3FA (2x Anda Yakin + Frasa Konfirmasi) -->
+  <div id="purge-modal" class="modal-backdrop" hidden role="dialog" aria-modal="true" aria-labelledby="purge-modal-title">
+    <div class="modal-card modal-card-sm">
+      <div class="modal-head">
+        <div>
+          <h2 id="purge-modal-title">Purge Data</h2>
+          <p class="field-hint" id="purge-modal-subtitle">Verifikasi keamanan 3 langkah sebelum eksekusi permanen.</p>
+        </div>
+        <button type="button" class="btn ghost btn-sm" id="btn-close-purge-modal" aria-label="Tutup modal purge">Tutup</button>
+      </div>
+
+      <div class="modal-body purge-modal-body">
+        <div class="purge-stepper" aria-label="Tahap konfirmasi 3 langkah">
+          <span class="purge-step-dot active" data-purge-step-ind="1">1 · Konfirmasi</span>
+          <span class="purge-step-dot" data-purge-step-ind="2">2 · Verifikasi Ganda</span>
+          <span class="purge-step-dot" data-purge-step-ind="3">3 · Frasa Akhir</span>
+        </div>
+
+        <div id="purge-step-1" class="purge-step-panel">
+          <p class="purge-lead"><strong>Tahap 1/3 — Anda yakin ingin melanjutkan purge?</strong></p>
+          <div class="purge-summary-box" id="purge-summary-1"></div>
+          <div class="purge-actions">
+            <button type="button" class="btn ghost btn-sm" id="btn-purge-cancel-1">Batal</button>
+            <button type="button" class="btn danger btn-sm" id="btn-purge-next-1">Ya, Lanjutkan (1/3)</button>
+          </div>
+        </div>
+
+        <div id="purge-step-2" class="purge-step-panel" hidden>
+          <div class="error-box purge-warn-box">
+            <strong>Tahap 2/3 — Benar-benar yakin?</strong>
+            <div id="purge-summary-2">Tindakan ini akan menghentikan proses berjalan dan menghapus data secara permanen. Tidak dapat dibatalkan.</div>
+          </div>
+          <div class="purge-actions">
+            <button type="button" class="btn ghost btn-sm" id="btn-purge-back-2">Kembali</button>
+            <button type="button" class="btn danger btn-sm" id="btn-purge-next-2">Saya Benar-Benar Yakin (2/3)</button>
+          </div>
+        </div>
+
+        <div id="purge-step-3" class="purge-step-panel" hidden>
+          <p class="purge-lead"><strong>Tahap 3/3 — Masukkan frasa konfirmasi</strong></p>
+          <p class="field-hint">Ketik persis <code class="mono" id="purge-expected-phrase">PURGE</code> untuk mengaktifkan eksekusi:</p>
+          <input type="text" id="purge-phrase-input" autocomplete="off" spellcheck="false" placeholder="Ketik frasa konfirmasi…" />
+          <div id="purge-err" class="um-msg err" hidden></div>
+          <div class="purge-actions">
+            <button type="button" class="btn ghost btn-sm" id="btn-purge-back-3">Kembali</button>
+            <button type="button" class="btn danger btn-sm" id="btn-purge-exec" disabled>Eksekusi Purge (3/3)</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script src="/config.js?v=20261203b"></script>
-  <script src="/js/numbering.js?v=20261203b"></script>
-  <script src="/js/extract.js?v=20261203b"></script>
-  <script src="/js/markdown.js?v=20261203b"></script>
-  <script src="/js/app.js?v=20261203b"></script>
+  <script src="/config.js?v=20261203c"></script>
+  <script src="/js/numbering.js?v=20261203c"></script>
+  <script src="/js/extract.js?v=20261203c"></script>
+  <script src="/js/markdown.js?v=20261203c"></script>
+  <script src="/js/app.js?v=20261203c"></script>
 </body>
 
 </html>

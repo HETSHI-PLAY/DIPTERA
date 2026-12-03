@@ -179,6 +179,7 @@
     const meta = WORKSPACE_META[ws];
     return {
       activeMode: 'reporting',
+      gpuProfile: 'a30',
       repeatOptions: clone(REPEAT_PRESETS.md_only),
       settings: buildDefaultSettings(ws),
       counters: {
@@ -190,6 +191,7 @@
         updatedAt: null,
       },
       cards: [],
+      serverJobs: [],
       submitAllRunning: false,
     };
   }
@@ -201,6 +203,14 @@
     awaiting_approval: 'Menunggu Approval',
     done: 'Selesai',
     error: 'Gagal',
+  };
+
+  const SERVER_JOB_STATUS_LABEL = {
+    queued: 'Antrian Server',
+    running: 'Diproses Server',
+    done: 'Selesai',
+    error: 'Gagal',
+    cancelled: 'Dibatalkan',
   };
 
   /* ---------------- Util ---------------- */
@@ -317,13 +327,19 @@
     return d ? '#' + d : '—';
   }
 
+  function isUsableUrl(raw) {
+    const s = String(raw || '').trim();
+    if (!s || /<[^>]+>/.test(s)) return false;
+    return /^https?:\/\//i.test(s);
+  }
+
   function effectiveCallbackUrl(ws = 'asoc') {
     const localCb = String(wsState(ws)?.settings?.callbackUrl || '').trim();
-    if (localCb) return localCb;
+    if (isUsableUrl(localCb)) return localCb;
     const pub = String(state?.globalSettings?.publicUrl || CONFIG?.publicUrl || '').trim().replace(/\/+$/, '');
-    if (pub) return pub + '/api/n8n-callback';
+    if (isUsableUrl(pub)) return pub + '/api/n8n-callback';
     const sc = wsServerCfg(ws);
-    if (sc && typeof sc.callbackUrl === 'string' && sc.callbackUrl.trim()) {
+    if (sc && typeof sc.callbackUrl === 'string' && isUsableUrl(sc.callbackUrl)) {
       return sc.callbackUrl.trim();
     }
     return window.location.origin + '/api/n8n-callback';
@@ -440,6 +456,11 @@
     globalSettings: {
       publicUrl: (typeof CONFIG.publicUrl === 'string' ? CONFIG.publicUrl.trim().replace(/\/+$/, '') : ''),
       approvalRewriteMode: CONFIG.approvalRewriteMode || 'auto',
+      gpuUrls: {
+        a30: CONFIG.gpuUrls?.a30 || 'http://10.20.100.10:11434',
+        gtx: CONFIG.gpuUrls?.gtx || 'http://192.168.30.178:11434',
+      },
+      irisClassificationWebhookUrl: CONFIG.irisClassificationWebhookUrl || '',
       updatedAt: CONFIG.settingsUpdatedAt || null,
       updatedBy: null,
     },
@@ -457,8 +478,9 @@
       byWorkspace: { asoc: { pending: 0, total: 0 }, soc: { pending: 0, total: 0 } },
     },
     approvalStatusFilter: 'pending',
-    approvalWorkspaceFilter: 'all',
+    approvalWorkspaceFilter: defaultWs,
     approvalSeverityFilter: '',
+    approvalClassificationFilter: '',
     approvalCreatorFilter: '',
     approvalCreators: [],
     approvalHasUnknownCreator: false,
@@ -472,6 +494,9 @@
     rejectionCounts: { open: 0, acknowledged: 0, resolved: 0, total: 0 },
     knownOpenRejectionIds: null,
     lastRejectionBannerSig: null,
+    queueCounts: { asoc: 0, soc: 0 },
+    knownServerJobStates: new Map(),
+    purgeModal: null,
     authEnabled: Boolean(CONFIG.authEnabled),
     currentUser: null,
     appStarted: false,
@@ -482,6 +507,7 @@
   let persistTimer = null;
   let sharedPollTimer = null;
   let approvalPollTimer = null;
+  let queuePollTimer = null;
   let ticketPropagateTimer = null;
   const refs = new Map();
 
@@ -654,6 +680,7 @@
         state.activeWorkspace = saved.activeWorkspace;
         state.settingsWorkspace = saved.activeWorkspace;
         state.historyWorkspace = saved.activeWorkspace;
+        state.approvalWorkspaceFilter = saved.activeWorkspace;
       }
       if (typeof saved.activeView === 'string' && saved.activeView) {
         state.view = saved.activeView;
@@ -661,13 +688,19 @@
       if (typeof saved.analystName === 'string') {
         state.analystName = saved.analystName;
       }
-      if (['newest', 'oldest', 'case_desc', 'case_asc'].includes(saved.approvalSort)) {
+      if (['newest', 'oldest', 'case_desc', 'case_asc', 'sev_desc', 'sev_asc'].includes(saved.approvalSort)) {
         state.approvalSort = saved.approvalSort;
+      }
+      if (['', 'tp', 'fp'].includes(saved.approvalClassificationFilter)) {
+        state.approvalClassificationFilter = saved.approvalClassificationFilter;
       }
       for (const ws of ['asoc', 'soc']) {
         const sWs = saved.workspaces?.[ws];
         if (!sWs) continue;
         const target = state.workspaces[ws];
+        if (sWs.gpuProfile === 'gtx' || sWs.gpuProfile === 'a30') {
+          target.gpuProfile = sWs.gpuProfile;
+        }
         const defSet = buildDefaultSettings(ws);
         if (sWs.settings && typeof sWs.settings === 'object') {
           target.settings = {
@@ -705,6 +738,7 @@
     const w = state.workspaces[ws];
     return {
       activeMode: w.activeMode,
+      gpuProfile: w.gpuProfile === 'gtx' ? 'gtx' : 'a30',
       repeatOptions: w.repeatOptions,
       settings: w.settings,
       cards: w.cards.map((c) => {
@@ -776,6 +810,7 @@
       activeView: state.view,
       analystName: state.analystName,
       approvalSort: state.approvalSort,
+      approvalClassificationFilter: state.approvalClassificationFilter,
       workspaces: {
         asoc: serializeWorkspace('asoc'),
         soc: serializeWorkspace('soc'),
@@ -789,6 +824,7 @@
         activeView: state.view,
         analystName: state.analystName,
         approvalSort: state.approvalSort,
+        approvalClassificationFilter: state.approvalClassificationFilter,
         workspaces: {
           asoc: serializeWorkspace('asoc', { compact: true }),
           soc: serializeWorkspace('soc', { compact: true }),
@@ -803,6 +839,7 @@
           activeView: state.view,
           analystName: state.analystName,
           approvalSort: state.approvalSort,
+          approvalClassificationFilter: state.approvalClassificationFilter,
           workspaces: {
             asoc: serializeWorkspace('asoc', { compact: true, stripResultMd: true }),
             soc: serializeWorkspace('soc', { compact: true, stripResultMd: true }),
@@ -845,6 +882,117 @@
       clearInterval(approvalPollTimer);
       approvalPollTimer = null;
     }
+    if (queuePollTimer) {
+      clearInterval(queuePollTimer);
+      queuePollTimer = null;
+    }
+  }
+
+  function renderAvatarHtml({ avatarUrl, name, cls = 'user-avatar-img' } = {}) {
+    if (avatarUrl) {
+      return `<img src="${esc(avatarUrl)}" alt="" class="${esc(cls)}" loading="lazy" />`;
+    }
+    return esc(creatorInitials(name || '?'));
+  }
+
+  function renderAvatarEl(el, { avatarUrl, name } = {}) {
+    if (!el) return;
+    if (avatarUrl) {
+      el.innerHTML = `<img src="${esc(avatarUrl)}" alt="" class="user-avatar-img" />`;
+      el.classList.add('has-photo');
+    } else {
+      el.textContent = creatorInitials(name || '?');
+      el.classList.remove('has-photo');
+    }
+  }
+
+  async function compressImageToAvatarDataUrl(file) {
+    if (!file || !file.type || !/^image\/(png|jpeg|webp)$/i.test(file.type)) {
+      throw new Error('Format foto harus PNG, JPEG, atau WebP.');
+    }
+    if (file.size > 6 * 1024 * 1024) {
+      throw new Error('Ukuran file asli maksimal 6 MB.');
+    }
+    const imgUrl = URL.createObjectURL(file);
+    try {
+      const img = await new Promise((resolve, reject) => {
+        const i = new Image();
+        i.onload = () => resolve(i);
+        i.onerror = () => reject(new Error('Gagal membaca berkas gambar.'));
+        i.src = imgUrl;
+      });
+      const size = 256;
+      const canvas = document.createElement('canvas');
+      canvas.width = size;
+      canvas.height = size;
+      const ctx = canvas.getContext('2d');
+      const w = img.naturalWidth || img.width || size;
+      const h = img.naturalHeight || img.height || size;
+      const side = Math.min(w, h);
+      const sx = Math.max(0, Math.floor((w - side) / 2));
+      const sy = Math.max(0, Math.floor((h - side) / 2));
+      ctx.drawImage(img, sx, sy, side, side, 0, 0, size, size);
+      let dataUrl = canvas.toDataURL('image/webp', 0.84);
+      if (!dataUrl.startsWith('data:image/webp')) {
+        dataUrl = canvas.toDataURL('image/jpeg', 0.85);
+      }
+      if (dataUrl.length > 350 * 1024) {
+        dataUrl = canvas.toDataURL('image/jpeg', 0.72);
+      }
+      return dataUrl;
+    } finally {
+      URL.revokeObjectURL(imgUrl);
+    }
+  }
+
+  async function handleAvatarFileSelected(e) {
+    const file = e.target?.files?.[0];
+    if (e.target) e.target.value = '';
+    if (!file) return;
+    const msgEl = $('#avatar-msg');
+    const uploadBtn = $('#btn-avatar-upload');
+    if (uploadBtn) uploadBtn.disabled = true;
+    showInlineMsg(msgEl, '', '');
+    try {
+      const dataUrl = await compressImageToAvatarDataUrl(file);
+      const res = await apiFetch('/api/auth/avatar', {
+        method: 'POST',
+        body: JSON.stringify({ dataUrl }),
+      });
+      if (res?.user) {
+        setAuthUiState(res.user, state.authEnabled);
+        openUserModal($('#um-tab-users')?.classList.contains('active') ? 'users' : 'account');
+      }
+      showInlineMsg(msgEl, 'ok', 'Foto profil diperbarui.');
+      toast({ type: 'success', title: 'Foto profil disimpan' });
+      if (state.view === 'approvals') fetchApprovals(true, { notifyNew: false });
+    } catch (err) {
+      showInlineMsg(msgEl, 'err', err.message || 'Gagal mengunggah foto profil');
+      toast({ type: 'error', title: 'Gagal mengunggah foto', body: err.message });
+    } finally {
+      if (uploadBtn) uploadBtn.disabled = false;
+    }
+  }
+
+  async function handleAvatarRemove() {
+    const msgEl = $('#avatar-msg');
+    const rmBtn = $('#btn-avatar-remove');
+    if (rmBtn) rmBtn.disabled = true;
+    showInlineMsg(msgEl, '', '');
+    try {
+      const res = await apiFetch('/api/auth/avatar', { method: 'DELETE' });
+      if (res?.user) {
+        setAuthUiState(res.user, state.authEnabled);
+        openUserModal($('#um-tab-users')?.classList.contains('active') ? 'users' : 'account');
+      }
+      showInlineMsg(msgEl, 'ok', 'Foto profil dihapus.');
+      toast({ type: 'info', title: 'Foto profil dihapus' });
+      if (state.view === 'approvals') fetchApprovals(true, { notifyNew: false });
+    } catch (err) {
+      showInlineMsg(msgEl, 'err', err.message || 'Gagal menghapus foto profil');
+    } finally {
+      if (rmBtn) rmBtn.disabled = false;
+    }
   }
 
   function handleUnauthorized() {
@@ -871,7 +1019,7 @@
     const umTabUsers = $('#um-tab-users');
     const navUsersBtn = $('#nav-users');
     const analystInput = $('#appr-analyst-name');
-    const reviewerPill = $('#appr-reviewer-pill');
+    const reviewerWrap = $('#appr-reviewer-wrap');
 
     const lockedOut = state.authEnabled && !state.currentUser;
     if (authScreen) authScreen.hidden = !lockedOut;
@@ -890,9 +1038,8 @@
     if (state.currentUser) {
       const u = state.currentUser;
       const display = u.displayName || u.username;
-      const initials = display.slice(0, 2).toUpperCase();
       if (userBar) userBar.hidden = false;
-      if ($('#user-avatar')) $('#user-avatar').textContent = initials;
+      renderAvatarEl($('#user-avatar'), { avatarUrl: u.avatarUrl, name: display });
       if ($('#user-display-name')) $('#user-display-name').textContent = display;
       const badge = $('#user-role-badge');
       if (badge) {
@@ -904,17 +1051,14 @@
       if (navUsersBtn) navUsersBtn.hidden = u.role !== 'admin';
       state.analystName = display;
       if (analystInput) analystInput.hidden = true;
-      if (reviewerPill) {
-        reviewerPill.hidden = false;
-        reviewerPill.innerHTML = `<span>${esc(display)}</span> <span class="role-badge ${u.role === 'admin' ? 'role-admin' : 'role-analyst'}">${esc(u.role === 'admin' ? 'Admin' : 'Analyst')}</span>`;
-      }
+      if (reviewerWrap) reviewerWrap.hidden = true;
     } else {
       if (userBar) userBar.hidden = true;
       if (openFromSettingsBtn) openFromSettingsBtn.hidden = true;
       if (umTabUsers) umTabUsers.hidden = true;
       if (navUsersBtn) navUsersBtn.hidden = true;
       if (analystInput) analystInput.hidden = false;
-      if (reviewerPill) reviewerPill.hidden = true;
+      if (reviewerWrap) reviewerWrap.hidden = false;
     }
   }
 
@@ -1022,13 +1166,17 @@
     if (!state.currentUser) return;
     state.lastFocusBeforeModal = document.activeElement;
     const u = state.currentUser;
-    if ($('#um-profile-name')) $('#um-profile-name').textContent = u.displayName || u.username;
+    const display = u.displayName || u.username;
+    renderAvatarEl($('#um-profile-avatar'), { avatarUrl: u.avatarUrl, name: display });
+    if ($('#btn-avatar-remove')) $('#btn-avatar-remove').hidden = !u.avatarUrl;
+    if ($('#um-profile-name')) $('#um-profile-name').textContent = display;
     if ($('#um-profile-username')) $('#um-profile-username').textContent = '@' + u.username;
     const roleBadge = $('#um-profile-role');
     if (roleBadge) {
       roleBadge.textContent = u.role === 'admin' ? 'Admin' : 'Analyst';
       roleBadge.className = 'role-badge ' + (u.role === 'admin' ? 'role-admin' : 'role-analyst');
     }
+    showInlineMsg($('#avatar-msg'), '', '');
     showInlineMsg($('#pw-msg'), '', '');
     showInlineMsg($('#create-user-msg'), '', '');
     if ($('#form-change-pw')) $('#form-change-pw').reset();
@@ -1108,8 +1256,13 @@
       const tr = document.createElement('tr');
       tr.innerHTML = `
         <td>
-          <div><strong>${esc(u.displayName || u.username)}</strong>${isSelf ? ' <span class="chip">Anda</span>' : ''}</div>
-          <div class="mono field-hint">@${esc(u.username)}</div>
+          <div class="um-user-cell">
+            <span class="um-user-avatar-sm${u.avatarUrl ? ' has-photo' : ''}" aria-hidden="true">${renderAvatarHtml({ avatarUrl: u.avatarUrl, name: u.displayName || u.username })}</span>
+            <div>
+              <div><strong>${esc(u.displayName || u.username)}</strong>${isSelf ? ' <span class="chip">Anda</span>' : ''}</div>
+              <div class="mono field-hint">@${esc(u.username)}</div>
+            </div>
+          </div>
         </td>
         <td><span class="role-badge ${u.role === 'admin' ? 'role-admin' : 'role-analyst'}">${esc(u.role === 'admin' ? 'Admin' : 'Analyst')}</span></td>
         <td><span class="chip ${u.isActive ? 'appr-approved' : 'appr-denied'}">${u.isActive ? 'Aktif' : 'Nonaktif'}</span></td>
@@ -1240,6 +1393,13 @@
     state.globalSettings = {
       publicUrl: typeof settingsPayload.publicUrl === 'string' ? settingsPayload.publicUrl.trim().replace(/\/+$/, '') : '',
       approvalRewriteMode: settingsPayload.approvalRewriteMode || 'auto',
+      gpuUrls: {
+        a30: String(settingsPayload.gpuUrls?.a30 || state.globalSettings.gpuUrls?.a30 || 'http://10.20.100.10:11434').trim().replace(/\/+$/, ''),
+        gtx: String(settingsPayload.gpuUrls?.gtx || state.globalSettings.gpuUrls?.gtx || 'http://192.168.30.178:11434').trim().replace(/\/+$/, ''),
+      },
+      irisClassificationWebhookUrl: typeof settingsPayload.irisClassificationWebhookUrl === 'string'
+        ? settingsPayload.irisClassificationWebhookUrl.trim()
+        : (state.globalSettings.irisClassificationWebhookUrl || ''),
       updatedAt: nextUpdatedAt,
       updatedBy: settingsPayload.updatedBy || null,
     };
@@ -1271,6 +1431,13 @@
       state.globalSettings = {
         publicUrl: typeof gs.publicUrl === 'string' ? gs.publicUrl.trim().replace(/\/+$/, '') : state.globalSettings.publicUrl,
         approvalRewriteMode: gs.approvalRewriteMode || state.globalSettings.approvalRewriteMode || 'auto',
+        gpuUrls: {
+          a30: String(gs.gpuUrls?.a30 || state.globalSettings.gpuUrls?.a30 || 'http://10.20.100.10:11434').trim().replace(/\/+$/, ''),
+          gtx: String(gs.gpuUrls?.gtx || state.globalSettings.gpuUrls?.gtx || 'http://192.168.30.178:11434').trim().replace(/\/+$/, ''),
+        },
+        irisClassificationWebhookUrl: typeof gs.irisClassificationWebhookUrl === 'string'
+          ? gs.irisClassificationWebhookUrl.trim()
+          : (state.globalSettings.irisClassificationWebhookUrl || ''),
         updatedAt: gs.updatedAt || null,
         updatedBy: gs.updatedBy || null,
       };
@@ -1660,6 +1827,37 @@
 
   /* ---------------- Mode & Workspace Switching ---------------- */
 
+  function updateGpuRouteUi() {
+    const ws = state.activeWorkspace;
+    const w = wsState(ws);
+    const gpu = w.gpuProfile === 'gtx' ? 'gtx' : 'a30';
+    for (const key of ['a30', 'gtx']) {
+      const btn = $('#gpu-' + key);
+      if (btn) {
+        const active = key === gpu;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      }
+    }
+    const pill = $('#queue-route-pill');
+    if (pill) {
+      const tplLabel = ws === 'soc' ? 'Template SOC' : 'Template ASOC';
+      const gpuLabel = gpu === 'gtx' ? 'GTX' : 'A30';
+      pill.textContent = `${tplLabel} → ${gpuLabel}`;
+      pill.title = `Menggunakan ${tplLabel} dan diproses oleh Ollama ${gpuLabel}`;
+    }
+  }
+
+  function switchGpuRoute(nextGpu) {
+    const ws = state.activeWorkspace;
+    const w = wsState(ws);
+    const gpu = nextGpu === 'gtx' ? 'gtx' : 'a30';
+    if (w.gpuProfile === gpu) return;
+    w.gpuProfile = gpu;
+    updateGpuRouteUi();
+    persist();
+  }
+
   function updateWorkspaceChrome() {
     const ws = state.activeWorkspace;
     const meta = WORKSPACE_META[ws];
@@ -1673,6 +1871,12 @@
       btn.setAttribute('aria-pressed', String(active));
     }
 
+    const wsBadge = $('#view-ws-badge');
+    if (wsBadge) {
+      wsBadge.textContent = meta.code;
+      wsBadge.className = 'view-ws-badge ' + (ws === 'soc' ? 'ws-badge-soc' : 'ws-badge-asoc');
+    }
+
     $('#asoc-mode-switch').hidden = !meta.hasRepeating;
     $('#repeat-panel').hidden = !(meta.hasRepeating && wsState(ws).activeMode === 'repeating');
 
@@ -1680,23 +1884,29 @@
       ? 'Tambahkan form baru, atau ulangi laporan dari Riwayat.'
       : 'Tambahkan form baru, atau duplikat laporan dari Riwayat SOC.';
 
+    updateGpuRouteUi();
     updateWorkspaceBadges();
     updateViewHeading();
   }
 
   function updateWorkspaceBadges() {
     for (const ws of ['asoc', 'soc']) {
-      const running = wsState(ws).cards.filter((c) => c.status === 'running' || c.status === 'queued').length;
+      const w = wsState(ws);
+      const localRunning = w.cards.filter((c) => c.status === 'running' || c.status === 'queued').length;
+      const srvRunning = (w.serverJobs || []).filter((j) => j.status === 'running' || j.status === 'queued').length;
+      const running = localRunning + srvRunning;
       const badge = $('#ws-' + ws + '-running');
       if (badge) {
         badge.hidden = running === 0;
         badge.textContent = String(running);
       }
     }
-    const totalRunning = ['asoc', 'soc'].reduce(
-      (sum, ws) => sum + wsState(ws).cards.filter((c) => c.status === 'running' || c.status === 'queued').length,
-      0,
-    );
+    const totalRunning = ['asoc', 'soc'].reduce((sum, ws) => {
+      const w = wsState(ws);
+      return sum
+        + w.cards.filter((c) => c.status === 'running' || c.status === 'queued').length
+        + (w.serverJobs || []).filter((j) => j.status === 'running' || j.status === 'queued').length;
+    }, 0);
     const pendingAppr = Number(state.approvalCounts?.pending) || 0;
     const openRej = Number(state.rejectionCounts?.open) || 0;
     const titleParts = [];
@@ -1713,6 +1923,7 @@
     state.activeWorkspace = ws;
     state.settingsWorkspace = ws;
     state.historyWorkspace = ws;
+    state.approvalWorkspaceFilter = ws;
 
     updateWorkspaceChrome();
     setActiveMode(wsState(ws).activeMode, { skipPersist: true });
@@ -1720,6 +1931,7 @@
     renderSharedBar();
     updateHistoryTabCounts();
     populateHistoryTenantFilter();
+    renderServerQueueCards();
     renderAllCards();
 
     if (state.view === 'settings') {
@@ -1728,6 +1940,10 @@
     if (state.view === 'history') {
       syncHistoryWorkspaceTabs();
       fetchHistory();
+    }
+    if (state.view === 'approvals') {
+      syncApprovalFilterControls();
+      fetchApprovals(false);
     }
     persist();
   }
@@ -2512,12 +2728,281 @@
     }
   }
 
+  function buildServerEnqueueJobItem(card, ws) {
+    const w = wsState(ws);
+    const opts = effectiveRunOptions(card);
+    return {
+      id: card.id,
+      workspace: ws,
+      mode: card.mode,
+      gpuProfile: w.gpuProfile === 'gtx' ? 'gtx' : 'a30',
+      templateProfile: ws,
+      submitMode: w.settings.submitMode === 'parallel' ? 'parallel' : 'sequential',
+      values: { ...(card.values || {}) },
+      repeatOptions: ws === 'asoc' && card.mode === 'repeating' ? opts : null,
+      forceManualCaseId: Boolean(card.forceManualCaseId),
+      callbackUrl: effectiveCallbackUrl(ws),
+      autoNumber: w.settings.autoNumber !== false,
+      autoResume: w.settings.autoResume !== false,
+      rewriteHost: w.settings.rewriteHost !== false,
+      timeoutMin: Math.max(1, Number(w.settings.timeoutMin) || 30),
+    };
+  }
+
+  async function enqueueCardsToServer(cards, ws) {
+    const w = wsState(ws);
+    const gpuProfile = w.gpuProfile === 'gtx' ? 'gtx' : 'a30';
+    const res = await apiFetch('/api/queue/enqueue', {
+      method: 'POST',
+      body: JSON.stringify({
+        workspace: ws,
+        gpuProfile,
+        templateProfile: ws,
+        submitMode: w.settings.submitMode === 'parallel' ? 'parallel' : 'sequential',
+        callbackUrl: effectiveCallbackUrl(ws),
+        autoNumber: w.settings.autoNumber !== false,
+        autoResume: w.settings.autoResume !== false,
+        rewriteHost: w.settings.rewriteHost !== false,
+        timeoutMin: Math.max(1, Number(w.settings.timeoutMin) || 30),
+        jobs: cards.map((c) => buildServerEnqueueJobItem(c, ws)),
+      }),
+    });
+    const sentSet = new Set(cards);
+    w.cards = w.cards.filter((c) => !sentSet.has(c));
+    if (!w.cards.length) {
+      w.cards.push(newCard({}, ws));
+    }
+    await fetchServerQueue(false);
+    await fetchSharedState(true);
+    if (ws === state.activeWorkspace) {
+      renderAllCards();
+    } else {
+      updateWorkspaceBadges();
+    }
+    flushPersist();
+    return res;
+  }
+
+  async function fetchServerQueue(silent = true) {
+    if (!state.serverOnline && silent) return;
+    try {
+      const data = await apiFetch('/api/queue?workspace=all');
+      const items = Array.isArray(data?.items) ? data.items : [];
+      state.queueCounts = data?.counts || { asoc: 0, soc: 0 };
+
+      const nextKnown = new Map();
+      const autoDismissedDone = [];
+      const retainedDone = [];
+
+      for (const job of items) {
+        nextKnown.set(job.id, {
+          status: job.status,
+          entersApproval: Boolean(job.entersApproval),
+          workspace: job.workspace,
+          tenant: job.tenant,
+          caseName: job.result?.caseName || job.irisCaseId || job.ticketNumber || 'Case',
+        });
+        const prev = state.knownServerJobStates.get(job.id);
+        if (prev && (prev.status === 'queued' || prev.status === 'running') && job.status === 'done' && !job.entersApproval) {
+          retainedDone.push(job);
+        }
+      }
+
+      if (state.knownServerJobStates.size > 0) {
+        for (const [prevId, prev] of state.knownServerJobStates.entries()) {
+          if ((prev.status === 'queued' || prev.status === 'running') && prev.entersApproval && !nextKnown.has(prevId)) {
+            autoDismissedDone.push(prev);
+          }
+        }
+      }
+      state.knownServerJobStates = nextKnown;
+
+      state.workspaces.asoc.serverJobs = items.filter((j) => j.workspace === 'asoc');
+      state.workspaces.soc.serverJobs = items.filter((j) => j.workspace !== 'asoc');
+
+      renderServerQueueCards();
+      updateStats();
+      updateToolbar();
+
+      if (autoDismissedDone.length) {
+        toast({
+          type: 'success',
+          title: autoDismissedDone.length === 1
+            ? `Case selesai & masuk Approval (${autoDismissedDone[0].tenant || 'ASOC'})`
+            : `${autoDismissedDone.length} case selesai & dipindahkan ke Approval`,
+          body: 'Otomatis dihapus dari daftar Antrian karena sudah masuk Approval.',
+          actionLabel: 'Buka Approval',
+          onAction: () => switchView('approvals'),
+        });
+        fetchSharedState(true);
+        fetchApprovals(true, { notifyNew: true });
+      }
+      if (retainedDone.length) {
+        const first = retainedDone[0];
+        toast({
+          type: 'success',
+          title: `[${String(first.workspace || 'soc').toUpperCase()}] Case selesai (${first.tenant || '—'})`,
+          body: first.result?.caseName || 'Laporan siap — tetap tersimpan di Antrian sesuai aturan.',
+        });
+        fetchSharedState(true);
+      }
+    } catch {}
+  }
+
+  function renderServerQueueCards() {
+    const ws = state.activeWorkspace;
+    const jobs = wsState(ws).serverJobs || [];
+    const wrap = $('#server-queue-cards');
+    const banner = $('#queue-server-banner');
+    const bannerText = $('#queue-server-banner-text');
+    const anyActiveGlobal = ['asoc', 'soc'].some((w) =>
+      (wsState(w).serverJobs || []).some((j) => j.status === 'queued' || j.status === 'running'),
+    );
+    if (banner) {
+      banner.hidden = !anyActiveGlobal;
+      if (bannerText) {
+        const activeCount = ['asoc', 'soc'].reduce(
+          (sum, w) => sum + (wsState(w).serverJobs || []).filter((j) => j.status === 'queued' || j.status === 'running').length,
+          0,
+        );
+        bannerText.textContent = `${activeCount} case berjalan/antre di server — aman jika laptop atau browser ditutup.`;
+      }
+    }
+    if (!wrap) return;
+    if (!jobs.length) {
+      wrap.hidden = true;
+      wrap.replaceChildren();
+      return;
+    }
+
+    wrap.hidden = false;
+    const frag = document.createDocumentFragment();
+    for (const job of jobs) {
+      const cardEl = document.createElement('article');
+      const cssStatus = job.status === 'cancelled' ? 'error' : (job.status || 'queued');
+      cardEl.className = `card server-job-card is-${cssStatus}`;
+      cardEl.dataset.serverJobId = job.id;
+
+      const tplLabel = job.templateProfile === 'soc' ? 'Template SOC' : 'Template ASOC';
+      const gpuLabel = job.gpuProfile === 'gtx' ? 'GTX' : 'A30';
+      const cidText = job.result?.caseId || job.irisCaseId;
+      const summaryParts = [job.tenant, job.ticketNumber ? 'Tiket ' + job.ticketNumber : null, job.result?.caseName].filter(Boolean);
+      const sev = job.result?.severity;
+      const md = job.result?.markdown;
+      const isActive = job.status === 'queued' || job.status === 'running';
+
+      cardEl.innerHTML = `
+        <div class="card-head">
+          <div class="card-head-toggle" role="presentation">
+            <span class="card-title">Antrian Server</span>
+            <span class="chip mode-chip ${job.mode === 'repeating' ? 'mode-repeating' : 'mode-reporting'}">${esc(job.mode === 'repeating' ? 'Repeating' : 'Reporting')}</span>
+            <span class="chip gpu-badge">${esc(tplLabel)} → ${esc(gpuLabel)}</span>
+            <span class="card-summary">${esc(summaryParts.join(' · ') || job.id)}</span>
+          </div>
+          <div class="card-head-right">
+            ${cidText ? `<span class="chip case-chip">${esc(formatCaseIdBadge(cidText))}</span>` : ''}
+            ${sev ? `<span class="chip sev-chip sev-${esc(sev)}">${esc(sev)}</span>` : ''}
+            <span class="chip status-chip status-${esc(cssStatus)}">${esc(SERVER_JOB_STATUS_LABEL[job.status] || job.status)}</span>
+            ${isActive
+              ? '<button class="btn danger btn-xs act-srv-cancel" type="button" title="Batalkan proses server">Batalkan</button>'
+              : `<button class="btn ghost btn-xs act-srv-retry" type="button" title="Kirim ulang ke antrean server">Ulangi</button>`}
+            <button class="chip-del act-srv-del" type="button" title="Hapus dari antrean server">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6" />
+              </svg>
+              <span class="sr-only">Hapus</span>
+            </button>
+          </div>
+        </div>
+        ${(job.errorInfo?.message || md || job.waitingUrl) ? `
+          <div class="card-body">
+            ${job.errorInfo?.message ? `
+              <div class="error-box">
+                <strong>${esc(job.errorInfo.message)}</strong>
+                ${job.errorInfo.hint ? `<div>${esc(job.errorInfo.hint)}</div>` : ''}
+                ${job.errorInfo.detail ? `<pre class="md-pre">${esc(job.errorInfo.detail)}</pre>` : ''}
+              </div>
+            ` : ''}
+            ${md ? `
+              <div class="result-box">
+                <div class="result-head">
+                  <div class="result-meta">${esc(job.result?.caseName || 'Laporan siap')}</div>
+                  <div class="result-actions">
+                    <button class="btn ghost btn-xs act-srv-copy-md" type="button">Salin Markdown</button>
+                  </div>
+                </div>
+                ${buildMarkdownViewerHtml(md)}
+              </div>
+            ` : ''}
+          </div>
+        ` : ''}
+      `;
+
+      wireMarkdownViewers(cardEl);
+      $('.act-srv-copy-md', cardEl)?.addEventListener('click', () => copyText(md, 'Markdown'));
+      $('.act-srv-cancel', cardEl)?.addEventListener('click', async () => {
+        try {
+          await apiFetch('/api/queue/' + encodeURIComponent(job.id) + '/cancel', { method: 'POST', body: '{}' });
+          toast({ type: 'info', title: 'Job server dibatalkan' });
+          await fetchServerQueue(false);
+        } catch (err) {
+          toast({ type: 'error', title: 'Gagal membatalkan job', body: err.message });
+        }
+      });
+      $('.act-srv-retry', cardEl)?.addEventListener('click', async () => {
+        try {
+          await apiFetch('/api/queue/' + encodeURIComponent(job.id) + '/retry', { method: 'POST', body: '{}' });
+          toast({ type: 'info', title: 'Job dimasukkan kembali ke antrean server' });
+          await fetchServerQueue(false);
+        } catch (err) {
+          toast({ type: 'error', title: 'Gagal mengulang job', body: err.message });
+        }
+      });
+      $('.act-srv-del', cardEl)?.addEventListener('click', async () => {
+        try {
+          await apiFetch('/api/queue/' + encodeURIComponent(job.id), { method: 'DELETE' });
+          await fetchServerQueue(false);
+        } catch (err) {
+          toast({ type: 'error', title: 'Gagal menghapus job', body: err.message });
+        }
+      });
+
+      frag.appendChild(cardEl);
+    }
+    wrap.replaceChildren(frag);
+  }
+
   async function submitAll() {
     const ws = state.activeWorkspace;
     const w = wsState(ws);
     if (w.submitAllRunning) return;
     const list = w.cards.filter((c) => c.status === 'idle' || c.status === 'error' || c.status === 'queued');
     if (!list.length) return;
+
+    if (state.serverOnline) {
+      for (const card of list) {
+        const errors = validateCard(card);
+        if (errors.length) {
+          card.collapsed = false;
+          syncCardTextareas(card);
+          refreshCard(card);
+          toast({ type: 'error', title: `[${WORKSPACE_META[ws].code}] ${cardLabel(card)} belum lengkap`, body: errors[0].message });
+          return;
+        }
+      }
+      try {
+        await enqueueCardsToServer(list, ws);
+        toast({
+          type: 'success',
+          title: `${list.length} case masuk Antrian Server (${WORKSPACE_META[ws].code})`,
+          body: `Diproses ke ${w.gpuProfile === 'gtx' ? 'GTX' : 'A30'} — aman jika browser atau laptop ditutup.`,
+        });
+      } catch (err) {
+        toast({ type: 'error', title: 'Gagal mengirim ke antrean server', body: err.message });
+      }
+      return;
+    }
+
     for (const c of list) {
       c.status = 'queued';
       c.errorMsg = c.errorHint = c.errorDetail = null;
@@ -2544,7 +3029,7 @@
     await runQueuedCards(ws, queued);
   }
 
-  function cancelAll() {
+  async function cancelAll() {
     const ws = state.activeWorkspace;
     const w = wsState(ws);
     w.submitAllRunning = false;
@@ -2554,6 +3039,13 @@
         c.status = 'idle';
         refreshCard(c);
       }
+    }
+    if (state.serverOnline) {
+      const activeServerJobs = (w.serverJobs || []).filter((j) => j.status === 'queued' || j.status === 'running');
+      for (const j of activeServerJobs) {
+        await apiFetch('/api/queue/' + encodeURIComponent(j.id) + '/cancel', { method: 'POST', body: '{}' }).catch(() => {});
+      }
+      await fetchServerQueue(true);
     }
     updateStats();
     updateToolbar();
@@ -2594,6 +3086,20 @@
         }
       }
       toast({ type: 'error', title: `[${WORKSPACE_META[ws].code}] ${cardLabel(card)} belum lengkap`, body: errors[0].message });
+      return;
+    }
+
+    if (state.serverOnline && !explicitWs) {
+      try {
+        await enqueueCardsToServer([card], ws);
+        toast({
+          type: 'success',
+          title: `Case masuk Antrian Server (${WORKSPACE_META[ws].code})`,
+          body: `Rute ${ws.toUpperCase()} → ${w.gpuProfile === 'gtx' ? 'GTX' : 'A30'} · proses lanjut walau laptop ditutup.`,
+        });
+      } catch (err) {
+        toast({ type: 'error', title: 'Gagal mengirim ke antrean server', body: err.message });
+      }
       return;
     }
 
@@ -3307,27 +3813,123 @@
     return h % 6;
   }
 
+  const SORT_LABELS = {
+    newest: 'Waktu: Terbaru → Terlama',
+    oldest: 'Waktu: Terlama → Terbaru',
+    case_desc: 'IRIS ID: Besar → Kecil',
+    case_asc: 'IRIS ID: Kecil → Besar',
+    sev_desc: 'Severity: Tertinggi → Terendah',
+    sev_asc: 'Severity: Terendah → Tertinggi',
+  };
+
+  function renderApprovalFilterPills() {
+    const wrap = $('#appr-active-pills');
+    const badge = $('#appr-filter-badge');
+    const pills = [];
+    if (state.approvalWorkspaceFilter && state.approvalWorkspaceFilter !== 'all') {
+      pills.push({ key: 'ws', label: 'Workspace: ' + state.approvalWorkspaceFilter.toUpperCase() });
+    }
+    if (state.approvalSeverityFilter) {
+      pills.push({ key: 'sev', label: 'Severity: ' + state.approvalSeverityFilter });
+    }
+    if (state.approvalClassificationFilter) {
+      pills.push({
+        key: 'class',
+        label: 'Klasifikasi: ' + (state.approvalClassificationFilter === 'fp' ? 'False Positive' : 'True Positive'),
+      });
+    }
+    if (state.approvalCreatorFilter) {
+      let cLabel = state.approvalCreatorFilter;
+      if (cLabel === 'others') cLabel = 'Analis Lain';
+      else if (cLabel === 'me') cLabel = 'Dibuat Saya';
+      else if (cLabel === 'unknown') cLabel = 'Tanpa Pembuat';
+      else {
+        const found = (state.approvalCreators || []).find((c) => c.key === cLabel);
+        if (found) cLabel = found.name;
+      }
+      pills.push({ key: 'creator', label: 'Pembuat: ' + cLabel });
+    }
+    if (badge) {
+      badge.hidden = pills.length === 0;
+      badge.textContent = String(pills.length);
+    }
+    if (!wrap) return;
+    if (!pills.length) {
+      wrap.hidden = true;
+      wrap.replaceChildren();
+      return;
+    }
+    wrap.hidden = false;
+    wrap.innerHTML = pills
+      .map((p) => `<button type="button" class="appr-active-pill" data-clear-filter="${esc(p.key)}" title="Klik untuk hapus filter ini">${esc(p.label)} <span aria-hidden="true">×</span></button>`)
+      .join('');
+    wrap.querySelectorAll('.appr-active-pill[data-clear-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const k = btn.dataset.clearFilter;
+        if (k === 'ws') state.approvalWorkspaceFilter = 'all';
+        else if (k === 'sev') state.approvalSeverityFilter = '';
+        else if (k === 'class') state.approvalClassificationFilter = '';
+        else if (k === 'creator') state.approvalCreatorFilter = '';
+        syncApprovalFilterControls();
+        flushPersist();
+        fetchApprovals(false);
+      });
+    });
+  }
+
   function syncApprovalFilterControls() {
     document.querySelectorAll('.appr-status-btn[data-appr-status]').forEach((btn) => {
       const active = btn.dataset.apprStatus === state.approvalStatusFilter;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     });
-    const wsSel = $('#appr-filter-ws');
-    if (wsSel && wsSel.value !== state.approvalWorkspaceFilter) wsSel.value = state.approvalWorkspaceFilter;
-    const sevSel = $('#appr-filter-sev');
-    if (sevSel && sevSel.value !== state.approvalSeverityFilter) sevSel.value = state.approvalSeverityFilter;
-    renderApprovalCreatorOptions();
-    const sortSel = $('#appr-sort');
-    if (sortSel && sortSel.value !== state.approvalSort) sortSel.value = state.approvalSort;
-    const dirBtn = $('#btn-appr-sort-dir');
-    if (dirBtn) {
-      const isAsc = state.approvalSort === 'oldest' || state.approvalSort === 'case_asc';
-      dirBtn.dataset.dir = isAsc ? 'asc' : 'desc';
-      dirBtn.title = state.approvalSort.startsWith('case_')
-        ? (isAsc ? 'IRIS ID: Kecil → Besar (klik untuk balik)' : 'IRIS ID: Besar → Kecil (klik untuk balik)')
-        : (isAsc ? 'Terlama → Terbaru (klik untuk balik)' : 'Terbaru → Terlama (klik untuk balik)');
+
+    const sort = state.approvalSort || 'newest';
+    const isAsc = sort === 'oldest' || sort === 'case_asc' || sort === 'sev_asc';
+    const activeField = sort.startsWith('case_') ? 'case' : (sort.startsWith('sev_') ? 'sev' : 'time');
+
+    document.querySelectorAll('#appr-sort-chips [data-sort-field]').forEach((btn) => {
+      const f = btn.dataset.sortField;
+      const active = f === activeField;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      const arrow = $('.sort-arrow', btn);
+      if (arrow) arrow.textContent = active ? (isAsc ? '↑' : '↓') : '↕';
+    });
+
+    document.querySelectorAll('#appr-ws-chips [data-ws-filter]').forEach((btn) => {
+      const active = (btn.dataset.wsFilter || 'all') === (state.approvalWorkspaceFilter || 'all');
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    document.querySelectorAll('#appr-sev-chips [data-sev-filter]').forEach((btn) => {
+      const active = (btn.dataset.sevFilter || '') === (state.approvalSeverityFilter || '');
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    document.querySelectorAll('#appr-class-chips [data-class-filter]').forEach((btn) => {
+      const active = (btn.dataset.classFilter || '') === (state.approvalClassificationFilter || '');
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+
+    const othersBtn = $('#btn-appr-others-only');
+    if (othersBtn) {
+      const active = state.approvalCreatorFilter === 'others';
+      othersBtn.classList.toggle('active', active);
+      othersBtn.setAttribute('aria-pressed', String(active));
     }
+
+    renderApprovalCreatorOptions();
+
+    const quickSortBtn = $('#btn-appr-quick-sort');
+    const quickSortLabel = $('#appr-quick-sort-label');
+    if (quickSortLabel) quickSortLabel.textContent = SORT_LABELS[sort] || SORT_LABELS.newest;
+    if (quickSortBtn) quickSortBtn.dataset.dir = isAsc ? 'asc' : 'desc';
+
+    renderApprovalFilterPills();
   }
 
   function notifyNewApprovals(pendingItems) {
@@ -3399,6 +4001,7 @@
     const status = state.approvalStatusFilter || 'pending';
     const ws = state.approvalWorkspaceFilter || 'all';
     const sev = state.approvalSeverityFilter || '';
+    const clsFilter = state.approvalClassificationFilter || '';
     const creator = state.approvalCreatorFilter || '';
     const sort = state.approvalSort || 'newest';
     const q = ($('#appr-search')?.value || '').trim();
@@ -3410,6 +4013,7 @@
       limit: '200',
     });
     if (sev) params.set('severity', sev);
+    if (clsFilter) params.set('classification', clsFilter);
     if (creator) params.set('createdBy', creator);
     if (!state.currentUser && String(state.analystName || '').trim()) {
       params.set('currentAnalyst', String(state.analystName || '').trim());
@@ -3425,7 +4029,7 @@
     const selStart = typingTextarea ? typingTextarea.selectionStart : null;
     const selEnd = typingTextarea ? typingTextarea.selectionEnd : null;
     const apprSig = (list, sMode = sort, cFilter = creator) =>
-      `${sMode}|${cFilter}|` + list.map((x) => `${x.id}:${x.status}:${x.updatedAt}:${x.lastError || ''}:${x.rejectionStatus || ''}:${x.decidedBy || ''}:${x.createdByName || ''}:${x.createdByUsername || ''}`).join('|');
+      `${sMode}|${cFilter}|${clsFilter}|` + list.map((x) => `${x.id}:${x.status}:${x.updatedAt}:${x.classification || ''}:${x.lastError || ''}:${x.rejectionStatus || ''}:${x.decidedBy || ''}:${x.createdByName || ''}:${x.createdByUsername || ''}:${x.createdByAvatarUrl || ''}`).join('|');
     const prevSig = apprSig(state.approvals, state.lastApprRenderSort || sort, state.lastApprRenderCreator ?? creator);
 
     if (!silent && listEl) {
@@ -3459,7 +4063,7 @@
         updateWorkspaceBadges();
       }
 
-      const isUnfilteredPendingSet = ws === 'all' && !sev && !creator && !q && (status === 'pending' || status === 'all');
+      const isUnfilteredPendingSet = ws === 'all' && !sev && !clsFilter && !creator && !q && (status === 'pending' || status === 'all');
       if (isUnfilteredPendingSet) {
         const pendingOnly = nextItems.filter((x) => x.status === 'pending');
         if (opts.notifyNew === false && state.knownPendingApprovalIds === null) {
@@ -3517,7 +4121,7 @@
       listEl.replaceChildren();
       listEl.hidden = true;
       emptyEl.hidden = false;
-      const hasFilters = Boolean(($('#appr-search')?.value || '').trim() || state.approvalWorkspaceFilter !== 'all' || state.approvalSeverityFilter || state.approvalCreatorFilter);
+      const hasFilters = Boolean(($('#appr-search')?.value || '').trim() || state.approvalWorkspaceFilter !== 'all' || state.approvalSeverityFilter || state.approvalClassificationFilter || state.approvalCreatorFilter);
       const titleMap = {
         pending: 'Tidak ada permintaan approval menunggu',
         approved: 'Belum ada approval yang disetujui',
@@ -3569,7 +4173,7 @@
           ? String(item.createdByUsername).toLowerCase()
           : (creatorName ? creatorName.toLowerCase() : 'unknown'));
       const creatorBadgeHtml = creatorName
-        ? `<button type="button" class="appr-creator-badge tone-${creatorToneIndex(creatorName)}${isOwn ? ' appr-creator-self' : ''}" data-creator-filter="${esc(creatorKey)}" title="Dibuat oleh ${esc(creatorName)} — klik untuk filter">${'<span class="appr-creator-avatar" aria-hidden="true">' + esc(creatorInitials(creatorName)) + '</span>'}<span class="appr-creator-name">Oleh: ${esc(creatorName)}</span>${isOwn ? '<span class="appr-creator-you">Anda</span>' : ''}</button>`
+        ? `<button type="button" class="appr-creator-badge tone-${creatorToneIndex(creatorName)}${isOwn ? ' appr-creator-self' : ''}" data-creator-filter="${esc(creatorKey)}" title="Dibuat oleh ${esc(creatorName)} — klik untuk filter">${'<span class="appr-creator-avatar" aria-hidden="true">' + renderAvatarHtml({ avatarUrl: item.createdByAvatarUrl, name: creatorName, cls: 'avatar-img' }) + '</span>'}<span class="appr-creator-name">Oleh: ${esc(creatorName)}</span>${isOwn ? '<span class="appr-creator-you">Anda</span>' : ''}</button>`
         : `<button type="button" class="appr-creator-badge appr-creator-system" data-creator-filter="unknown" title="Case masuk otomatis dari workflow n8n tanpa user Diptera">n8n / Otomatis</button>`;
 
       const kvParts = [];
@@ -3613,6 +4217,20 @@
       const isExpiredItem = Boolean(item.isExpired || item.status === 'expired');
       const canApproveOrDeny = item.status === 'pending' || (item.status === 'expired' && !item.deleteBlocked);
       const showDeleteCaseBtn = isExpiredItem && (item.status === 'pending' || item.status === 'expired');
+      const curClassVal = String(item.classification || '').trim();
+      const classToneCls = curClassVal.toLowerCase().includes('false') ? 'is-fp' : (curClassVal ? 'is-tp' : '');
+      const classOptions = ['True Positive', 'True Positive with impact', 'True Positive without impact', 'False Positive'];
+      if (curClassVal && !classOptions.some((o) => o.toLowerCase() === curClassVal.toLowerCase())) {
+        classOptions.unshift(curClassVal);
+      }
+      const classEditorHtml = `
+        <span class="appr-class-editor">
+          <select class="appr-class-select ${classToneCls}" aria-label="Ubah klasifikasi TP atau FP (sinkron ke IRIS)" title="Ubah klasifikasi TP ↔ FP &amp; sinkronkan ke DFIR-IRIS">
+            ${!curClassVal ? '<option value="">— Klasifikasi —</option>' : ''}
+            ${classOptions.map((opt) => `<option value="${esc(opt)}"${opt.toLowerCase() === curClassVal.toLowerCase() ? ' selected' : ''}>${esc(opt)}</option>`).join('')}
+          </select>
+        </span>
+      `;
 
       cardEl.innerHTML = `
         <div class="approval-card-head">
@@ -3623,7 +4241,7 @@
             ${isExpiredItem && item.status === 'pending' ? '<span class="chip appr-denied">Kedaluwarsa (&gt;18:00)</span>' : ''}
             ${item.deleteBlocked ? '<span class="chip appr-denied">Closed di IRIS</span>' : ''}
             ${item.severity ? `<span class="chip sev-${esc(item.severity)}">${esc(item.severity)}</span>` : ''}
-            ${item.classification ? `<span class="chip">${esc(item.classification)}</span>` : ''}
+            ${classEditorHtml}
             ${item.irisCaseId ? (caseHref
               ? `<a class="chip mode-reporting" href="${esc(caseHref)}" target="_blank" rel="noopener">IRIS ${esc(formatCaseIdBadge(item.irisCaseId))} ↗</a>`
               : `<span class="chip mode-reporting">Case ${esc(formatCaseIdBadge(item.irisCaseId))}</span>`) : ''}
@@ -3721,6 +4339,46 @@
           state.approvalCreatorFilter = state.approvalCreatorFilter === val ? '' : val;
           syncApprovalFilterControls();
           fetchApprovals(false);
+        });
+      }
+
+      const classSelect = $('.appr-class-select', cardEl);
+      if (classSelect) {
+        classSelect.addEventListener('change', async () => {
+          const nextCls = classSelect.value;
+          if (!nextCls) return;
+          classSelect.disabled = true;
+          try {
+            const res = await apiFetch('/api/approvals/' + encodeURIComponent(item.id) + '/classification', {
+              method: 'POST',
+              body: JSON.stringify({ classification: nextCls }),
+            });
+            if (res?.approval) {
+              item.classification = res.approval.classification;
+              if (res.approval.markdown) item.markdown = res.approval.markdown;
+            }
+            if (res?.irisSynced) {
+              toast({
+                type: 'success',
+                title: `Klasifikasi diubah ke ${nextCls}`,
+                body: `Disinkronkan ke DFIR-IRIS (Case #${item.irisCaseId || '?'}).`,
+              });
+            } else {
+              toast({
+                type: 'warn',
+                title: `Klasifikasi diubah ke ${nextCls} (Diptera)`,
+                body: res?.irisSyncError
+                  ? `IRIS belum tersinkron: ${res.irisSyncError}`
+                  : 'Tersimpan di Diptera (Case IRIS belum ditautkan atau webhook IRIS belum aktif).',
+              });
+            }
+            await fetchApprovals(true, { notifyNew: false });
+          } catch (err) {
+            classSelect.value = item.classification || '';
+            toast({ type: 'error', title: 'Gagal mengubah klasifikasi', body: err.message });
+          } finally {
+            classSelect.disabled = false;
+          }
         });
       }
 
@@ -4170,6 +4828,9 @@
     if ($('#set-callback-url')) $('#set-callback-url').value = w.settings.callbackUrl || '';
     if ($('#set-public-url')) $('#set-public-url').value = state.globalSettings.publicUrl || '';
     if ($('#set-approval-rewrite-mode')) $('#set-approval-rewrite-mode').value = state.globalSettings.approvalRewriteMode || 'auto';
+    if ($('#set-gpu-a30-url')) $('#set-gpu-a30-url').value = state.globalSettings.gpuUrls?.a30 || 'http://10.20.100.10:11434';
+    if ($('#set-gpu-gtx-url')) $('#set-gpu-gtx-url').value = state.globalSettings.gpuUrls?.gtx || 'http://192.168.30.178:11434';
+    if ($('#set-iris-classification-webhook')) $('#set-iris-classification-webhook').value = state.globalSettings.irisClassificationWebhookUrl || '';
     $('#set-submit-mode').value = w.settings.submitMode;
     $('#set-timeout').value = w.settings.timeoutMin;
     $('#set-auto-number').checked = w.settings.autoNumber !== false;
@@ -4259,6 +4920,9 @@
     const caseIdModeVal = meta.hasIrisAuto ? ($('#set-case-id-mode').value === 'manual' ? 'manual' : 'auto_iris') : 'manual';
     const publicUrlVal = ($('#set-public-url')?.value || '').trim().replace(/\/+$/, '');
     const approvalRewriteModeVal = $('#set-approval-rewrite-mode')?.value || 'auto';
+    const gpuA30UrlVal = ($('#set-gpu-a30-url')?.value || '').trim().replace(/\/+$/, '') || 'http://10.20.100.10:11434';
+    const gpuGtxUrlVal = ($('#set-gpu-gtx-url')?.value || '').trim().replace(/\/+$/, '') || 'http://192.168.30.178:11434';
+    const irisClassWebhookVal = ($('#set-iris-classification-webhook')?.value || '').trim();
 
     if (!baseUrlVal) {
       toast({ type: 'error', title: 'n8n Base URL wajib diisi', body: 'Masukkan URL dasar n8n yang valid.' });
@@ -4287,6 +4951,8 @@
           caseIdMode: caseIdModeVal,
           publicUrl: publicUrlVal,
           approvalRewriteMode: approvalRewriteModeVal,
+          gpuUrls: { a30: gpuA30UrlVal, gtx: gpuGtxUrlVal },
+          irisClassificationWebhookUrl: irisClassWebhookVal,
           updatedBy: actorName,
         }),
       });
@@ -4317,6 +4983,8 @@
     state.globalSettings = {
       publicUrl: publicUrlVal,
       approvalRewriteMode: approvalRewriteModeVal,
+      gpuUrls: { a30: gpuA30UrlVal, gtx: gpuGtxUrlVal },
+      irisClassificationWebhookUrl: irisClassWebhookVal,
       updatedAt: settingsResp?.settings?.updatedAt || state.globalSettings.updatedAt,
       updatedBy: settingsResp?.settings?.updatedBy || state.globalSettings.updatedBy,
     };
@@ -4397,6 +5065,11 @@
     const ws = state.activeWorkspace;
     const w = wsState(ws);
     const heading = $('#view-heading');
+    const wsBadge = $('#view-ws-badge');
+    if (wsBadge) {
+      wsBadge.textContent = WORKSPACE_META[ws].code;
+      wsBadge.className = 'view-ws-badge ' + (ws === 'soc' ? 'ws-badge-soc' : 'ws-badge-asoc');
+    }
     if (!heading) return;
     if (state.view === 'history') heading.textContent = 'Riwayat';
     else if (state.view === 'approvals') heading.textContent = 'Approval';
@@ -4459,6 +5132,7 @@
 
   function updateStats() {
     const w = wsState(state.activeWorkspace);
+    const sJobs = w.serverJobs || [];
     const counts = { done: 0, running: 0, pending: 0, error: 0 };
     for (const c of w.cards) {
       if (c.status === 'done') counts.done++;
@@ -4466,14 +5140,19 @@
       else if (c.status === 'error') counts.error++;
       else counts.pending++;
     }
+    for (const j of sJobs) {
+      if (j.status === 'done') counts.done++;
+      else if (j.status === 'running' || j.status === 'queued') counts.running++;
+      else if (j.status === 'error' || j.status === 'cancelled') counts.error++;
+    }
     for (const [k, v] of Object.entries(counts)) {
       const b = $(`#stats .stat[data-stat="${k}"] b`);
       if (b) b.textContent = String(v);
     }
     const errCard = $('#stats .stat[data-stat="error"]');
     if (errCard) errCard.hidden = counts.error === 0;
-    $('#tab-queue-count').textContent = String(w.cards.length);
-    $('#empty-state').hidden = w.cards.length > 0;
+    $('#tab-queue-count').textContent = String(w.cards.length + sJobs.length);
+    $('#empty-state').hidden = (w.cards.length + sJobs.length) > 0;
     updateWorkspaceBadges();
   }
 
@@ -4482,12 +5161,13 @@
     const w = wsState(ws);
     const eligible = w.cards.filter((c) => c.status === 'idle' || c.status === 'error' || c.status === 'queued');
     const anyBusy = w.cards.some((c) => c.busy);
+    const anyServerBusy = (w.serverJobs || []).some((j) => j.status === 'queued' || j.status === 'running');
     $('#btn-submit-all').disabled = w.submitAllRunning || anyBusy || !eligible.length;
     $('#btn-submit-all').className = 'btn ' + (ws === 'asoc' && w.activeMode === 'repeating' ? 'amber' : 'accent');
     $('#btn-submit-all-label').textContent = (ws === 'asoc' && w.activeMode === 'repeating')
       ? `Jalankan Repeat (${eligible.length})`
       : `Kirim Semua (${eligible.length})`;
-    $('#btn-cancel').hidden = !(w.submitAllRunning || anyBusy);
+    $('#btn-cancel').hidden = !(w.submitAllRunning || anyBusy || anyServerBusy);
     const anyExpanded = w.cards.some((c) => !c.collapsed);
     $('#btn-toggle-all').textContent = anyExpanded ? 'Tutup semua' : 'Buka semua';
     const doneCount = w.cards.filter((c) => c.status === 'done').length;
@@ -4613,6 +5293,8 @@
 
     $('#mode-reporting').addEventListener('click', () => setActiveMode('reporting'));
     $('#mode-repeating').addEventListener('click', () => setActiveMode('repeating'));
+    $('#gpu-a30')?.addEventListener('click', () => switchGpuRoute('a30'));
+    $('#gpu-gtx')?.addEventListener('click', () => switchGpuRoute('gtx'));
 
     document.querySelectorAll('.preset-btn[data-preset]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -4748,14 +5430,69 @@
       clearTimeout(apprSearchTimer);
       apprSearchTimer = setTimeout(() => fetchApprovals(false), 200);
     });
-    $('#appr-filter-ws').addEventListener('change', (e) => {
-      state.approvalWorkspaceFilter = e.target.value || 'all';
-      fetchApprovals(false);
+
+    const filterPopover = $('#appr-filter-popover');
+    const filterMenuBtn = $('#btn-appr-filter-menu');
+    const setFilterPopoverOpen = (open) => {
+      if (!filterPopover || !filterMenuBtn) return;
+      const isOpen = Boolean(open);
+      filterPopover.hidden = !isOpen;
+      filterMenuBtn.setAttribute('aria-expanded', String(isOpen));
+    };
+    filterMenuBtn?.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setFilterPopoverOpen(Boolean(filterPopover?.hidden));
     });
-    $('#appr-filter-sev').addEventListener('change', (e) => {
-      state.approvalSeverityFilter = e.target.value || '';
-      fetchApprovals(false);
+    $('#btn-appr-filter-close')?.addEventListener('click', () => setFilterPopoverOpen(false));
+    document.addEventListener('click', (e) => {
+      if (!filterPopover || filterPopover.hidden) return;
+      if (!e.target?.closest?.('.appr-filter-popover-wrap')) {
+        setFilterPopoverOpen(false);
+      }
     });
+
+    const SORT_TOGGLE_BY_FIELD = {
+      time: { default: 'newest', flip: { newest: 'oldest', oldest: 'newest' } },
+      case: { default: 'case_desc', flip: { case_desc: 'case_asc', case_asc: 'case_desc' } },
+      sev: { default: 'sev_desc', flip: { sev_desc: 'sev_asc', sev_asc: 'sev_desc' } },
+    };
+
+    document.querySelectorAll('#appr-sort-chips [data-sort-field]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const f = btn.dataset.sortField || 'time';
+        const spec = SORT_TOGGLE_BY_FIELD[f] || SORT_TOGGLE_BY_FIELD.time;
+        state.approvalSort = spec.flip[state.approvalSort] || spec.default;
+        syncApprovalFilterControls();
+        flushPersist();
+        fetchApprovals(false);
+      });
+    });
+
+    document.querySelectorAll('#appr-ws-chips [data-ws-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.approvalWorkspaceFilter = btn.dataset.wsFilter || 'all';
+        syncApprovalFilterControls();
+        fetchApprovals(false);
+      });
+    });
+
+    document.querySelectorAll('#appr-sev-chips [data-sev-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.approvalSeverityFilter = btn.dataset.sevFilter || '';
+        syncApprovalFilterControls();
+        fetchApprovals(false);
+      });
+    });
+
+    document.querySelectorAll('#appr-class-chips [data-class-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.approvalClassificationFilter = btn.dataset.classFilter || '';
+        syncApprovalFilterControls();
+        flushPersist();
+        fetchApprovals(false);
+      });
+    });
+
     $('#appr-filter-creator')?.addEventListener('change', (e) => {
       state.approvalCreatorFilter = e.target.value || '';
       syncApprovalFilterControls();
@@ -4766,19 +5503,24 @@
       syncApprovalFilterControls();
       fetchApprovals(false);
     });
-    $('#appr-sort')?.addEventListener('change', (e) => {
-      const val = e.target.value;
-      state.approvalSort = ['newest', 'oldest', 'case_desc', 'case_asc'].includes(val) ? val : 'newest';
+    $('#btn-appr-filter-reset')?.addEventListener('click', () => {
+      state.approvalWorkspaceFilter = 'all';
+      state.approvalSeverityFilter = '';
+      state.approvalClassificationFilter = '';
+      state.approvalCreatorFilter = '';
+      state.approvalSort = 'newest';
       syncApprovalFilterControls();
       flushPersist();
       fetchApprovals(false);
     });
-    $('#btn-appr-sort-dir')?.addEventListener('click', () => {
+    $('#btn-appr-quick-sort')?.addEventListener('click', () => {
       const toggleMap = {
         newest: 'oldest',
         oldest: 'newest',
         case_desc: 'case_asc',
         case_asc: 'case_desc',
+        sev_desc: 'sev_asc',
+        sev_asc: 'sev_desc',
       };
       state.approvalSort = toggleMap[state.approvalSort] || 'oldest';
       syncApprovalFilterControls();
@@ -4786,23 +5528,84 @@
       fetchApprovals(false);
     });
     $('#btn-appr-refresh').addEventListener('click', () => fetchApprovals(false));
-    wireDoubleConfirm($('#btn-appr-clear'), 'Klik lagi untuk Kosongkan Approval', async () => {
-      try {
-        const ws = state.approvalWorkspaceFilter || 'all';
-        const st = state.approvalStatusFilter || 'all';
-        const qs = new URLSearchParams({ workspace: ws, status: st });
-        const res = await apiFetch('/api/approvals?' + qs.toString(), { method: 'DELETE' });
-        await fetchApprovals(true, { notifyNew: false });
-        fetchSharedState(true);
-        toast({
-          type: 'info',
-          title: 'Approval dikosongkan',
-          body: `${res.deletedCount || 0} item approval dihapus.`,
-        });
-      } catch (e) {
-        toast({ type: 'error', title: 'Gagal mengosongkan approval', body: e.message });
-      }
+
+    const openQueuePurgeModal = () => {
+      const ws = state.activeWorkspace;
+      const w = wsState(ws);
+      const srvCount = (w.serverJobs || []).length;
+      const localCount = w.cards.length;
+      openPurgeModal({
+        scope: 'queue',
+        title: `Purge Antrian (${WORKSPACE_META[ws].code})`,
+        summary1: `${srvCount} proses/antrean server & ${localCount} kartu draft di ${WORKSPACE_META[ws].code} akan dihentikan paksa dan dihapus.`,
+        summary2: `Seluruh job antrean di workspace ${WORKSPACE_META[ws].code} (termasuk yang sedang diproses server) akan dihentikan paksa dan dihapus permanen.`,
+        expectedPhrase: 'PURGE ANTRIAN',
+        onExecute: async (confirmPhrase) => {
+          const res = await apiFetch('/api/queue/purge', {
+            method: 'POST',
+            body: JSON.stringify({ workspace: ws, confirmPhrase }),
+          });
+          w.submitAllRunning = false;
+          for (const c of w.cards) {
+            if (c.busy && c.abort) c.abort.abort();
+          }
+          w.cards = [newCard({}, ws)];
+          await fetchServerQueue(true);
+          renderAllCards();
+          flushPersist();
+          toast({
+            type: 'info',
+            title: `Purge Antrian ${WORKSPACE_META[ws].code} selesai`,
+            body: `${res.purgedCount || 0} job antrean dihentikan dan dihapus.`,
+          });
+        },
+      });
+    };
+
+    const openApprovalPurgeModal = () => {
+      const ws = state.approvalWorkspaceFilter || 'all';
+      const st = state.approvalStatusFilter || 'all';
+      const wsLabel = ws === 'all' ? 'SEMUA workspace' : ws.toUpperCase();
+      openPurgeModal({
+        scope: 'approvals',
+        title: `Purge Approval (${wsLabel})`,
+        summary1: `Data approval (filter status: ${st}, workspace: ${wsLabel}) akan dihapus secara permanen dari Diptera.`,
+        summary2: `Tindakan ini menghapus data approval (${st} · ${wsLabel}) secara permanen dan membatalkan eksekusi tunggu terkait jika ada.`,
+        expectedPhrase: 'PURGE APPROVAL',
+        onExecute: async (confirmPhrase) => {
+          const res = await apiFetch('/api/approvals/purge', {
+            method: 'POST',
+            body: JSON.stringify({ workspace: ws, status: st, confirmPhrase }),
+          });
+          await fetchApprovals(true, { notifyNew: false });
+          fetchSharedState(true);
+          toast({
+            type: 'info',
+            title: 'Purge Approval selesai',
+            body: `${res.purgedCount || 0} item approval dihapus permanen.`,
+          });
+        },
+      });
+    };
+
+    $('#btn-queue-purge')?.addEventListener('click', openQueuePurgeModal);
+    $('#btn-appr-purge')?.addEventListener('click', openApprovalPurgeModal);
+    $('#btn-close-purge-modal')?.addEventListener('click', closePurgeModal);
+    $('#btn-purge-cancel-1')?.addEventListener('click', closePurgeModal);
+    $('#purge-modal')?.addEventListener('click', (e) => {
+      if (e.target === $('#purge-modal')) closePurgeModal();
     });
+    $('#btn-purge-next-1')?.addEventListener('click', () => setPurgeStep(2));
+    $('#btn-purge-back-2')?.addEventListener('click', () => setPurgeStep(1));
+    $('#btn-purge-next-2')?.addEventListener('click', () => setPurgeStep(3));
+    $('#btn-purge-back-3')?.addEventListener('click', () => setPurgeStep(2));
+    $('#purge-phrase-input')?.addEventListener('input', (e) => {
+      const expected = state.purgeModal?.expectedPhrase || 'PURGE';
+      const match = String(e.target.value || '').trim() === expected;
+      if ($('#btn-purge-exec')) $('#btn-purge-exec').disabled = !match;
+      showInlineMsg($('#purge-err'), '', '');
+    });
+    $('#btn-purge-exec')?.addEventListener('click', executePurgeModal);
     $('#btn-copy-appr-url').addEventListener('click', () => copyText(approvalEndpointUrl(), 'Endpoint Approval'));
     let apprAnalystTimer = null;
     $('#appr-analyst-name').addEventListener('input', (e) => {
@@ -4843,6 +5646,9 @@
     });
     $('#um-tab-account')?.addEventListener('click', () => switchUserModalTab('account'));
     $('#um-tab-users')?.addEventListener('click', () => switchUserModalTab('users'));
+    $('#btn-avatar-upload')?.addEventListener('click', () => $('#avatar-file-input')?.click());
+    $('#avatar-file-input')?.addEventListener('change', handleAvatarFileSelected);
+    $('#btn-avatar-remove')?.addEventListener('click', handleAvatarRemove);
     $('#form-change-pw')?.addEventListener('submit', handleChangeOwnPassword);
     $('#form-create-user')?.addEventListener('submit', handleCreateUser);
     $('#btn-reset-pw-confirm')?.addEventListener('click', handleAdminResetPwSubmit);
@@ -4854,10 +5660,18 @@
     document.addEventListener('keydown', (e) => {
       const authVisible = $('#auth-screen') && !$('#auth-screen').hidden;
       const userModalOpen = $('#user-modal') && !$('#user-modal').hidden;
-      const anyModalOpen = userModalOpen;
+      const purgeModalOpen = $('#purge-modal') && !$('#purge-modal').hidden;
+      const anyModalOpen = userModalOpen || purgeModalOpen;
 
       if (e.key === 'Escape') {
-        if ($('#app-shell')?.classList.contains('sidebar-open')) {
+        if ($('#appr-filter-popover') && !$('#appr-filter-popover').hidden) {
+          e.preventDefault();
+          $('#appr-filter-popover').hidden = true;
+          $('#btn-appr-filter-menu')?.setAttribute('aria-expanded', 'false');
+        } else if (purgeModalOpen) {
+          e.preventDefault();
+          closePurgeModal();
+        } else if ($('#app-shell')?.classList.contains('sidebar-open')) {
           e.preventDefault();
           setSidebarOpen(false);
         } else if (userModalOpen) {
@@ -4925,6 +5739,84 @@
     window.addEventListener('beforeunload', flushPersist);
   }
 
+  function setPurgeStep(step) {
+    const cur = step === 2 ? 2 : (step === 3 ? 3 : 1);
+    for (const s of [1, 2, 3]) {
+      const panel = $('#purge-step-' + s);
+      if (panel) panel.hidden = s !== cur;
+      const dot = document.querySelector(`[data-purge-step-ind="${s}"]`);
+      if (dot) {
+        dot.classList.toggle('active', s === cur);
+        dot.classList.toggle('done', s < cur);
+      }
+    }
+    if (cur === 3) {
+      const inp = $('#purge-phrase-input');
+      if (inp) {
+        inp.value = '';
+        setTimeout(() => inp.focus(), 20);
+      }
+      if ($('#btn-purge-exec')) $('#btn-purge-exec').disabled = true;
+    }
+    showInlineMsg($('#purge-err'), '', '');
+  }
+
+  function openPurgeModal(opts = {}) {
+    state.lastFocusBeforeModal = document.activeElement;
+    state.purgeModal = {
+      scope: opts.scope || 'queue',
+      expectedPhrase: opts.expectedPhrase || 'PURGE',
+      onExecute: opts.onExecute,
+      busy: false,
+    };
+    if ($('#purge-modal-title')) $('#purge-modal-title').textContent = opts.title || 'Purge Data';
+    if ($('#purge-summary-1')) $('#purge-summary-1').textContent = opts.summary1 || '';
+    if ($('#purge-summary-2')) $('#purge-summary-2').textContent = opts.summary2 || '';
+    if ($('#purge-expected-phrase')) $('#purge-expected-phrase').textContent = state.purgeModal.expectedPhrase;
+    if ($('#btn-purge-exec')) $('#btn-purge-exec').textContent = 'Eksekusi Purge (3/3)';
+    setPurgeStep(1);
+    if ($('#purge-modal')) $('#purge-modal').hidden = false;
+    $('#btn-purge-next-1')?.focus();
+  }
+
+  function closePurgeModal() {
+    if ($('#purge-modal')) $('#purge-modal').hidden = true;
+    state.purgeModal = null;
+    if (state.lastFocusBeforeModal && typeof state.lastFocusBeforeModal.focus === 'function') {
+      try { state.lastFocusBeforeModal.focus(); } catch {}
+    }
+    state.lastFocusBeforeModal = null;
+  }
+
+  async function executePurgeModal() {
+    const pm = state.purgeModal;
+    if (!pm || pm.busy) return;
+    const typed = ($('#purge-phrase-input')?.value || '').trim();
+    if (typed !== pm.expectedPhrase) {
+      showInlineMsg($('#purge-err'), 'err', `Frasa konfirmasi harus persis "${pm.expectedPhrase}".`);
+      return;
+    }
+    pm.busy = true;
+    const execBtn = $('#btn-purge-exec');
+    if (execBtn) {
+      execBtn.disabled = true;
+      execBtn.textContent = 'Menjalankan Purge…';
+    }
+    try {
+      if (typeof pm.onExecute === 'function') {
+        await pm.onExecute(typed);
+      }
+      closePurgeModal();
+    } catch (err) {
+      showInlineMsg($('#purge-err'), 'err', err.message || 'Gagal menjalankan purge.');
+      if (execBtn) {
+        execBtn.disabled = false;
+        execBtn.textContent = 'Eksekusi Purge (3/3)';
+      }
+      pm.busy = false;
+    }
+  }
+
   function applyRepeatOptionsToIdleCards() {
     const w = wsState('asoc');
     for (const card of w.cards) {
@@ -4957,6 +5849,7 @@
     if (nameEl) nameEl.value = state.analystName;
 
     await fetchSharedState(false);
+    await fetchServerQueue(true);
     await fetchApprovals(true, { notifyNew: false });
 
     stopPollingTimers();
@@ -4964,6 +5857,14 @@
     approvalPollTimer = setInterval(() => {
       if (state.view === 'approvals') fetchApprovals(true, { notifyNew: true });
     }, 5000);
+    queuePollTimer = setInterval(() => {
+      const hasActiveServerJobs = ['asoc', 'soc'].some((w) =>
+        (wsState(w).serverJobs || []).some((j) => j.status === 'queued' || j.status === 'running'),
+      );
+      if (hasActiveServerJobs || state.view === 'queue') {
+        fetchServerQueue(true);
+      }
+    }, 3500);
 
     for (const ws of ['asoc', 'soc']) {
       const runningPromises = [];

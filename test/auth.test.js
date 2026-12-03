@@ -48,6 +48,7 @@ function createMockPgPool() {
     history_raw_logs: new Map(),
     approvals: new Map(),
     rejections: new Map(),
+    case_queue_jobs: new Map(),
   };
 
   return {
@@ -55,7 +56,7 @@ function createMockPgPool() {
     async query(sql, params = []) {
       const s = String(sql).replace(/\s+/g, ' ').trim();
       if (s === 'SELECT 1') return { rows: [{ '?column?': 1 }] };
-      if (/^CREATE (TABLE|UNIQUE INDEX|INDEX) IF NOT EXISTS/i.test(s)) return { rows: [] };
+      if (/^(?:CREATE (?:TABLE|UNIQUE INDEX|INDEX) IF NOT EXISTS|ALTER TABLE users ADD COLUMN IF NOT EXISTS)/i.test(s)) return { rows: [] };
 
       if (s.startsWith('SELECT COUNT(*)::int AS cnt FROM users WHERE role')) {
         let cnt = 0;
@@ -66,6 +67,28 @@ function createMockPgPool() {
       }
       if (s.startsWith('SELECT COUNT(*)::int AS cnt FROM users')) {
         return { rows: [{ cnt: tables.users.size }] };
+      }
+      if (s.includes('FROM users WHERE avatar_updated_at IS NOT NULL')) {
+        const rows = Array.from(tables.users.values()).filter((u) => u.avatar_updated_at != null);
+        return { rows };
+      }
+      if (s.startsWith('SELECT avatar_data, avatar_mime, avatar_updated_at FROM users WHERE id = $1')) {
+        const row = tables.users.get(params[0]);
+        return { rows: row ? [row] : [] };
+      }
+      if (s.startsWith('UPDATE users SET avatar_data = NULL')) {
+        const [updated_at, id] = params;
+        const row = tables.users.get(id);
+        if (!row) return { rows: [] };
+        Object.assign(row, { avatar_data: null, avatar_mime: null, avatar_updated_at: null, updated_at });
+        return { rows: [row] };
+      }
+      if (s.startsWith('UPDATE users SET avatar_data = $1')) {
+        const [avatar_data, avatar_mime, now, id] = params;
+        const row = tables.users.get(id);
+        if (!row) return { rows: [] };
+        Object.assign(row, { avatar_data, avatar_mime, avatar_updated_at: now, updated_at: now });
+        return { rows: [row] };
       }
       if (s.includes('FROM users WHERE LOWER(username) = LOWER($1)')) {
         const target = String(params[0] || '').toLowerCase();
@@ -238,6 +261,41 @@ function createMockPgPool() {
       }
       if (s.startsWith('DELETE FROM rejections')) {
         tables.rejections.delete(params[0]);
+        return { rows: [] };
+      }
+      if (s.includes('FROM case_queue_jobs')) {
+        return { rows: Array.from(tables.case_queue_jobs.values()) };
+      }
+      if (s.startsWith('INSERT INTO case_queue_jobs')) {
+        const [
+          id, workspace, mode, gpu_profile, template_profile, status, submit_mode,
+          enters_approval, dismissed_from_queue, tenant, ticket_number, iris_case_id,
+          history_id, exec_id, waiting_url, payload, result, error_info,
+          created_by_user_id, created_by_name, created_at, started_at, finished_at, updated_at,
+        ] = params;
+        tables.case_queue_jobs.set(id, {
+          id, workspace, mode, gpu_profile, template_profile, status, submit_mode,
+          enters_approval, dismissed_from_queue, tenant, ticket_number, iris_case_id,
+          history_id, exec_id, waiting_url,
+          payload: JSON.parse(payload),
+          result: result ? JSON.parse(result) : null,
+          error_info: error_info ? JSON.parse(error_info) : null,
+          created_by_user_id, created_by_name, created_at, started_at, finished_at, updated_at,
+        });
+        return { rows: [] };
+      }
+      if (s.startsWith('DELETE FROM case_queue_jobs WHERE workspace = $1')) {
+        for (const [id, r] of tables.case_queue_jobs.entries()) {
+          if (r.workspace === params[0]) tables.case_queue_jobs.delete(id);
+        }
+        return { rows: [] };
+      }
+      if (s.startsWith('DELETE FROM case_queue_jobs WHERE id = $1')) {
+        tables.case_queue_jobs.delete(params[0]);
+        return { rows: [] };
+      }
+      if (s.startsWith('DELETE FROM case_queue_jobs')) {
+        tables.case_queue_jobs.clear();
         return { rows: [] };
       }
 
@@ -593,6 +651,44 @@ function createMockPgPool() {
       assert.equal(checkIgnored(sensitive), true, `${sensitive} must be ignored by .gitignore`);
     }
     assert.equal(checkIgnored('.env.example'), false, '.env.example must stay tracked');
+
+    // 6. Profile avatar upload, retrieval, and removal (PNG dataUrl + non-admin read access)
+    const avAdminLogin = await req(port, 'POST', '/api/auth/login', {
+      username: 'superadmin',
+      password: 'AdminPassword!1',
+    });
+    assert.equal(avAdminLogin.status, 200);
+    const avAdminCookie = avAdminLogin.cookie;
+    await req(port, 'POST', '/api/users', {
+      username: 'avatar.analyst',
+      displayName: 'Avatar Analyst',
+      role: 'analyst',
+      password: 'AvatarPass!1',
+    }, avAdminCookie);
+    const avAnalystLogin = await req(port, 'POST', '/api/auth/login', {
+      username: 'avatar.analyst',
+      password: 'AvatarPass!1',
+    });
+    assert.equal(avAnalystLogin.status, 200);
+    const avAnalystCookie = avAnalystLogin.cookie;
+
+    const tinyPngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=';
+    const uploadAv = await req(port, 'POST', '/api/auth/avatar', {
+      dataUrl: `data:image/png;base64,${tinyPngBase64}`,
+    }, avAdminCookie);
+    assert.equal(uploadAv.status, 200);
+    assert.equal(uploadAv.json.ok, true);
+    assert.ok(uploadAv.json.user.avatarUrl && uploadAv.json.user.avatarUrl.includes('/api/users/'));
+
+    const analystReadAv = await req(port, 'GET', uploadAv.json.user.avatarUrl, undefined, avAnalystCookie);
+    assert.equal(analystReadAv.status, 200);
+
+    const badAv = await req(port, 'POST', '/api/auth/avatar', { dataUrl: 'not-an-image' }, avAnalystCookie);
+    assert.equal(badAv.status, 400);
+
+    const delAv = await req(port, 'DELETE', '/api/auth/avatar', undefined, avAdminCookie);
+    assert.equal(delAv.status, 200);
+    assert.equal(delAv.json.user.avatarUrl, null);
 
     console.log('ALL_AUTH_AND_ATTRIBUTION_TESTS_PASSED');
   } finally {

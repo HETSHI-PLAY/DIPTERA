@@ -48,7 +48,17 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
         pathname: u.pathname,
         query: Object.fromEntries(u.searchParams.entries()),
         body: parsedBody,
+        rawBody: rawBody.slice(0, 600),
       });
+      if (u.pathname.startsWith('/form/')) {
+        const html = '<html><body><h2>Laporan Markdown</h2><pre><code>#SECURITY OPERATIONS CENTER - LEVEL 1 INCIDENT REPORT\n**INFOGUARD ACAD CSIRT | RESTRICTED**\n---\n| **Nama Agent** | srv-test | **Klasifikasi** | True Positive |\n\n— end of document —</code></pre></body></html>';
+        mRes.writeHead(200, {
+          'content-type': 'text/html; charset=utf-8',
+          'content-length': Buffer.byteLength(html),
+        });
+        mRes.end(html);
+        return;
+      }
       const respStr = JSON.stringify(mockBehavior.body);
       mRes.writeHead(mockBehavior.status, {
         'content-type': 'application/json',
@@ -1101,7 +1111,108 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.match(uiJs.text, /appr-creator-badge/);
     assert.match(uiJs.text, /approvalSort/);
 
-    console.log('ALL_APPROVAL_TESTS_PASSED (13/13)');
+    // 14. Classification TP <-> FP update rewrites Markdown & calls n8n IRIS classification webhook
+    const clsApr = await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-cls-1`,
+      execId: '790',
+      jobId: 'sort_job_1',
+      caseId: 2701,
+      caseName: '[MEDIUM] Web Probe',
+      severity: 'MEDIUM',
+      classification: 'True Positive',
+      markdown: '| **Nama Agent** | srv | **Klasifikasi** | True Positive |\n\n| Klasifikasi Final | True Positive |',
+    });
+    assert.equal(clsApr.status, 201);
+    const clsCallsBefore = mockWebhookCalls.length;
+    const clsUpdate = await req(port, 'POST', `/api/approvals/${clsApr.json.approval.id}/classification`, {
+      classification: 'FP',
+    });
+    assert.equal(clsUpdate.status, 200);
+    assert.equal(clsUpdate.json.ok, true);
+    assert.equal(clsUpdate.json.approval.classification, 'False Positive');
+    assert.match(clsUpdate.json.approval.markdown, /\|\s*\*\*Klasifikasi\*\*\s*\|\s*False Positive\s*\|/);
+    assert.equal(clsUpdate.json.irisSynced, true);
+    const irisSyncCall = mockWebhookCalls.slice(clsCallsBefore).find((c) => c.pathname === '/webhook/diptera-iris-classification');
+    assert.ok(irisSyncCall, 'Expected /webhook/diptera-iris-classification call');
+    assert.equal(irisSyncCall.body.classification, 'False Positive');
+    assert.equal(irisSyncCall.body.statusId, 1);
+    assert.equal(irisSyncCall.body.caseId, 2701);
+
+    // Also test classification & sev_desc/sev_asc filters
+    const filterFp = await req(port, 'GET', '/api/approvals?classification=fp');
+    assert.equal(filterFp.status, 200);
+    assert.ok(filterFp.json.items.some((x) => x.id === clsApr.json.approval.id));
+    const sortSev = await req(port, 'GET', '/api/approvals?status=pending&sort=sev_desc');
+    assert.equal(sortSev.status, 200);
+
+    // 15. Server-side Queue Enqueue: entersApproval:true auto-dismisses, entersApproval:false retains, & 3FA Purge endpoints
+    const qEnqueue = await req(port, 'POST', '/api/queue/enqueue', {
+      workspace: 'asoc',
+      gpuProfile: 'gtx',
+      templateProfile: 'asoc',
+      jobs: [
+        {
+          id: 'job_q_appr',
+          workspace: 'asoc',
+          mode: 'reporting',
+          gpuProfile: 'gtx',
+          templateProfile: 'asoc',
+          values: { 'field-0': 'ASOC-2026-99001', 'field-1': 'petra', 'field-2': '', 'field-3': '{"rule":{"id":"31151"}}' },
+        },
+        {
+          id: 'job_q_noappr',
+          workspace: 'asoc',
+          mode: 'repeating',
+          gpuProfile: 'gtx',
+          templateProfile: 'asoc',
+          repeatOptions: { createIrisCase: false, requireApproval: false, returnMarkdown: true },
+          values: { 'field-0': '', 'field-1': 'petra', 'field-2': '2701', 'field-3': '{"rule":{"id":"31151"}}' },
+        },
+      ],
+    });
+    assert.equal(qEnqueue.status, 201);
+    assert.equal(qEnqueue.json.ok, true);
+    assert.equal(qEnqueue.json.jobs.length, 2);
+
+    // Wait up to 3s for background worker to finish both jobs
+    let retainedJob = null;
+    let listAfter = null;
+    for (let i = 0; i < 40; i++) {
+      await sleepMs(60);
+      const qVisible = await req(port, 'GET', '/api/queue?workspace=asoc');
+      const qAll = await req(port, 'GET', '/api/queue?workspace=asoc&includeDismissed=1');
+      const jNoAppr = qVisible.json.items.find((j) => j.id === 'job_q_noappr');
+      const jApprAll = qAll.json.items.find((j) => j.id === 'job_q_appr');
+      if (jNoAppr?.status === 'done' && jApprAll?.status === 'done') {
+        retainedJob = jNoAppr;
+        listAfter = qVisible.json.items;
+        break;
+      }
+    }
+    assert.ok(retainedJob, 'Repeating without approval job should complete and remain visible in /api/queue');
+    assert.equal(retainedJob.entersApproval, false);
+    assert.equal(retainedJob.dismissedFromQueue, false);
+    assert.equal(listAfter.some((j) => j.id === 'job_q_appr'), false, 'Job entering approval must auto-dismiss from active queue');
+
+    // Queue purge requires exact phrase "PURGE ANTRIAN"
+    const badQueuePurge = await req(port, 'POST', '/api/queue/purge', { workspace: 'asoc', confirmPhrase: 'WRONG' });
+    assert.equal(badQueuePurge.status, 400);
+    const okQueuePurge = await req(port, 'POST', '/api/queue/purge', { workspace: 'asoc', confirmPhrase: 'PURGE ANTRIAN' });
+    assert.equal(okQueuePurge.status, 200);
+    assert.equal(okQueuePurge.json.ok, true);
+    const afterQueuePurge = await req(port, 'GET', '/api/queue?workspace=asoc');
+    assert.equal(afterQueuePurge.json.items.length, 0);
+
+    // Approval purge requires exact phrase "PURGE APPROVAL"
+    const badApprPurge = await req(port, 'POST', '/api/approvals/purge', { workspace: 'all', status: 'all', confirmPhrase: 'nope' });
+    assert.equal(badApprPurge.status, 400);
+    const okApprPurge = await req(port, 'POST', '/api/approvals/purge', { workspace: 'all', status: 'all', confirmPhrase: 'PURGE APPROVAL' });
+    assert.equal(okApprPurge.status, 200);
+    assert.equal(okApprPurge.json.ok, true);
+    const afterApprPurge = await req(port, 'GET', '/api/approvals?status=all');
+    assert.equal(afterApprPurge.json.items.length, 0);
+
+    console.log('ALL_APPROVAL_TESTS_PASSED (15/15)');
   } finally {
     server.close();
     secServer.close();

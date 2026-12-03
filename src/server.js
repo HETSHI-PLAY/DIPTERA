@@ -15,6 +15,8 @@ const path = require('node:path');
 const os = require('node:os');
 const crypto = require('node:crypto');
 const numbering = require('./services/numbering.js');
+const extract = require('./services/extract.js');
+const { createQueueWorker } = require('./services/queueWorker.js');
 const db = require('./config/db.js');
 const auth = require('./middleware/auth.js');
 
@@ -56,6 +58,7 @@ const DEFAULT_DATA_DIR = process.env.DATA_DIR || path.join(ROOT, 'data');
 const MAX_HISTORY = 1000;
 const MAX_APPROVALS = 1000;
 const MAX_REJECTIONS = 500;
+const MAX_QUEUE_JOBS = 1000;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_LOG_BODY_BYTES = 10 * 1024 * 1024;
 const MAX_RAW_LOG_CHARS = 8 * 1024 * 1024;
@@ -380,8 +383,75 @@ function parseEnvConfig(env = process.env) {
     cookieSecure: parseBoolEnv(env.COOKIE_SECURE),
     adminUsername: String(env.ADMIN_USERNAME || 'admin').trim() || 'admin',
     adminDisplayName: String(env.ADMIN_DISPLAY_NAME || 'Administrator').trim() || 'Administrator',
+    gpuUrls: {
+      a30: String(env.OLLAMA_A30_URL || 'http://10.20.100.10:11434').trim().replace(/\/+$/, ''),
+      gtx: String(env.OLLAMA_GTX_URL || 'http://192.168.30.178:11434').trim().replace(/\/+$/, ''),
+    },
+    irisClassificationWebhookPath: String(env.IRIS_CLASSIFICATION_WEBHOOK_PATH || 'diptera-iris-classification').trim().replace(/^\/+|\/+$/g, '') || 'diptera-iris-classification',
+    irisClassificationWebhookUrl: String(env.IRIS_CLASSIFICATION_WEBHOOK_URL || '').trim().replace(/\/+$/, ''),
     workspaces: { asoc, soc },
   };
+}
+
+const CLASSIFICATION_ALIASES = {
+  'true positive': 'True Positive',
+  tp: 'True Positive',
+  'true positive with impact': 'True Positive with impact',
+  'tp with impact': 'True Positive with impact',
+  'true positive without impact': 'True Positive without impact',
+  'tp without impact': 'True Positive without impact',
+  'false positive': 'False Positive',
+  fp: 'False Positive',
+};
+
+function normalizeClassificationValue(raw) {
+  const s = String(raw || '').trim().toLowerCase().replace(/\s+/g, ' ');
+  return CLASSIFICATION_ALIASES[s] || null;
+}
+
+function classificationToIrisStatusId(cls) {
+  const norm = normalizeClassificationValue(cls);
+  if (norm === 'False Positive') return 1;
+  if (norm === 'True Positive with impact') return 2;
+  return 3;
+}
+
+function rewriteMarkdownClassification(markdown, nextCls) {
+  const md = String(markdown || '');
+  if (!md || !nextCls) return md;
+  let out = md.replace(
+    /(\|\s*\*\*Klasifikasi\*\*\s*\|\s*)([^|\r\n]+?)(\s*(?:\||\r?\n|$))/gi,
+    (_, p1, _old, p3) => `${p1}${nextCls}${p3}`,
+  );
+  out = out.replace(
+    /(\|\s*Klasifikasi(?:\s+Final)?\s*\|\s*)([^|\r\n]+?)(\s*(?:\||\r?\n|$))/gi,
+    (_, p1, _old, p3) => `${p1}${nextCls}${p3}`,
+  );
+  return out;
+}
+
+function extractSummaryFromMarkdown(md) {
+  const text = String(md || '');
+  if (!text.trim()) return null;
+  const m = text.match(/(?:##\s*)?\*{0,2}\s*1\.\s*RINGKASAN INSIDEN\s*\*{0,2}\s*\r?\n+([\s\S]*?)(?:\r?\n-{3,}|\r?\n(?:##\s*)?\*{0,2}\s*2\.)/i);
+  let sum = m && m[1] && m[1].trim() ? m[1].trim() : text.slice(0, 600);
+  sum = sum.replace(/[*_`~]/g, '').replace(/\[(.*?)\]\(.*?\)/g, '$1').trim();
+  if (sum.length > 600) {
+    sum = sum.slice(0, 600);
+    const sp = sum.lastIndexOf(' ');
+    if (sp > 0) sum = sum.slice(0, sp);
+    sum += '...';
+  }
+  return sum || null;
+}
+
+function severityRank(sev) {
+  const s = String(sev || '').trim().toUpperCase();
+  if (s === 'CRITICAL') return 4;
+  if (s === 'HIGH') return 3;
+  if (s === 'MEDIUM') return 2;
+  if (s === 'LOW') return 1;
+  return 0;
 }
 
 function normalizeCaseIdValue(val) {
@@ -421,6 +491,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
   const approvalsPath = path.join(dataDir, 'approvals.json');
   const rejectionsPath = path.join(dataDir, 'rejections.json');
   const settingsPath = path.join(dataDir, 'workspace-settings.json');
+  const queueJobsPath = path.join(dataDir, 'queue-jobs.json');
   const rawLogTtlMsRaw = Number(env.RAW_LOG_TTL_MS);
   const rawLogTtlHoursRaw = Number(env.RAW_LOG_TTL_HOURS);
   const rawLogTtlMs = (Number.isFinite(rawLogTtlMsRaw) && rawLogTtlMsRaw > 0)
@@ -568,10 +639,59 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     }
   }
 
+  function normalizeQueueJobItem(item) {
+    if (!item || typeof item !== 'object' || !item.id) return null;
+    const allowedStatus = new Set(['queued', 'running', 'done', 'error', 'cancelled']);
+    const ws = normalizeWorkspace(item.workspace, 'asoc');
+    const mode = item.mode === 'repeating' ? 'repeating' : 'reporting';
+    return {
+      id: String(item.id),
+      workspace: ws,
+      mode,
+      gpuProfile: item.gpuProfile === 'gtx' ? 'gtx' : 'a30',
+      templateProfile: item.templateProfile === 'soc' || ws === 'soc' ? 'soc' : 'asoc',
+      status: allowedStatus.has(item.status) ? item.status : 'queued',
+      submitMode: item.submitMode === 'parallel' ? 'parallel' : 'sequential',
+      entersApproval: item.entersApproval !== undefined ? Boolean(item.entersApproval) : (ws === 'asoc' && mode === 'reporting'),
+      dismissedFromQueue: Boolean(item.dismissedFromQueue),
+      tenant: item.tenant || null,
+      ticketNumber: item.ticketNumber || null,
+      irisCaseId: item.irisCaseId || null,
+      historyId: item.historyId || String(item.id),
+      execId: item.execId || null,
+      waitingUrl: item.waitingUrl || null,
+      payload: item.payload && typeof item.payload === 'object' ? item.payload : {},
+      result: item.result && typeof item.result === 'object' ? item.result : null,
+      errorInfo: item.errorInfo && typeof item.errorInfo === 'object' ? item.errorInfo : null,
+      createdByUserId: item.createdByUserId || null,
+      createdByName: item.createdByName || null,
+      createdAt: item.createdAt || new Date().toISOString(),
+      startedAt: item.startedAt || null,
+      finishedAt: item.finishedAt || null,
+      updatedAt: item.updatedAt || new Date().toISOString(),
+    };
+  }
+
+  function normalizeQueueJobs(list) {
+    if (!Array.isArray(list)) return [];
+    return list.map(normalizeQueueJobItem).filter(Boolean);
+  }
+
+  function loadQueueJobsFromFile() {
+    try {
+      const raw = fs.readFileSync(queueJobsPath, 'utf8');
+      return normalizeQueueJobs(JSON.parse(raw));
+    } catch {
+      return [];
+    }
+  }
+
   function loadSavedSettings() {
     const empty = {
       publicUrl: undefined,
       approvalRewriteMode: undefined,
+      gpuUrls: {},
+      irisClassificationWebhookUrl: undefined,
       workspaces: { asoc: {}, soc: {} },
       updatedAt: null,
       updatedBy: null,
@@ -583,6 +703,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       return {
         publicUrl: typeof parsed.publicUrl === 'string' ? parsed.publicUrl : undefined,
         approvalRewriteMode: typeof parsed.approvalRewriteMode === 'string' ? parsed.approvalRewriteMode : undefined,
+        gpuUrls: parsed.gpuUrls && typeof parsed.gpuUrls === 'object' ? { ...parsed.gpuUrls } : {},
+        irisClassificationWebhookUrl: typeof parsed.irisClassificationWebhookUrl === 'string' ? parsed.irisClassificationWebhookUrl : undefined,
         workspaces: {
           asoc: parsed.workspaces?.asoc && typeof parsed.workspaces.asoc === 'object' ? { ...parsed.workspaces.asoc } : {},
           soc: parsed.workspaces?.soc && typeof parsed.workspaces.soc === 'object' ? { ...parsed.workspaces.soc } : {},
@@ -625,11 +747,19 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           : 'manual',
       };
     };
+    const gpuOv = savedSettings.gpuUrls || {};
     return {
       publicUrl: savedSettings.publicUrl !== undefined ? savedSettings.publicUrl : liveEnv.publicUrl,
       approvalRewriteMode: savedSettings.approvalRewriteMode !== undefined
         ? parseRewriteResumeMode(savedSettings.approvalRewriteMode)
         : liveEnv.approvalRewriteResumeHost,
+      gpuUrls: {
+        a30: gpuOv.a30 ? gpuOv.a30 : liveEnv.gpuUrls.a30,
+        gtx: gpuOv.gtx ? gpuOv.gtx : liveEnv.gpuUrls.gtx,
+      },
+      irisClassificationWebhookUrl: savedSettings.irisClassificationWebhookUrl !== undefined
+        ? savedSettings.irisClassificationWebhookUrl
+        : liveEnv.irisClassificationWebhookUrl,
       updatedAt: savedSettings.updatedAt || null,
       updatedBy: savedSettings.updatedBy || null,
       workspaces: {
@@ -666,6 +796,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
   let history = pgBackend ? [] : loadHistory();
   let approvals = pgBackend ? [] : loadApprovals();
   let rejections = pgBackend ? [] : loadRejections();
+  let queueJobs = pgBackend ? [] : loadQueueJobsFromFile();
+  let queueNotifier = null;
   const rawLogMeta = new Map();
   const rawLogBodies = new Map();
 
@@ -859,6 +991,21 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     for (const row of metaRows) {
       if (isRawLogActive(row)) rawLogMeta.set(row.historyId, row);
     }
+
+    if (typeof pgBackend.loadQueueJobs === 'function') {
+      try {
+        const pgJobs = await pgBackend.loadQueueJobs();
+        if (pgJobs.length === 0) {
+          const jsonJobs = loadQueueJobsFromFile().slice(0, MAX_QUEUE_JOBS);
+          queueJobs = jsonJobs;
+          for (const j of jsonJobs) await pgBackend.upsertQueueJob(j);
+        } else {
+          queueJobs = normalizeQueueJobs(pgJobs);
+        }
+      } catch {
+        queueJobs = [];
+      }
+    }
   })();
 
   const rawLogPruneTimer = setInterval(() => {
@@ -908,6 +1055,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         uploadGdoc: Boolean(input.repeatOptions.uploadGdoc),
         appendSheet: Boolean(input.repeatOptions.appendSheet),
         returnMarkdown: input.repeatOptions.returnMarkdown !== false,
+        gpuProfile: input.repeatOptions.gpuProfile === 'gtx' ? 'gtx' : 'a30',
+        templateProfile: input.repeatOptions.templateProfile === 'soc' ? 'soc' : 'asoc',
       };
     }
     if (input.tenant !== undefined) out.tenant = str(input.tenant, 120);
@@ -917,7 +1066,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     if (input.severity !== undefined) out.severity = str(input.severity, 32)?.toUpperCase() || null;
     if (input.classification !== undefined) out.classification = str(input.classification, 64);
     if (input.status !== undefined) {
-      const allowed = new Set(['queued', 'running', 'awaiting_approval', 'done', 'error']);
+      const allowed = new Set(['queued', 'running', 'awaiting_approval', 'done', 'error', 'cancelled']);
       out.status = allowed.has(input.status) ? input.status : 'running';
     }
     if (input.execId !== undefined) out.execId = str(input.execId, 120);
@@ -1046,6 +1195,80 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       return;
     }
     atomicWriteJson(rejectionsPath, rejections);
+  }
+
+  function saveQueueJob(changedJob = null, deletedId = null, clearedWs = null) {
+    if (queueJobs.length > MAX_QUEUE_JOBS) queueJobs = queueJobs.slice(-MAX_QUEUE_JOBS);
+    if (pgBackend && typeof pgBackend.upsertQueueJob === 'function') {
+      if (clearedWs !== null && typeof pgBackend.clearQueueJobs === 'function') {
+        queuePg(() => pgBackend.clearQueueJobs(clearedWs));
+        return;
+      }
+      if (changedJob) {
+        const snap = JSON.parse(JSON.stringify(changedJob));
+        queuePg(() => pgBackend.upsertQueueJob(snap));
+      }
+      if (deletedId && typeof pgBackend.deleteQueueJob === 'function') {
+        queuePg(() => pgBackend.deleteQueueJob(deletedId));
+      }
+      return;
+    }
+    if (!pgBackend) {
+      atomicWriteJson(queueJobsPath, queueJobs);
+    }
+  }
+
+  function queueCounts() {
+    const counts = {
+      asoc: { queued: 0, running: 0, done: 0, error: 0, active: 0 },
+      soc: { queued: 0, running: 0, done: 0, error: 0, active: 0 },
+    };
+    for (const j of queueJobs) {
+      if (j.dismissedFromQueue) continue;
+      const ws = j.workspace === 'soc' ? 'soc' : 'asoc';
+      if (j.status === 'queued') { counts[ws].queued++; counts[ws].active++; }
+      else if (j.status === 'running') { counts[ws].running++; counts[ws].active++; }
+      else if (j.status === 'done') counts[ws].done++;
+      else if (j.status === 'error') counts[ws].error++;
+    }
+    return counts;
+  }
+
+  function sanitizeQueueJobPublic(job) {
+    if (!job) return null;
+    const rawValues = job.payload?.values && typeof job.payload.values === 'object' ? job.payload.values : {};
+    const rawAlert = String(rawValues['field-3'] || '');
+    const { 'field-3': _droppedAlert, ...lightValues } = rawValues;
+    return {
+      id: job.id,
+      workspace: job.workspace,
+      mode: job.mode,
+      gpuProfile: job.gpuProfile,
+      templateProfile: job.templateProfile,
+      status: job.status,
+      submitMode: job.submitMode,
+      entersApproval: Boolean(job.entersApproval),
+      dismissedFromQueue: Boolean(job.dismissedFromQueue),
+      tenant: job.tenant || lightValues['field-1'] || null,
+      ticketNumber: job.ticketNumber || lightValues['field-0'] || null,
+      irisCaseId: job.irisCaseId || lightValues['field-2'] || null,
+      historyId: job.historyId || job.id,
+      execId: job.execId || null,
+      waitingUrl: job.waitingUrl || null,
+      values: lightValues,
+      hasRawAlert: Boolean(rawAlert.trim()),
+      alertBytes: Buffer.byteLength(rawAlert, 'utf8'),
+      repeatOptions: job.payload?.repeatOptions || null,
+      forceManualCaseId: Boolean(job.payload?.forceManualCaseId),
+      result: job.result || null,
+      errorInfo: job.errorInfo || null,
+      createdByUserId: job.createdByUserId || null,
+      createdByName: job.createdByName || null,
+      createdAt: job.createdAt,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+      updatedAt: job.updatedAt,
+    };
   }
 
   function rejectionCounts() {
@@ -1452,9 +1675,12 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         globalSettings: {
           publicUrl: eff.publicUrl,
           approvalRewriteMode: eff.approvalRewriteMode,
+          gpuUrls: eff.gpuUrls,
+          irisClassificationWebhookUrl: eff.irisClassificationWebhookUrl,
           updatedAt: eff.updatedAt,
           updatedBy: eff.updatedBy,
         },
+        queue: queueCounts(),
         approvals: approvalCounts(),
         rejections: rejectionCounts(),
         // Backward-compatible aliases pointing to ASOC
@@ -1471,6 +1697,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const next = {
           publicUrl: savedSettings.publicUrl,
           approvalRewriteMode: savedSettings.approvalRewriteMode,
+          gpuUrls: { ...(savedSettings.gpuUrls || {}) },
+          irisClassificationWebhookUrl: savedSettings.irisClassificationWebhookUrl,
           workspaces: {
             asoc: { ...(savedSettings.workspaces?.asoc || {}) },
             soc: { ...(savedSettings.workspaces?.soc || {}) },
@@ -1529,6 +1757,21 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             throw Object.assign(new Error('Mode penyesuaian webhook harus salah satu dari: auto, port, always, false'), { status: 400 });
           }
           next.approvalRewriteMode = rawMode;
+        }
+        if (payload.gpuUrls && typeof payload.gpuUrls === 'object') {
+          if (payload.gpuUrls.a30 !== undefined) {
+            next.gpuUrls.a30 = validateOptionalHttpUrl(payload.gpuUrls.a30, 'Ollama A30 URL', { allowEmpty: true });
+          }
+          if (payload.gpuUrls.gtx !== undefined) {
+            next.gpuUrls.gtx = validateOptionalHttpUrl(payload.gpuUrls.gtx, 'Ollama GTX URL', { allowEmpty: true });
+          }
+        }
+        if (payload.irisClassificationWebhookUrl !== undefined) {
+          next.irisClassificationWebhookUrl = validateOptionalHttpUrl(
+            payload.irisClassificationWebhookUrl,
+            'Webhook Klasifikasi IRIS URL',
+            { allowEmpty: true },
+          );
         }
 
         next.updatedAt = new Date().toISOString();
@@ -2065,12 +2308,230 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
 
         if (countersChanged) saveCounters(ws, 'n8n-callback:' + event);
         saveHistory(record);
+        if (queueNotifier && record.id) {
+          setImmediate(() => { try { queueNotifier(record.id); } catch {} });
+        }
         return {
           ok: true,
           workspace: ws,
           event,
           record,
           counters: JSON.parse(JSON.stringify(bucket)),
+        };
+      });
+    },
+
+    setQueueNotifier(fn) {
+      queueNotifier = typeof fn === 'function' ? fn : null;
+    },
+
+    getRawQueueJobs() {
+      return queueJobs.slice();
+    },
+
+    getQueueJobById(id) {
+      return queueJobs.find((x) => x.id === String(id)) || null;
+    },
+
+    hasApprovalForJob(jobId, irisCaseId = null, ws = 'asoc') {
+      const targetWs = normalizeWorkspace(ws, 'asoc');
+      const cid = normalizeCaseIdValue(irisCaseId);
+      return approvals.some((a) =>
+        (jobId && a.jobId === String(jobId))
+        || (cid && a.irisCaseId === cid && normalizeWorkspace(a.workspace, 'asoc') === targetWs),
+      );
+    },
+
+    listQueueJobs(filters = {}) {
+      const wsRaw = String(filters.workspace || 'all').trim().toLowerCase();
+      const wsFilter = wsRaw === 'all' ? null : normalizeWorkspace(wsRaw, 'asoc');
+      const includeDismissed = Boolean(filters.includeDismissed);
+      const items = queueJobs
+        .filter((j) => {
+          if (!includeDismissed && j.dismissedFromQueue) return false;
+          if (wsFilter && j.workspace !== wsFilter) return false;
+          return true;
+        })
+        .map(sanitizeQueueJobPublic);
+      return {
+        ok: true,
+        items,
+        counts: queueCounts(),
+      };
+    },
+
+    enqueueQueueJobs(payload = {}, actorUser = null) {
+      return withLock(() => {
+        const list = Array.isArray(payload.jobs)
+          ? payload.jobs
+          : (Array.isArray(payload.cards) ? payload.cards : [payload]);
+        if (!list.length) {
+          throw Object.assign(new Error('Minimal satu form harus dikirim'), { status: 400 });
+        }
+        const defaultWs = normalizeWorkspace(payload.workspace, 'asoc');
+        const defaultSubmitMode = payload.submitMode === 'parallel' ? 'parallel' : 'sequential';
+        const effSettings = getWorkspaceSettings();
+        const actorId = actorUser?.id || null;
+        const actorName = actorUser ? (actorUser.displayName || actorUser.username) : (String(payload.createdBy || '').trim() || null);
+        const now = new Date().toISOString();
+        const created = [];
+
+        for (const rawItem of list) {
+          if (!rawItem || typeof rawItem !== 'object') continue;
+          const ws = normalizeWorkspace(rawItem.workspace || defaultWs, defaultWs);
+          const mode = ws === 'asoc' && rawItem.mode === 'repeating' ? 'repeating' : 'reporting';
+          const gpuProfile = (rawItem.gpuProfile || payload.gpuProfile) === 'gtx' ? 'gtx' : 'a30';
+          const templateProfile = (rawItem.templateProfile || payload.templateProfile || ws) === 'soc' ? 'soc' : 'asoc';
+          const values = rawItem.values && typeof rawItem.values === 'object' ? { ...rawItem.values } : {};
+          const rawAlert = String(values['field-3'] || '').trim();
+          if (!rawAlert) {
+            throw Object.assign(new Error('Raw Alert JSON wajib diisi sebelum mengirim ke antrean'), { status: 400 });
+          }
+
+          const rep = rawItem.repeatOptions && typeof rawItem.repeatOptions === 'object' ? { ...rawItem.repeatOptions } : null;
+          const entersApproval = ws === 'asoc' && (mode === 'reporting' || Boolean(rep?.requireApproval));
+          const gpuUrls = effSettings.gpuUrls || {};
+          const ollamaBaseUrl = rawItem.ollamaBaseUrl || payload.ollamaBaseUrl || (gpuProfile === 'gtx' ? gpuUrls.gtx : gpuUrls.a30);
+
+          const id = String(rawItem.historyId || rawItem.id || '').startsWith('job_')
+            ? String(rawItem.historyId || rawItem.id)
+            : ('job_' + Date.now().toString(36) + '_' + crypto.randomBytes(4).toString('hex'));
+
+          const job = normalizeQueueJobItem({
+            id,
+            workspace: ws,
+            mode,
+            gpuProfile,
+            templateProfile,
+            status: 'queued',
+            submitMode: rawItem.submitMode || defaultSubmitMode,
+            entersApproval,
+            dismissedFromQueue: false,
+            tenant: String(values['field-1'] || '').trim() || null,
+            ticketNumber: String(values['field-0'] || '').trim() || null,
+            irisCaseId: normalizeCaseIdValue(values['field-2']),
+            historyId: id,
+            payload: {
+              values,
+              repeatOptions: rep,
+              forceManualCaseId: Boolean(rawItem.forceManualCaseId),
+              ollamaBaseUrl,
+              callbackUrl: rawItem.callbackUrl || payload.callbackUrl || null,
+              autoNumber: rawItem.autoNumber !== false && payload.autoNumber !== false,
+              autoResume: rawItem.autoResume !== false && payload.autoResume !== false,
+              rewriteHost: rawItem.rewriteHost !== false && payload.rewriteHost !== false,
+              timeoutMin: rawItem.timeoutMin || payload.timeoutMin || 30,
+              forceLegacyCharlie: Boolean(rawItem.forceLegacyCharlie || payload.forceLegacyCharlie),
+            },
+            createdByUserId: actorId,
+            createdByName: actorName,
+            createdAt: now,
+            updatedAt: now,
+          });
+
+          queueJobs.push(job);
+          saveQueueJob(job);
+          created.push(sanitizeQueueJobPublic(job));
+        }
+
+        return {
+          ok: true,
+          jobs: created,
+          counts: queueCounts(),
+        };
+      });
+    },
+
+    updateQueueJob(id, patch = {}) {
+      return withLock(() => {
+        const idx = queueJobs.findIndex((x) => x.id === String(id));
+        if (idx === -1) return null;
+        const prev = queueJobs[idx];
+        const next = normalizeQueueJobItem({
+          ...prev,
+          ...patch,
+          id: prev.id,
+          updatedAt: new Date().toISOString(),
+        });
+        queueJobs[idx] = next;
+        saveQueueJob(next);
+        return sanitizeQueueJobPublic(next);
+      });
+    },
+
+    cancelQueueJob(id) {
+      return withLock(() => {
+        const idx = queueJobs.findIndex((x) => x.id === String(id));
+        if (idx === -1) return null;
+        const job = queueJobs[idx];
+        if (job.status === 'queued' || job.status === 'running') {
+          job.status = 'cancelled';
+          job.finishedAt = new Date().toISOString();
+          job.updatedAt = job.finishedAt;
+          job.errorInfo = { message: 'Dibatalkan oleh pengguna', hint: '', detail: '' };
+          saveQueueJob(job);
+        }
+        return { ok: true, job: sanitizeQueueJobPublic(job), counts: queueCounts() };
+      });
+    },
+
+    retryQueueJob(id) {
+      return withLock(() => {
+        const idx = queueJobs.findIndex((x) => x.id === String(id));
+        if (idx === -1) return null;
+        const job = queueJobs[idx];
+        const rawAlert = String(job.payload?.values?.['field-3'] || '').trim();
+        if (!rawAlert) {
+          throw Object.assign(new Error('Raw alert tidak lagi ada di antrean (gunakan Salin Log dari Riwayat)'), { status: 400 });
+        }
+        job.status = 'queued';
+        job.dismissedFromQueue = false;
+        job.errorInfo = null;
+        job.result = null;
+        job.finishedAt = null;
+        job.updatedAt = new Date().toISOString();
+        saveQueueJob(job);
+        return { ok: true, job: sanitizeQueueJobPublic(job), counts: queueCounts() };
+      });
+    },
+
+    deleteQueueJob(id) {
+      return withLock(() => {
+        const before = queueJobs.length;
+        const target = queueJobs.find((x) => x.id === String(id));
+        if (!target) return null;
+        queueJobs = queueJobs.filter((x) => x.id !== String(id));
+        if (queueJobs.length !== before) {
+          saveQueueJob(null, String(id), null);
+        }
+        return { ok: true, counts: queueCounts() };
+      });
+    },
+
+    purgeQueueJobs({ workspace = 'all', confirmPhrase = '' } = {}) {
+      if (String(confirmPhrase || '').trim() !== 'PURGE ANTRIAN') {
+        throw Object.assign(new Error('Frasa konfirmasi harus persis "PURGE ANTRIAN"'), { status: 400 });
+      }
+      return withLock(() => {
+        const wsRaw = String(workspace || 'all').trim().toLowerCase();
+        const wsFilter = wsRaw === 'all' ? null : normalizeWorkspace(wsRaw, 'asoc');
+        const removed = [];
+        const kept = [];
+        for (const j of queueJobs) {
+          if (!wsFilter || j.workspace === wsFilter) removed.push(j);
+          else kept.push(j);
+        }
+        queueJobs = kept;
+        if (!wsFilter) {
+          saveQueueJob(null, null, 'all');
+        } else {
+          saveQueueJob(null, null, wsFilter);
+        }
+        return {
+          ok: true,
+          purgedCount: removed.length,
+          removedIds: removed.map((j) => j.id),
+          counts: queueCounts(),
         };
       });
     },
@@ -2102,7 +2563,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       return null;
     },
 
-    listApprovals(filters = {}, actorUser = null) {
+    listApprovals(filters = {}, actorUser = null, extraOpts = {}) {
       refreshExpiredApprovals();
       const limit = Math.min(Math.max(Number(filters.limit) || 200, 1), MAX_APPROVALS);
       const wsRaw = String(filters.workspace || 'all').trim().toLowerCase();
@@ -2111,16 +2572,33 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       const statusFilter = statusRaw === 'all' ? null : statusRaw;
       const tenant = String(filters.tenant || '').trim().toLowerCase();
       const severity = String(filters.severity || '').trim().toUpperCase();
+      const classFilter = String(filters.classification || '').trim().toLowerCase();
       const createdByRaw = String(filters.createdBy || filters.creator || '').trim();
       const createdByLower = createdByRaw.toLowerCase();
       const currentAnalyst = String(filters.currentAnalyst || '').trim();
       const sortRaw = String(filters.sort || 'newest').trim().toLowerCase();
-      const sortMode = new Set(['newest', 'oldest', 'case_desc', 'case_asc']).has(sortRaw) ? sortRaw : 'newest';
+      const sortMode = new Set(['newest', 'oldest', 'case_desc', 'case_asc', 'sev_desc', 'sev_asc']).has(sortRaw) ? sortRaw : 'newest';
       const q = String(filters.q || '').trim().toLowerCase();
+      const resolveAvatar = typeof extraOpts?.resolveAvatar === 'function' ? extraOpts.resolveAvatar : null;
 
       const enriched = approvals.map((item) => {
         const resolved = this.resolveApprovalCreator(item);
-        return resolved ? { ...item, ...resolved } : item;
+        const base = resolved ? { ...item, ...resolved } : { ...item };
+        if (resolveAvatar) {
+          base.createdByAvatarUrl = resolveAvatar({
+            userId: base.createdByUserId,
+            username: base.createdByUsername,
+            name: base.createdByName,
+          }) || null;
+          if (base.decidedBy || base.decidedByUserId) {
+            base.decidedByAvatarUrl = resolveAvatar({
+              userId: base.decidedByUserId,
+              username: base.decidedByUsername,
+              name: base.decidedBy,
+            }) || null;
+          }
+        }
+        return base;
       });
 
       const selfIdentity = actorUser
@@ -2167,6 +2645,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             userId: item.createdByUserId || null,
             username: item.createdByUsername || null,
             name: item.createdByName || item.createdByUsername || item.createdByUserId || cKey,
+            avatarUrl: item.createdByAvatarUrl || null,
             pendingCount: 0,
             totalCount: 0,
           };
@@ -2198,6 +2677,16 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         }
         if (tenant && String(item.tenant || '').toLowerCase() !== tenant) return false;
         if (severity && String(item.severity || '').toUpperCase() !== severity) return false;
+        if (classFilter) {
+          const itemCls = String(item.classification || '').trim().toLowerCase();
+          if (classFilter === 'tp' || classFilter === 'true positive') {
+            if (!itemCls.includes('true positive') && itemCls !== 'tp') return false;
+          } else if (classFilter === 'fp' || classFilter === 'false positive') {
+            if (!itemCls.includes('false positive') && itemCls !== 'fp') return false;
+          } else if (itemCls !== classFilter) {
+            return false;
+          }
+        }
         if (createdByLower) {
           if (createdByLower === 'others' || createdByLower === 'not_me') {
             if (selfIdentity && matchesCreatorIdentity(item, selfIdentity)) return false;
@@ -2269,6 +2758,12 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         }
         if (sortMode === 'case_asc') {
           return compareCaseNum(a, b, false) || compareTime(a, b);
+        }
+        if (sortMode === 'sev_desc') {
+          return (severityRank(b.severity) - severityRank(a.severity)) || compareTime(b, a);
+        }
+        if (sortMode === 'sev_asc') {
+          return (severityRank(a.severity) - severityRank(b.severity)) || compareTime(a, b);
         }
         return compareTime(b, a) || compareCaseNum(a, b, true);
       });
@@ -2520,6 +3015,10 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         cancelledSuperseded = cancelResults.filter((r) => r.status === 'fulfilled' && r.value?.ok).length;
       }
 
+      if (queueNotifier && prep.approval?.jobId) {
+        setImmediate(() => { try { queueNotifier(prep.approval.jobId); } catch {} });
+      }
+
       return {
         ok: true,
         approval: prep.approval,
@@ -2750,6 +3249,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         Reason: reason || '',
         decidedBy: decidedBy || '',
         decidedAt,
+        classification: rec.classification || '',
         workspace: rec.workspace,
         caseId: rec.irisCaseId || null,
         ticketNumber: rec.ticketNumber || null,
@@ -3063,6 +3563,129 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         cancelledExecutions,
         counts: prep.counts,
         rejectionCounts: prep.rejectionCounts,
+      };
+    },
+
+    async purgeApprovals({ workspace = 'all', status = 'all', confirmPhrase = '' } = {}) {
+      if (String(confirmPhrase || '').trim() !== 'PURGE APPROVAL') {
+        throw Object.assign(new Error('Frasa konfirmasi harus persis "PURGE APPROVAL"'), { status: 400 });
+      }
+      return this.clearApprovals({ workspace, status });
+    },
+
+    async updateApprovalClassification(id, payload = {}, actorUser = null) {
+      const nextClass = normalizeClassificationValue(payload.classification ?? payload.value);
+      if (!nextClass) {
+        throw Object.assign(
+          new Error('Klasifikasi harus salah satu dari: True Positive, True Positive with impact, True Positive without impact, atau False Positive'),
+          { status: 400 },
+        );
+      }
+
+      const actorName = (actorUser ? (actorUser.displayName || actorUser.username) : null)
+        || String(payload.updatedBy || '').trim().slice(0, 120)
+        || null;
+      const nowIso = new Date().toISOString();
+
+      const updatedSnap = await withLock(() => {
+        refreshExpiredApprovals();
+        const target = approvals.find((x) => x.id === id);
+        if (!target) throw Object.assign(new Error('Approval tidak ditemukan'), { status: 404 });
+
+        target.classification = nextClass;
+        if (target.markdown) {
+          target.markdown = rewriteMarkdownClassification(target.markdown, nextClass);
+          target.summary = extractSummaryFromMarkdown(target.markdown) || target.summary;
+        }
+        target.classificationUpdatedBy = actorName;
+        target.classificationUpdatedAt = nowIso;
+        target.updatedAt = nowIso;
+        saveApprovals(target);
+
+        const hist = (target.jobId && history.find((h) => h.id === target.jobId))
+          || (target.irisCaseId && history.find((h) => h.workspace === target.workspace && h.irisCaseId === target.irisCaseId))
+          || null;
+        if (hist) {
+          hist.classification = nextClass;
+          if (hist.markdown) hist.markdown = rewriteMarkdownClassification(hist.markdown, nextClass);
+          hist.updatedAt = nowIso;
+          saveHistory(hist);
+        }
+
+        return {
+          approval: { ...target },
+          eff: getWorkspaceSettings(),
+        };
+      });
+
+      const rec = updatedSnap.approval;
+      const numericCaseId = rec.irisCaseId ? String(rec.irisCaseId).replace(/^#+/, '').trim() : '';
+      let irisSynced = false;
+      let irisHttpStatus = null;
+      let irisSyncError = null;
+
+      if (/^\d+$/.test(numericCaseId)) {
+        const eff = updatedSnap.eff;
+        const asocSet = eff.workspaces?.asoc || {};
+        const webhookUrl = eff.irisClassificationWebhookUrl
+          || ((asocSet.webhookBaseUrl || asocSet.baseUrl || '').replace(/\/+$/, '') + '/webhook/' + (envCfg.irisClassificationWebhookPath || 'diptera-iris-classification'));
+        const statusId = classificationToIrisStatusId(nextClass);
+        const secret = String(envCfg.approvalSecret || '').trim();
+        const headers = { 'Content-Type': 'application/json' };
+        if (secret) headers['X-Diptera-Secret'] = secret;
+
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), Math.min(envCfg.approvalResumeTimeoutMs || 15000, 15000));
+          try {
+            const resp = await fetch(webhookUrl, {
+              method: 'POST',
+              headers,
+              body: JSON.stringify({
+                caseId: Number(numericCaseId),
+                irisCaseId: rec.irisCaseId,
+                classification: nextClass,
+                statusId,
+                updatedBy: actorName || '',
+                workspace: rec.workspace,
+                approvalId: rec.id,
+              }),
+              signal: ctrl.signal,
+            });
+            irisHttpStatus = resp.status;
+            if (resp.ok) {
+              irisSynced = true;
+            } else {
+              const txt = await resp.text().catch(() => '');
+              irisSyncError = `Webhook IRIS membalas HTTP ${resp.status}${txt ? ': ' + txt.slice(0, 200) : ''}`;
+            }
+          } finally {
+            clearTimeout(timer);
+          }
+        } catch (err) {
+          irisSyncError = err?.message || 'Gagal menghubungi webhook n8n klasifikasi IRIS';
+        }
+
+        await withLock(() => {
+          const t = approvals.find((x) => x.id === id);
+          if (t) {
+            t.irisSyncStatus = irisSynced ? 'synced' : 'error';
+            t.irisSyncError = irisSyncError;
+            t.irisSyncedAt = irisSynced ? new Date().toISOString() : (t.irisSyncedAt || null);
+            saveApprovals(t);
+          }
+        });
+      }
+
+      const finalApproval = approvals.find((x) => x.id === id) || rec;
+      return {
+        ok: true,
+        approval: finalApproval,
+        classification: nextClass,
+        irisSynced,
+        irisHttpStatus,
+        irisSyncError,
+        counts: approvalCounts(),
       };
     },
 
@@ -3387,6 +4010,8 @@ function configScript(store, env = process.env) {
     defaultWorkspace: cfg.defaultWorkspace,
     publicUrl: (eff ? eff.publicUrl : cfg.publicUrl) || undefined,
     approvalRewriteMode: eff ? eff.approvalRewriteMode : cfg.approvalRewriteResumeHost,
+    gpuUrls: eff?.gpuUrls || cfg.gpuUrls,
+    irisClassificationWebhookUrl: eff?.irisClassificationWebhookUrl || undefined,
     settingsUpdatedAt: eff?.updatedAt || undefined,
     authEnabled: cfg.authEnabled,
     workspaces: {
@@ -3459,13 +4084,21 @@ function createServer(options = {}) {
   const authStore = envCfg.authEnabled
     ? (options.authStore || auth.createAuthStore({ pgBackend, env }))
     : null;
+  const queueWorker = options.queueWorker || createQueueWorker({ store, extract });
+  if (typeof store.setQueueNotifier === 'function') {
+    store.setQueueNotifier((jobId) => queueWorker.onJobCallback(jobId));
+  }
 
   let seedInfo = { seeded: false, username: null, usingDefaultPassword: false };
   const ready = (async () => {
     if (store.ready) await store.ready;
     if (authStore) {
       seedInfo = await authStore.ensureDefaultAdmin();
+      if (typeof authStore.refreshAvatarIndex === 'function') {
+        await authStore.refreshAvatarIndex().catch(() => {});
+      }
     }
+    queueWorker.kick();
     return { seedInfo };
   })();
 
@@ -3600,6 +4233,43 @@ function createServer(options = {}) {
             currentToken,
           });
           return sendJson(res, method, 200, result);
+        }
+
+        if (pathname === '/api/auth/avatar') {
+          if (!curEnvCfg.authEnabled || !authStore || !reqUser) {
+            return sendJson(res, method, 400, { error: 'Foto profil membutuhkan autentikasi aktif' });
+          }
+          if (method === 'POST') {
+            const body = await readJsonBody(req);
+            const { buffer, mime } = auth.parseAvatarUploadPayload(body);
+            const user = await authStore.setUserAvatar(reqUser.id, buffer, mime);
+            return sendJson(res, method, 200, { ok: true, user });
+          }
+          if (method === 'DELETE') {
+            const user = await authStore.clearUserAvatar(reqUser.id);
+            return sendJson(res, method, 200, { ok: true, user });
+          }
+          return sendJson(res, method, 405, { error: 'Method tidak diizinkan' });
+        }
+
+        const avatarMatch = pathname.match(/^\/api\/users\/([^/]+)\/avatar$/);
+        if (avatarMatch && (method === 'GET' || method === 'HEAD')) {
+          if (!curEnvCfg.authEnabled || !authStore) {
+            return send(res, method, 404, 'text/plain; charset=utf-8', 'Not found\n');
+          }
+          const av = await authStore.getUserAvatar(avatarMatch[1]);
+          if (!av || !av.data) {
+            return send(res, method, 404, 'text/plain; charset=utf-8', 'Avatar tidak ditemukan\n');
+          }
+          const etag = '"' + crypto.createHash('sha1').update(av.data).digest('hex').slice(0, 16) + '"';
+          if (req.headers['if-none-match'] === etag) {
+            res.writeHead(304, { ETag: etag, 'Cache-Control': 'private, max-age=3600' });
+            return res.end();
+          }
+          return send(res, method, 200, av.mime, av.data, {
+            ETag: etag,
+            'Cache-Control': 'private, max-age=3600',
+          });
         }
 
         // User Management (Admin Only)
@@ -3758,6 +4428,56 @@ function createServer(options = {}) {
             return sendJson(res, method, 200, { ok: true });
           }
         }
+        if (method === 'GET' && pathname === '/api/queue') {
+          const data = store.listQueueJobs({
+            workspace: urlObj.searchParams.get('workspace') || 'all',
+            includeDismissed: urlObj.searchParams.get('includeDismissed') === '1',
+          });
+          return sendJson(res, method, 200, data);
+        }
+        if (method === 'POST' && pathname === '/api/queue/enqueue') {
+          const body = await readJsonBody(req, MAX_LOG_BODY_BYTES);
+          const result = await store.enqueueQueueJobs(body, reqUser);
+          queueWorker.kick();
+          return sendJson(res, method, 201, result);
+        }
+        if (method === 'POST' && pathname === '/api/queue/purge') {
+          const body = await readJsonBody(req);
+          const ws = body.workspace || urlObj.searchParams.get('workspace') || 'all';
+          if (String(body.confirmPhrase || '').trim() !== 'PURGE ANTRIAN') {
+            return sendJson(res, method, 400, { error: 'Frasa konfirmasi harus persis "PURGE ANTRIAN"' });
+          }
+          const aborted = queueWorker.cancelWorkspace(ws);
+          const result = await store.purgeQueueJobs({
+            workspace: ws,
+            confirmPhrase: body.confirmPhrase,
+          });
+          return sendJson(res, method, 200, { ...result, aborted });
+        }
+        if (pathname.startsWith('/api/queue/')) {
+          const rest = pathname.slice('/api/queue/'.length);
+          const parts = rest.split('/').filter(Boolean);
+          if (parts.length === 2 && parts[1] === 'cancel' && method === 'POST') {
+            queueWorker.cancelJob(parts[0]);
+            const result = await store.cancelQueueJob(parts[0]);
+            if (!result) return sendJson(res, method, 404, { error: 'Job antrean tidak ditemukan' });
+            return sendJson(res, method, 200, result);
+          }
+          if (parts.length === 2 && parts[1] === 'retry' && method === 'POST') {
+            const result = await store.retryQueueJob(parts[0]);
+            if (!result) return sendJson(res, method, 404, { error: 'Job antrean tidak ditemukan' });
+            queueWorker.kick();
+            return sendJson(res, method, 200, result);
+          }
+          if (parts.length === 1 && method === 'DELETE') {
+            queueWorker.cancelJob(parts[0]);
+            const result = await store.deleteQueueJob(parts[0]);
+            if (!result) return sendJson(res, method, 404, { error: 'Job antrean tidak ditemukan' });
+            return sendJson(res, method, 200, result);
+          }
+          return sendJson(res, method, 400, { error: 'Endpoint antrean tidak valid' });
+        }
+
         if (method === 'GET' && pathname === '/api/approvals') {
           const data = store.listApprovals(
             {
@@ -3765,6 +4485,7 @@ function createServer(options = {}) {
               status: urlObj.searchParams.get('status') || 'all',
               tenant: urlObj.searchParams.get('tenant'),
               severity: urlObj.searchParams.get('severity'),
+              classification: urlObj.searchParams.get('classification'),
               createdBy: urlObj.searchParams.get('createdBy'),
               creator: urlObj.searchParams.get('creator'),
               currentAnalyst: urlObj.searchParams.get('currentAnalyst'),
@@ -3773,8 +4494,18 @@ function createServer(options = {}) {
               limit: urlObj.searchParams.get('limit'),
             },
             reqUser,
+            { resolveAvatar: authStore?.resolveAvatarUrl },
           );
           return sendJson(res, method, 200, data);
+        }
+        if (method === 'POST' && pathname === '/api/approvals/purge') {
+          const body = await readJsonBody(req);
+          const result = await store.purgeApprovals({
+            workspace: body.workspace || urlObj.searchParams.get('workspace') || 'all',
+            status: body.status || urlObj.searchParams.get('status') || 'all',
+            confirmPhrase: body.confirmPhrase,
+          });
+          return sendJson(res, method, 200, result);
         }
         if (method === 'DELETE' && pathname === '/api/approvals') {
           const result = await store.clearApprovals({
@@ -3789,6 +4520,11 @@ function createServer(options = {}) {
           if (parts.length === 2 && parts[1] === 'decide' && method === 'POST') {
             const body = await readJsonBody(req);
             const result = await store.decideApproval(parts[0], body, reqUser);
+            return sendJson(res, method, 200, result);
+          }
+          if (parts.length === 2 && parts[1] === 'classification' && method === 'POST') {
+            const body = await readJsonBody(req);
+            const result = await store.updateApprovalClassification(parts[0], body, reqUser);
             return sendJson(res, method, 200, result);
           }
           if (parts.length === 1) {
@@ -3894,7 +4630,11 @@ function createServer(options = {}) {
   server.ready = ready;
   server.store = store;
   server.authStore = authStore;
+  server.queueWorker = queueWorker;
   server.on('close', () => {
+    if (queueWorker && typeof queueWorker.close === 'function') {
+      queueWorker.close();
+    }
     if (!options.store && store && typeof store.close === 'function') {
       store.close().catch(() => {});
     }

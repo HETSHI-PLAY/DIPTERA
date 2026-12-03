@@ -165,17 +165,65 @@ function validateRole(raw) {
   return r;
 }
 
+const ALLOWED_AVATAR_MIMES = new Set(['image/png', 'image/jpeg', 'image/webp']);
+const MAX_AVATAR_BYTES = 256 * 1024; // 256 KB
+
 function sanitizeUser(row) {
   if (!row) return null;
+  const rawAvAt = row.avatar_updated_at ?? row.avatarUpdatedAt ?? null;
+  const avatarUpdatedAt = rawAvAt instanceof Date
+    ? rawAvAt.toISOString()
+    : (rawAvAt ? String(rawAvAt) : null);
+  const avMs = avatarUpdatedAt ? Date.parse(avatarUpdatedAt) : NaN;
+  const avVer = Number.isFinite(avMs) ? String(avMs) : (avatarUpdatedAt || '');
   return {
     id: row.id,
     username: row.username,
     displayName: row.display_name ?? row.displayName ?? row.username,
     role: row.role === 'admin' ? 'admin' : 'analyst',
     isActive: row.is_active !== undefined ? Boolean(row.is_active) : Boolean(row.isActive ?? true),
+    avatarUrl: avVer ? `/api/users/${encodeURIComponent(row.id)}/avatar?v=${encodeURIComponent(avVer)}` : null,
+    avatarUpdatedAt,
     createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : (row.created_at || row.createdAt || null),
     updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : (row.updated_at || row.updatedAt || null),
   };
+}
+
+function sniffAvatarMime(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 12) return null;
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4e && buf[3] === 0x47 && buf[4] === 0x0d && buf[5] === 0x0a && buf[6] === 0x1a && buf[7] === 0x0a) {
+    return 'image/png';
+  }
+  if (buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return 'image/jpeg';
+  }
+  if (buf.subarray(0, 4).toString('ascii') === 'RIFF' && buf.subarray(8, 12).toString('ascii') === 'WEBP') {
+    return 'image/webp';
+  }
+  return null;
+}
+
+function parseAvatarUploadPayload(payload = {}) {
+  const rawDataUrl = String(payload.dataUrl || payload.image || payload.avatar || '').trim();
+  const match = rawDataUrl.match(/^data:([^;]+);base64,([A-Za-z0-9+/=\r\n]+)$/);
+  if (!match) {
+    throw Object.assign(new Error('Format gambar harus Data URL base64 PNG, JPEG, atau WebP'), { status: 400 });
+  }
+  const declaredMime = match[1].trim().toLowerCase();
+  const normalizedDeclared = declaredMime === 'image/jpg' ? 'image/jpeg' : declaredMime;
+  if (!ALLOWED_AVATAR_MIMES.has(normalizedDeclared)) {
+    throw Object.assign(new Error('Format foto profil hanya mendukung PNG, JPEG, atau WebP'), { status: 400 });
+  }
+  const b64Clean = match[2].replace(/[\r\n\s]+/g, '');
+  const buf = Buffer.from(b64Clean, 'base64');
+  if (!buf.length || buf.length > MAX_AVATAR_BYTES) {
+    throw Object.assign(new Error(`Ukuran foto profil maksimal ${Math.round(MAX_AVATAR_BYTES / 1024)} KB`), { status: 400 });
+  }
+  const sniffed = sniffAvatarMime(buf);
+  if (!sniffed || !ALLOWED_AVATAR_MIMES.has(sniffed)) {
+    throw Object.assign(new Error('Isi berkas bukan gambar PNG, JPEG, atau WebP yang valid'), { status: 400 });
+  }
+  return { buffer: buf, mime: sniffed };
 }
 
 function createAuthStore(options = {}) {
@@ -188,6 +236,24 @@ function createAuthStore(options = {}) {
   const memUsers = new Map(); // id -> user row
   const memSessions = new Map(); // tokenHash -> session row
   const failedAttempts = new Map(); // key -> { count, resetAt }
+  const avatarIndex = { byId: new Map(), byUsername: new Map(), byName: new Map(), loadedAt: 0 };
+
+  function syncAvatarIndexFromRow(row) {
+    if (!row || !row.id) return;
+    const u = sanitizeUser(row);
+    const idKey = String(row.id);
+    const unameKey = row.username ? String(row.username).trim().toLowerCase() : '';
+    const dnameKey = (row.display_name ?? row.displayName) ? String(row.display_name ?? row.displayName).trim().toLowerCase() : '';
+    if (u && u.avatarUrl) {
+      avatarIndex.byId.set(idKey, u.avatarUrl);
+      if (unameKey) avatarIndex.byUsername.set(unameKey, u.avatarUrl);
+      if (dnameKey) avatarIndex.byName.set(dnameKey, u.avatarUrl);
+    } else {
+      avatarIndex.byId.delete(idKey);
+      if (unameKey) avatarIndex.byUsername.delete(unameKey);
+      if (dnameKey) avatarIndex.byName.delete(dnameKey);
+    }
+  }
 
   function rateLimitKey(clientIp, username) {
     return `${String(clientIp || 'unknown')}|${String(username || '').trim().toLowerCase()}`;
@@ -237,15 +303,20 @@ function createAuthStore(options = {}) {
     if (!target) return null;
     if (pgBackend) {
       const res = await pgBackend.query(
-        `SELECT id, username, display_name, role, password_hash, is_active, created_at, updated_at
+        `SELECT id, username, display_name, role, password_hash, is_active, avatar_updated_at, created_at, updated_at
          FROM users WHERE LOWER(username) = LOWER($1) LIMIT 1`,
         [target],
       );
-      return res.rows?.[0] || null;
+      const row = res.rows?.[0] || null;
+      if (row) syncAvatarIndexFromRow(row);
+      return row;
     }
     const lower = target.toLowerCase();
     for (const u of memUsers.values()) {
-      if (u.username.toLowerCase() === lower) return u;
+      if (u.username.toLowerCase() === lower) {
+        syncAvatarIndexFromRow(u);
+        return u;
+      }
     }
     return null;
   }
@@ -254,13 +325,17 @@ function createAuthStore(options = {}) {
     if (!id) return null;
     if (pgBackend) {
       const res = await pgBackend.query(
-        `SELECT id, username, display_name, role, password_hash, is_active, created_at, updated_at
+        `SELECT id, username, display_name, role, password_hash, is_active, avatar_updated_at, created_at, updated_at
          FROM users WHERE id = $1 LIMIT 1`,
         [id],
       );
-      return res.rows?.[0] || null;
+      const row = res.rows?.[0] || null;
+      if (row) syncAvatarIndexFromRow(row);
+      return row;
     }
-    return memUsers.get(id) || null;
+    const u = memUsers.get(id) || null;
+    if (u) syncAvatarIndexFromRow(u);
+    return u;
   }
 
   async function countOtherActiveAdmins(excludeId) {
@@ -407,7 +482,7 @@ function createAuthStore(options = {}) {
 
     if (pgBackend) {
       const res = await pgBackend.query(
-        `SELECT u.id, u.username, u.display_name, u.role, u.is_active, u.created_at, u.updated_at, s.expires_at
+        `SELECT u.id, u.username, u.display_name, u.role, u.is_active, u.avatar_updated_at, u.created_at, u.updated_at, s.expires_at
          FROM sessions s
          JOIN users u ON u.id = s.user_id
          WHERE s.token_hash = $1 AND s.expires_at > NOW() AND u.is_active = TRUE
@@ -416,6 +491,7 @@ function createAuthStore(options = {}) {
       );
       const row = res.rows?.[0];
       if (!row) return null;
+      syncAvatarIndexFromRow(row);
       return sanitizeUser(row);
     }
 
@@ -427,6 +503,7 @@ function createAuthStore(options = {}) {
     }
     const user = memUsers.get(sess.user_id);
     if (!user || !user.is_active) return null;
+    syncAvatarIndexFromRow(user);
     return sanitizeUser(user);
   }
 
@@ -486,11 +563,14 @@ function createAuthStore(options = {}) {
   async function listUsers() {
     if (pgBackend) {
       const res = await pgBackend.query(
-        `SELECT id, username, display_name, role, is_active, created_at, updated_at
+        `SELECT id, username, display_name, role, is_active, avatar_updated_at, created_at, updated_at
          FROM users
          ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC`,
       );
-      return (res.rows || []).map(sanitizeUser);
+      const rows = res.rows || [];
+      for (const r of rows) syncAvatarIndexFromRow(r);
+      avatarIndex.loadedAt = Date.now();
+      return rows.map(sanitizeUser);
     }
     return Array.from(memUsers.values())
       .slice()
@@ -500,7 +580,10 @@ function createAuthStore(options = {}) {
         if (ra !== rb) return ra - rb;
         return String(a.created_at).localeCompare(String(b.created_at));
       })
-      .map(sanitizeUser);
+      .map((u) => {
+        syncAvatarIndexFromRow(u);
+        return sanitizeUser(u);
+      });
   }
 
   async function createUser({ username, displayName, password, role }) {
@@ -568,7 +651,7 @@ function createAuthStore(options = {}) {
         `UPDATE users
          SET display_name = $1, role = $2, is_active = $3, password_hash = $4, updated_at = $5::timestamptz
          WHERE id = $6
-         RETURNING id, username, display_name, role, is_active, created_at, updated_at`,
+         RETURNING id, username, display_name, role, is_active, avatar_updated_at, created_at, updated_at`,
         [nextDisplayName, nextRole, nextIsActive, nextPasswordHash, now, targetId],
       );
       updatedRow = res.rows[0];
@@ -611,7 +694,126 @@ function createAuthStore(options = {}) {
     } else {
       memUsers.delete(targetId);
     }
+    avatarIndex.byId.delete(String(targetId));
     return { ok: true };
+  }
+
+  async function setUserAvatar(userId, buffer, mime) {
+    const target = await findUserById(userId);
+    if (!target || !target.is_active) {
+      throw Object.assign(new Error('User tidak ditemukan'), { status: 404 });
+    }
+    if (!ALLOWED_AVATAR_MIMES.has(mime) || !Buffer.isBuffer(buffer) || !buffer.length || buffer.length > MAX_AVATAR_BYTES) {
+      throw Object.assign(new Error('Foto profil tidak valid atau terlalu besar (maks 256 KB)'), { status: 400 });
+    }
+    const now = new Date().toISOString();
+    let updatedRow;
+    if (pgBackend) {
+      const res = await pgBackend.query(
+        `UPDATE users
+         SET avatar_data = $1, avatar_mime = $2, avatar_updated_at = $3::timestamptz, updated_at = $3::timestamptz
+         WHERE id = $4
+         RETURNING id, username, display_name, role, is_active, avatar_updated_at, created_at, updated_at`,
+        [buffer, mime, now, userId],
+      );
+      updatedRow = res.rows?.[0];
+    } else {
+      target.avatar_data = buffer;
+      target.avatar_mime = mime;
+      target.avatar_updated_at = now;
+      target.updated_at = now;
+      updatedRow = target;
+    }
+    syncAvatarIndexFromRow(updatedRow);
+    return sanitizeUser(updatedRow);
+  }
+
+  async function clearUserAvatar(userId) {
+    const target = await findUserById(userId);
+    if (!target || !target.is_active) {
+      throw Object.assign(new Error('User tidak ditemukan'), { status: 404 });
+    }
+    const now = new Date().toISOString();
+    let updatedRow;
+    if (pgBackend) {
+      const res = await pgBackend.query(
+        `UPDATE users
+         SET avatar_data = NULL, avatar_mime = NULL, avatar_updated_at = NULL, updated_at = $1::timestamptz
+         WHERE id = $2
+         RETURNING id, username, display_name, role, is_active, avatar_updated_at, created_at, updated_at`,
+        [now, userId],
+      );
+      updatedRow = res.rows?.[0];
+    } else {
+      target.avatar_data = null;
+      target.avatar_mime = null;
+      target.avatar_updated_at = null;
+      target.updated_at = now;
+      updatedRow = target;
+    }
+    syncAvatarIndexFromRow(updatedRow);
+    return sanitizeUser(updatedRow);
+  }
+
+  async function getUserAvatar(userId) {
+    if (!userId) return null;
+    if (pgBackend) {
+      const res = await pgBackend.query(
+        `SELECT avatar_data, avatar_mime, avatar_updated_at
+         FROM users WHERE id = $1 LIMIT 1`,
+        [userId],
+      );
+      const row = res.rows?.[0];
+      if (!row || !row.avatar_data || !row.avatar_mime) return null;
+      return {
+        data: Buffer.isBuffer(row.avatar_data) ? row.avatar_data : Buffer.from(row.avatar_data),
+        mime: String(row.avatar_mime),
+        updatedAt: row.avatar_updated_at instanceof Date ? row.avatar_updated_at.toISOString() : String(row.avatar_updated_at || ''),
+      };
+    }
+    const u = memUsers.get(userId);
+    if (!u || !u.avatar_data || !u.avatar_mime) return null;
+    return {
+      data: u.avatar_data,
+      mime: u.avatar_mime,
+      updatedAt: String(u.avatar_updated_at || ''),
+    };
+  }
+
+  async function refreshAvatarIndex() {
+    if (pgBackend) {
+      const res = await pgBackend.query(
+        `SELECT id, username, display_name, avatar_updated_at
+         FROM users WHERE avatar_updated_at IS NOT NULL`,
+      );
+      avatarIndex.byId.clear();
+      avatarIndex.byUsername.clear();
+      avatarIndex.byName.clear();
+      for (const r of res.rows || []) syncAvatarIndexFromRow(r);
+      avatarIndex.loadedAt = Date.now();
+    } else {
+      avatarIndex.byId.clear();
+      avatarIndex.byUsername.clear();
+      avatarIndex.byName.clear();
+      for (const u of memUsers.values()) syncAvatarIndexFromRow(u);
+      avatarIndex.loadedAt = Date.now();
+    }
+  }
+
+  function resolveAvatarUrl({ userId, username, name } = {}) {
+    if (userId && avatarIndex.byId.has(String(userId))) {
+      return avatarIndex.byId.get(String(userId));
+    }
+    if (username && avatarIndex.byUsername.has(String(username).trim().toLowerCase())) {
+      return avatarIndex.byUsername.get(String(username).trim().toLowerCase());
+    }
+    if (name && avatarIndex.byName.has(String(name).trim().toLowerCase())) {
+      return avatarIndex.byName.get(String(name).trim().toLowerCase());
+    }
+    if (name && avatarIndex.byUsername.has(String(name).trim().toLowerCase())) {
+      return avatarIndex.byUsername.get(String(name).trim().toLowerCase());
+    }
+    return null;
   }
 
   return {
@@ -624,11 +826,18 @@ function createAuthStore(options = {}) {
     createUser,
     updateUser,
     deleteUser,
+    setUserAvatar,
+    clearUserAvatar,
+    getUserAvatar,
+    refreshAvatarIndex,
+    resolveAvatarUrl,
   };
 }
 
 module.exports = {
   SESSION_COOKIE_NAME,
+  ALLOWED_AVATAR_MIMES,
+  MAX_AVATAR_BYTES,
   hashPassword,
   verifyPassword,
   isValidPasswordHash,
@@ -644,6 +853,8 @@ module.exports = {
   validateDisplayName,
   validateRole,
   sanitizeUser,
+  parseAvatarUploadPayload,
+  sniffAvatarMime,
   createAuthStore,
 };
 
