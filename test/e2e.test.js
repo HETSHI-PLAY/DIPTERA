@@ -122,7 +122,6 @@ const E2E_STATIC_MAP = {
   '/css/styles.css': 'public/css/styles.css',
   '/css/tenants.css': 'public/css/tenants.css',
   '/js/app.js': 'public/js/app.js',
-  '/js/triage-ui.js': 'public/js/triage-ui.js',
   '/js/extract.js': 'src/services/extract.js',
   '/js/numbering.js': 'src/services/numbering.js',
   '/config.js': 'src/config/config.js',

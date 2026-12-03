@@ -17,7 +17,6 @@ const crypto = require('node:crypto');
 const numbering = require('./services/numbering.js');
 const db = require('./config/db.js');
 const auth = require('./middleware/auth.js');
-const { createTriageEngine } = require('./services/triage.js');
 
 const ROOT = path.resolve(__dirname, '..');
 
@@ -67,7 +66,6 @@ const APP_FILES = {
   '/css/styles.css': 'public/css/styles.css',
   '/css/tenants.css': 'public/css/tenants.css',
   '/js/app.js': 'public/js/app.js',
-  '/js/triage-ui.js': 'public/js/triage-ui.js',
   '/js/extract.js': 'src/services/extract.js',
   '/js/markdown.js': 'src/services/markdown.js',
   '/js/numbering.js': 'src/services/numbering.js',
@@ -332,6 +330,7 @@ function parseEnvConfig(env = process.env) {
 
   const asoc = {
     baseUrl: String(env.ASOC_N8N_BASE_URL || env.N8N_BASE_URL || 'http://10.20.100.65:5678').trim().replace(/\/+$/, ''),
+    webhookBaseUrl: String(env.ASOC_WEBHOOK_BASE_URL || env.N8N_WEBHOOK_BASE_URL || '').trim().replace(/\/+$/, ''),
     formPath: String(env.ASOC_FORM_PATH || env.DIPTERA_FORM_PATH || 'alpha-form').trim(),
     irisBaseUrl: String(env.ASOC_IRIS_BASE_URL || env.IRIS_BASE_URL || 'https://10.20.100.66').trim().replace(/\/+$/, ''),
     callbackUrl: String(env.ASOC_CALLBACK_URL || env.DIPTERA_CALLBACK_URL || '').trim(),
@@ -343,9 +342,10 @@ function parseEnvConfig(env = process.env) {
 
   const soc = {
     baseUrl: String(env.SOC_N8N_BASE_URL || 'http://10.20.100.134:5678').trim().replace(/\/+$/, ''),
+    webhookBaseUrl: String(env.SOC_WEBHOOK_BASE_URL || '').trim().replace(/\/+$/, ''),
     formPath: String(env.SOC_FORM_PATH || 'Job-Creator').trim(),
     irisBaseUrl: String(env.SOC_IRIS_BASE_URL || '').trim().replace(/\/+$/, ''),
-    callbackUrl: '',
+    callbackUrl: String(env.SOC_CALLBACK_URL || '').trim(),
     caseIdMode: 'manual',
     initialCaseId: String(env.SOC_INITIAL_CASE_ID || '').trim() || null,
     tenantOptions: socInitMap ? Object.keys(socInitMap).map((t) => String(t).trim()).filter(Boolean) : socTenants,
@@ -415,6 +415,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
   const historyPath = path.join(dataDir, 'history.json');
   const approvalsPath = path.join(dataDir, 'approvals.json');
   const rejectionsPath = path.join(dataDir, 'rejections.json');
+  const settingsPath = path.join(dataDir, 'workspace-settings.json');
   const envCfg = parseEnvConfig(env);
   const pgBackend = storeOpts.pgBackend !== undefined
     ? storeOpts.pgBackend
@@ -551,6 +552,98 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     } catch {
       return [];
     }
+  }
+
+  function loadSavedSettings() {
+    const empty = {
+      publicUrl: undefined,
+      approvalRewriteMode: undefined,
+      workspaces: { asoc: {}, soc: {} },
+      updatedAt: null,
+      updatedBy: null,
+    };
+    try {
+      const raw = fs.readFileSync(settingsPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object') return empty;
+      return {
+        publicUrl: typeof parsed.publicUrl === 'string' ? parsed.publicUrl : undefined,
+        approvalRewriteMode: typeof parsed.approvalRewriteMode === 'string' ? parsed.approvalRewriteMode : undefined,
+        workspaces: {
+          asoc: parsed.workspaces?.asoc && typeof parsed.workspaces.asoc === 'object' ? { ...parsed.workspaces.asoc } : {},
+          soc: parsed.workspaces?.soc && typeof parsed.workspaces.soc === 'object' ? { ...parsed.workspaces.soc } : {},
+        },
+        updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
+        updatedBy: typeof parsed.updatedBy === 'string' ? parsed.updatedBy : null,
+      };
+    } catch {
+      return empty;
+    }
+  }
+
+  let savedSettings = loadSavedSettings();
+
+  function validateOptionalHttpUrl(raw, label, { allowEmpty = true } = {}) {
+    const s = String(raw ?? '').trim();
+    if (!s) {
+      if (allowEmpty) return '';
+      throw Object.assign(new Error(label + ' tidak boleh kosong'), { status: 400 });
+    }
+    if (!parseHttpUrl(s)) {
+      throw Object.assign(new Error(label + ' harus diawali http:// atau https:// yang valid'), { status: 400 });
+    }
+    return s.replace(/\/+$/, '');
+  }
+
+  function getWorkspaceSettings() {
+    const liveEnv = parseEnvConfig(env);
+    const buildWs = (ws) => {
+      const ov = (savedSettings.workspaces && savedSettings.workspaces[ws]) || {};
+      const base = liveEnv.workspaces[ws];
+      return {
+        baseUrl: ov.baseUrl !== undefined ? ov.baseUrl : base.baseUrl,
+        webhookBaseUrl: ov.webhookBaseUrl !== undefined ? ov.webhookBaseUrl : base.webhookBaseUrl,
+        formPath: ov.formPath !== undefined ? ov.formPath : base.formPath,
+        irisBaseUrl: ov.irisBaseUrl !== undefined ? ov.irisBaseUrl : base.irisBaseUrl,
+        callbackUrl: ov.callbackUrl !== undefined ? ov.callbackUrl : base.callbackUrl,
+        caseIdMode: ws === 'asoc'
+          ? ((ov.caseIdMode !== undefined ? ov.caseIdMode : base.caseIdMode) === 'manual' ? 'manual' : 'auto_iris')
+          : 'manual',
+      };
+    };
+    return {
+      publicUrl: savedSettings.publicUrl !== undefined ? savedSettings.publicUrl : liveEnv.publicUrl,
+      approvalRewriteMode: savedSettings.approvalRewriteMode !== undefined
+        ? parseRewriteResumeMode(savedSettings.approvalRewriteMode)
+        : liveEnv.approvalRewriteResumeHost,
+      updatedAt: savedSettings.updatedAt || null,
+      updatedBy: savedSettings.updatedBy || null,
+      workspaces: {
+        asoc: buildWs('asoc'),
+        soc: buildWs('soc'),
+      },
+    };
+  }
+
+  function resolveEffectiveResumeTarget(record, payload = {}) {
+    const eff = getWorkspaceSettings();
+    const recWs = normalizeWorkspace(record.workspace, 'asoc');
+    const wsEff = eff.workspaces[recWs] || {};
+    const hasExplicitWebhookBase = Boolean(wsEff.webhookBaseUrl);
+    const wsBase = wsEff.webhookBaseUrl || wsEff.baseUrl;
+    const effectiveMode = hasExplicitWebhookBase && eff.approvalRewriteMode !== 'false'
+      ? 'always'
+      : eff.approvalRewriteMode;
+    const allWsBases = [
+      wsEff.webhookBaseUrl,
+      wsEff.baseUrl,
+      eff.workspaces.asoc?.webhookBaseUrl,
+      eff.workspaces.asoc?.baseUrl,
+      eff.workspaces.soc?.webhookBaseUrl,
+      eff.workspaces.soc?.baseUrl,
+      payload?.n8nBaseUrl,
+    ].filter(Boolean);
+    return resolveResumeUrl(record.resumeUrl, wsBase, effectiveMode, allWsBases);
   }
 
   let counters = pgBackend
@@ -1147,11 +1240,18 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       const socCounters = JSON.parse(JSON.stringify(counters.soc));
       const asocCount = countHistoryByWs('asoc');
       const socCount = countHistoryByWs('soc');
+      const eff = getWorkspaceSettings();
       return {
         defaultWorkspace: envCfg.defaultWorkspace,
         workspaces: {
-          asoc: { counters: asocCounters, historyCount: asocCount },
-          soc: { counters: socCounters, historyCount: socCount },
+          asoc: { counters: asocCounters, historyCount: asocCount, settings: eff.workspaces.asoc },
+          soc: { counters: socCounters, historyCount: socCount, settings: eff.workspaces.soc },
+        },
+        globalSettings: {
+          publicUrl: eff.publicUrl,
+          approvalRewriteMode: eff.approvalRewriteMode,
+          updatedAt: eff.updatedAt,
+          updatedBy: eff.updatedBy,
         },
         approvals: approvalCounts(),
         rejections: rejectionCounts(),
@@ -1160,6 +1260,84 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         historyCount: asocCount,
         serverTime: new Date().toISOString(),
       };
+    },
+
+    getWorkspaceSettings,
+
+    updateWorkspaceSettings(payload = {}, actorName = null) {
+      return withLock(() => {
+        const next = {
+          publicUrl: savedSettings.publicUrl,
+          approvalRewriteMode: savedSettings.approvalRewriteMode,
+          workspaces: {
+            asoc: { ...(savedSettings.workspaces?.asoc || {}) },
+            soc: { ...(savedSettings.workspaces?.soc || {}) },
+          },
+          updatedAt: savedSettings.updatedAt || null,
+          updatedBy: savedSettings.updatedBy || null,
+        };
+
+        const applyWsPatch = (ws, src) => {
+          if (!src || typeof src !== 'object') return;
+          if (src.resetWorkspace === true) {
+            next.workspaces[ws] = {};
+            return;
+          }
+          const target = next.workspaces[ws];
+          if (src.baseUrl !== undefined) {
+            target.baseUrl = validateOptionalHttpUrl(src.baseUrl, 'n8n Base URL', { allowEmpty: false });
+          }
+          if (src.webhookBaseUrl !== undefined) {
+            target.webhookBaseUrl = validateOptionalHttpUrl(src.webhookBaseUrl, 'n8n Webhook Resume Base URL', { allowEmpty: true });
+          }
+          if (src.formPath !== undefined) {
+            const fp = String(src.formPath ?? '').trim();
+            if (!fp) {
+              throw Object.assign(new Error('Form path tidak boleh kosong'), { status: 400 });
+            }
+            target.formPath = fp;
+          }
+          if (src.irisBaseUrl !== undefined) {
+            target.irisBaseUrl = validateOptionalHttpUrl(src.irisBaseUrl, 'IRIS Base URL', { allowEmpty: true });
+          }
+          if (src.callbackUrl !== undefined) {
+            target.callbackUrl = validateOptionalHttpUrl(src.callbackUrl, 'Diptera Callback URL', { allowEmpty: true });
+          }
+          if (src.caseIdMode !== undefined) {
+            target.caseIdMode = ws === 'asoc'
+              ? (String(src.caseIdMode).trim() === 'manual' ? 'manual' : 'auto_iris')
+              : 'manual';
+          }
+        };
+
+        if (payload.workspace !== undefined) {
+          const singleWs = normalizeWorkspace(payload.workspace, 'asoc');
+          applyWsPatch(singleWs, payload);
+        }
+        if (payload.workspaces && typeof payload.workspaces === 'object') {
+          if (payload.workspaces.asoc) applyWsPatch('asoc', payload.workspaces.asoc);
+          if (payload.workspaces.soc) applyWsPatch('soc', payload.workspaces.soc);
+        }
+        if (payload.publicUrl !== undefined) {
+          next.publicUrl = validateOptionalHttpUrl(payload.publicUrl, 'Diptera Public URL', { allowEmpty: true });
+        }
+        if (payload.approvalRewriteMode !== undefined) {
+          const rawMode = String(payload.approvalRewriteMode ?? '').trim().toLowerCase();
+          if (!['auto', 'port', 'always', 'false'].includes(rawMode)) {
+            throw Object.assign(new Error('Mode penyesuaian webhook harus salah satu dari: auto, port, always, false'), { status: 400 });
+          }
+          next.approvalRewriteMode = rawMode;
+        }
+
+        next.updatedAt = new Date().toISOString();
+        next.updatedBy = String(actorName || payload.updatedBy || '').trim().slice(0, 120) || null;
+        savedSettings = next;
+        atomicWriteJson(settingsPath, savedSettings);
+        return {
+          ok: true,
+          settings: getWorkspaceSettings(),
+        };
+      });
     },
 
     syncCounters(payload = {}) {
@@ -1600,7 +1778,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       });
     },
 
-    listApprovals(filters = {}) {
+    listApprovals(filters = {}, actorUser = null) {
       refreshExpiredApprovals();
       const limit = Math.min(Math.max(Number(filters.limit) || 200, 1), MAX_APPROVALS);
       const wsRaw = String(filters.workspace || 'all').trim().toLowerCase();
@@ -1609,7 +1787,72 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       const statusFilter = statusRaw === 'all' ? null : statusRaw;
       const tenant = String(filters.tenant || '').trim().toLowerCase();
       const severity = String(filters.severity || '').trim().toUpperCase();
+      const createdByRaw = String(filters.createdBy || '').trim();
+      const createdByLower = createdByRaw.toLowerCase();
+      const currentAnalyst = String(filters.currentAnalyst || '').trim();
       const q = String(filters.q || '').trim().toLowerCase();
+
+      const selfIdentity = actorUser
+        ? {
+            id: actorUser.id || null,
+            username: actorUser.username || null,
+            name: actorUser.displayName || actorUser.username || null,
+          }
+        : (currentAnalyst ? { id: null, username: currentAnalyst, name: currentAnalyst } : null);
+
+      const matchesCreatorIdentity = (item, identity) => {
+        if (!identity) return false;
+        const itemId = item.createdByUserId ? String(item.createdByUserId) : '';
+        const itemUser = item.createdByUsername ? String(item.createdByUsername).toLowerCase() : '';
+        const itemName = item.createdByName ? String(item.createdByName).toLowerCase() : '';
+        if (identity.id && itemId && itemId === String(identity.id)) return true;
+        if (identity.username && itemUser && itemUser === String(identity.username).toLowerCase()) return true;
+        if (identity.name && itemName && itemName === String(identity.name).toLowerCase()) return true;
+        if (identity.username && itemName && itemName === String(identity.username).toLowerCase()) return true;
+        return false;
+      };
+
+      const creatorKeyOf = (item) => {
+        if (item.createdByUserId) return String(item.createdByUserId);
+        if (item.createdByUsername) return String(item.createdByUsername).toLowerCase();
+        if (item.createdByName) return String(item.createdByName).toLowerCase();
+        return null;
+      };
+
+      const creatorMap = new Map();
+      let hasUnknownCreator = false;
+      for (const item of approvals) {
+        const itemWs = normalizeWorkspace(item.workspace, 'asoc');
+        if (wsFilter && itemWs !== wsFilter) continue;
+        const cKey = creatorKeyOf(item);
+        if (!cKey) {
+          hasUnknownCreator = true;
+          continue;
+        }
+        let entry = creatorMap.get(cKey);
+        if (!entry) {
+          entry = {
+            key: cKey,
+            userId: item.createdByUserId || null,
+            username: item.createdByUsername || null,
+            name: item.createdByName || item.createdByUsername || item.createdByUserId || cKey,
+            pendingCount: 0,
+            totalCount: 0,
+          };
+          creatorMap.set(cKey, entry);
+        } else {
+          if (!entry.username && item.createdByUsername) entry.username = item.createdByUsername;
+          if (!entry.userId && item.createdByUserId) entry.userId = item.createdByUserId;
+          if (item.createdByName && entry.name === entry.key) entry.name = item.createdByName;
+        }
+        entry.totalCount += 1;
+        if (String(item.status || '').toLowerCase() === 'pending') {
+          entry.pendingCount += 1;
+        }
+      }
+      const creators = Array.from(creatorMap.values()).sort((a, b) =>
+        String(a.name || '').localeCompare(String(b.name || ''), 'id', { sensitivity: 'base' }),
+      );
 
       const filtered = approvals.filter((item) => {
         const itemWs = normalizeWorkspace(item.workspace, 'asoc');
@@ -1617,6 +1860,23 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         if (statusFilter && String(item.status || '').toLowerCase() !== statusFilter) return false;
         if (tenant && String(item.tenant || '').toLowerCase() !== tenant) return false;
         if (severity && String(item.severity || '').toUpperCase() !== severity) return false;
+        if (createdByLower) {
+          if (createdByLower === 'others' || createdByLower === 'not_me') {
+            if (selfIdentity && matchesCreatorIdentity(item, selfIdentity)) return false;
+          } else if (createdByLower === 'me') {
+            if (!selfIdentity || !matchesCreatorIdentity(item, selfIdentity)) return false;
+          } else if (createdByLower === 'unknown') {
+            if (creatorKeyOf(item) !== null) return false;
+          } else {
+            const cKey = creatorKeyOf(item);
+            const matchDirect =
+              (cKey && cKey.toLowerCase() === createdByLower) ||
+              (item.createdByUserId && String(item.createdByUserId).toLowerCase() === createdByLower) ||
+              (item.createdByUsername && String(item.createdByUsername).toLowerCase() === createdByLower) ||
+              (item.createdByName && String(item.createdByName).toLowerCase() === createdByLower);
+            if (!matchDirect) return false;
+          }
+        }
         if (q) {
           const hay = [
             item.id,
@@ -1656,6 +1916,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         items: sorted.slice(0, limit),
         total: sorted.length,
         counts: approvalCounts(),
+        creators,
+        hasUnknownCreator,
       };
     },
 
@@ -1861,14 +2123,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             body: { ok: false, error: 'Approval sedang diproses oleh permintaan lain', approval: record, counts: approvalCounts() },
           });
         }
-        const wsBase = envCfg.workspaces[normalizeWorkspace(record.workspace, 'asoc')]?.baseUrl;
-        const allWsBases = [
-          wsBase,
-          envCfg.workspaces.asoc?.baseUrl,
-          envCfg.workspaces.soc?.baseUrl,
-          payload?.n8nBaseUrl,
-        ].filter(Boolean);
-        const targetUrl = resolveResumeUrl(record.resumeUrl, wsBase, envCfg.approvalRewriteResumeHost, allWsBases);
+        const targetUrl = resolveEffectiveResumeTarget(record, payload);
         const parsedTarget = parseHttpUrl(targetUrl);
         if (!parsedTarget) {
           throw Object.assign(new Error('resumeUrl approval tidak valid'), { status: 400 });
@@ -2221,14 +2476,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const needResume = Boolean(record.resumeUrl) && !skipResume;
         let targetUrl = null;
         if (needResume) {
-          const wsBase = envCfg.workspaces[normalizeWorkspace(record.workspace, 'asoc')]?.baseUrl;
-          const allWsBases = [
-            wsBase,
-            envCfg.workspaces.asoc?.baseUrl,
-            envCfg.workspaces.soc?.baseUrl,
-            payload?.n8nBaseUrl,
-          ].filter(Boolean);
-          targetUrl = resolveResumeUrl(record.resumeUrl, wsBase, envCfg.approvalRewriteResumeHost, allWsBases);
+          targetUrl = resolveEffectiveResumeTarget(record, payload);
           const parsedTarget = parseHttpUrl(targetUrl);
           if (!parsedTarget) {
             throw Object.assign(new Error('resumeUrl penolakan tidak valid'), { status: 400 });
@@ -2385,16 +2633,19 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
 function configScript(store, env = process.env) {
   const cfg = parseEnvConfig(env);
   const st = store.getState();
+  const eff = typeof store.getWorkspaceSettings === 'function' ? store.getWorkspaceSettings() : null;
 
   const buildWsClient = (ws) => {
     const c = cfg.workspaces[ws];
+    const ec = eff?.workspaces?.[ws] || c;
     const sc = st.workspaces[ws].counters;
     return {
-      baseUrl: c.baseUrl || undefined,
-      formPath: c.formPath,
-      irisBaseUrl: c.irisBaseUrl || undefined,
-      callbackUrl: c.callbackUrl || undefined,
-      caseIdMode: c.caseIdMode,
+      baseUrl: ec.baseUrl || undefined,
+      webhookBaseUrl: ec.webhookBaseUrl || undefined,
+      formPath: ec.formPath,
+      irisBaseUrl: ec.irisBaseUrl || undefined,
+      callbackUrl: ec.callbackUrl || undefined,
+      caseIdMode: ec.caseIdMode,
       tenantOptions: sc.tenants.length ? sc.tenants : c.tenantOptions,
       initialCaseId: sc.lastIrisCaseId || c.initialCaseId || undefined,
       initialTickets: Object.keys(sc.ticketsByTenant || {}).length ? sc.ticketsByTenant : c.initialTickets,
@@ -2403,7 +2654,9 @@ function configScript(store, env = process.env) {
 
   const clientCfg = {
     defaultWorkspace: cfg.defaultWorkspace,
-    publicUrl: cfg.publicUrl || undefined,
+    publicUrl: (eff ? eff.publicUrl : cfg.publicUrl) || undefined,
+    approvalRewriteMode: eff ? eff.approvalRewriteMode : cfg.approvalRewriteResumeHost,
+    settingsUpdatedAt: eff?.updatedAt || undefined,
     authEnabled: cfg.authEnabled,
     workspaces: {
       asoc: buildWsClient('asoc'),
@@ -2475,15 +2728,6 @@ function createServer(options = {}) {
   const authStore = envCfg.authEnabled
     ? (options.authStore || auth.createAuthStore({ pgBackend, env }))
     : null;
-  const triage = options.triage || createTriageEngine({
-    dataDir,
-    getKnownTenants: () => {
-      const st = store.getState();
-      const asocT = st?.workspaces?.asoc?.counters?.tenants || [];
-      const socT = st?.workspaces?.soc?.counters?.tenants || [];
-      return [...new Set([...asocT, ...socT])];
-    },
-  });
 
   let seedInfo = { seeded: false, username: null, usingDefaultPassword: false };
   const ready = (async () => {
@@ -2491,7 +2735,6 @@ function createServer(options = {}) {
     if (authStore) {
       seedInfo = await authStore.ensureDefaultAdmin();
     }
-    triage.start();
     return { seedInfo };
   })();
 
@@ -2657,6 +2900,15 @@ function createServer(options = {}) {
         if (method === 'GET' && pathname === '/api/state') {
           return sendJson(res, method, 200, store.getState());
         }
+        if (method === 'GET' && pathname === '/api/settings') {
+          return sendJson(res, method, 200, { ok: true, settings: store.getWorkspaceSettings() });
+        }
+        if (method === 'POST' && pathname === '/api/settings') {
+          const body = await readJsonBody(req);
+          const actor = reqUser ? (reqUser.displayName || reqUser.username) : (body.updatedBy || null);
+          const result = await store.updateWorkspaceSettings(body, actor);
+          return sendJson(res, method, 200, result);
+        }
         if (method === 'POST' && pathname === '/api/counters/sync') {
           const body = await readJsonBody(req);
           const result = await store.syncCounters({
@@ -2722,14 +2974,19 @@ function createServer(options = {}) {
           }
         }
         if (method === 'GET' && pathname === '/api/approvals') {
-          const data = store.listApprovals({
-            workspace: urlObj.searchParams.get('workspace') || 'all',
-            status: urlObj.searchParams.get('status') || 'all',
-            tenant: urlObj.searchParams.get('tenant'),
-            severity: urlObj.searchParams.get('severity'),
-            q: urlObj.searchParams.get('q'),
-            limit: urlObj.searchParams.get('limit'),
-          });
+          const data = store.listApprovals(
+            {
+              workspace: urlObj.searchParams.get('workspace') || 'all',
+              status: urlObj.searchParams.get('status') || 'all',
+              tenant: urlObj.searchParams.get('tenant'),
+              severity: urlObj.searchParams.get('severity'),
+              createdBy: urlObj.searchParams.get('createdBy'),
+              currentAnalyst: urlObj.searchParams.get('currentAnalyst'),
+              q: urlObj.searchParams.get('q'),
+              limit: urlObj.searchParams.get('limit'),
+            },
+            reqUser,
+          );
           return sendJson(res, method, 200, data);
         }
         if (method === 'DELETE' && pathname === '/api/approvals') {
@@ -2807,247 +3064,6 @@ function createServer(options = {}) {
           return sendJson(res, method, 400, { error: 'Invalid rejection endpoint' });
         }
 
-        // Autonomous Wazuh Polling, Live Feed, AI Triage & Case Audit History
-        if (pathname === '/api/triage/config') {
-          if (method === 'GET') {
-            return sendJson(res, method, 200, { ok: true, config: triage.getConfig() });
-          }
-          if (method === 'POST') {
-            const body = await readJsonBody(req);
-            const updated = triage.updateConfig(body);
-            return sendJson(res, method, 200, { ok: true, config: updated });
-          }
-        }
-        if (method === 'POST' && pathname === '/api/triage/test-wazuh') {
-          const body = await readJsonBody(req);
-          const result = await triage.testWazuhConnection(body?.wazuh || body || {});
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/test-ollama') {
-          const body = await readJsonBody(req);
-          const result = await triage.testOllamaConnection(body?.ollama || body || {});
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/worker') {
-          const body = await readJsonBody(req);
-          const action = String(body?.action || '').trim().toLowerCase();
-          if (action === 'start') {
-            const cfg = triage.updateConfig({ workerEnabled: true });
-            return sendJson(res, method, 200, { ok: true, config: cfg, snapshot: triage.getQueueSnapshot() });
-          }
-          if (action === 'pause' || action === 'stop') {
-            const cfg = triage.updateConfig({ workerEnabled: false });
-            return sendJson(res, method, 200, { ok: true, config: cfg, snapshot: triage.getQueueSnapshot() });
-          }
-          if (action === 'ai_on' || action === 'ai_enable') {
-            const cfg = triage.updateConfig({ aiEnabled: true });
-            return sendJson(res, method, 200, { ok: true, config: cfg, snapshot: triage.getQueueSnapshot() });
-          }
-          if (action === 'ai_off' || action === 'ai_disable') {
-            const cfg = triage.updateConfig({ aiEnabled: false });
-            return sendJson(res, method, 200, { ok: true, config: cfg, snapshot: triage.getQueueSnapshot() });
-          }
-          if (action === 'poll_now') {
-            const resPoll = await triage.pollOnce({
-              range: body?.range,
-              from: body?.from,
-              to: body?.to,
-              size: body?.size,
-            });
-            return sendJson(res, method, 200, resPoll);
-          }
-          if (action === 'catch_up' || action === 'resume_catch_up') {
-            const resCatchUp = await triage.catchUpGap({
-              sinceIso: body?.sinceIso,
-              enableWorker: action === 'resume_catch_up' || body?.enableWorker === true,
-              pageSize: body?.pageSize,
-              maxPages: body?.maxPages,
-            });
-            return sendJson(res, method, 200, { ...resCatchUp, config: triage.getConfig() });
-          }
-          if (action === 'reanalyze_ai') {
-            const resReanalyze = await triage.reanalyzeUnanalyzed({
-              source: body?.source || 'queue',
-              enableAi: body?.enableAi === true,
-              groupIds: body?.groupIds,
-            });
-            return sendJson(res, method, 200, { ...resReanalyze, config: triage.getConfig() });
-          }
-          return sendJson(res, method, 400, { error: 'Aksi worker harus start, pause, poll_now, catch_up, resume_catch_up, reanalyze_ai, ai_on, atau ai_off' });
-        }
-        if (method === 'GET' && pathname === '/api/triage/queue') {
-          const snap = triage.getQueueSnapshot({
-            verdict: urlObj.searchParams.get('verdict') || '',
-            tenant: urlObj.searchParams.get('tenant') || '',
-            q: urlObj.searchParams.get('q') || '',
-          });
-          return sendJson(res, method, 200, snap);
-        }
-        if (method === 'GET' && pathname === '/api/triage/stats') {
-          return sendJson(res, method, 200, triage.getTriageStats());
-        }
-        if (method === 'GET' && pathname === '/api/triage/live') {
-          const live = await triage.getLiveFeed({
-            range: urlObj.searchParams.get('range') || '',
-            scope: urlObj.searchParams.get('scope') || 'watermark',
-            from: urlObj.searchParams.get('from') || '',
-            to: urlObj.searchParams.get('to') || '',
-            size: urlObj.searchParams.get('size') || 500,
-            tenant: urlObj.searchParams.get('tenant') || '',
-            status: urlObj.searchParams.get('status') || '',
-            q: urlObj.searchParams.get('q') || '',
-          });
-          return sendJson(res, method, 200, live);
-        }
-        if (method === 'GET' && pathname === '/api/triage/exclusions') {
-          return sendJson(res, method, 200, triage.listExclusionRules());
-        }
-        if (method === 'POST' && pathname === '/api/triage/exclusions/suggest') {
-          const body = await readJsonBody(req);
-          return sendJson(res, method, 200, triage.suggestExclusionRules(body || {}));
-        }
-        if (method === 'POST' && pathname === '/api/triage/exclusions/ai-suggest') {
-          const body = await readJsonBody(req);
-          const result = await triage.aiSuggestExclusionRules(body || {});
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/exclusions') {
-          const body = await readJsonBody(req);
-          const result = triage.addExclusionRule(body || {});
-          return sendJson(res, method, result.alreadyExisted ? 200 : 201, result);
-        }
-        if (pathname.startsWith('/api/triage/exclusions/')) {
-          const ruleId = decodeURIComponent(pathname.slice('/api/triage/exclusions/'.length));
-          if (!ruleId || ruleId.includes('/')) {
-            return sendJson(res, method, 400, { error: 'ID rule exclude tidak valid' });
-          }
-          if (method === 'PATCH') {
-            const body = await readJsonBody(req);
-            return sendJson(res, method, 200, triage.updateExclusionRule(ruleId, body || {}));
-          }
-          if (method === 'DELETE') {
-            return sendJson(res, method, 200, triage.deleteExclusionRule(ruleId));
-          }
-        }
-        if (method === 'GET' && pathname === '/api/triage/stream') {
-          triage.subscribeSse(res);
-          return;
-        }
-        if (method === 'POST' && pathname === '/api/triage/merge') {
-          const body = await readJsonBody(req);
-          const result = triage.mergeGroups(body?.groupIds || []);
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/split') {
-          const body = await readJsonBody(req);
-          const result = triage.splitGroupAlerts(body || {});
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/remove-alerts') {
-          const body = await readJsonBody(req);
-          const result = triage.removeAlertsFromGroup(body || {});
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/dismiss') {
-          const body = await readJsonBody(req);
-          const result = triage.dismissGroups({
-            groupIds: body?.groupIds || (body?.groupId ? [body.groupId] : []),
-            verdict: body?.verdict || '',
-          });
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/ignore-exclude') {
-          const body = await readJsonBody(req);
-          const result = triage.ignoreAndExcludeGroups(body || {});
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/reset') {
-          const body = await readJsonBody(req);
-          const result = triage.resetQueue(body?.watermarkTimestamp);
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/purge') {
-          const body = await readJsonBody(req);
-          const result = triage.purgeTriageDatabase({
-            clearState: body?.clearState !== false,
-            includeHistory: Boolean(body?.includeHistory),
-            resetWatermarkToNow: Boolean(body?.resetWatermarkToNow),
-          });
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/promote') {
-          const body = await readJsonBody(req, 12 * 1024 * 1024);
-          const result = triage.promoteToCase(body, reqUser);
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'GET' && pathname === '/api/triage/batch24h') {
-          const snap = triage.getBatch24hSnapshot({
-            verdict: urlObj.searchParams.get('verdict') || '',
-            tenant: urlObj.searchParams.get('tenant') || '',
-            q: urlObj.searchParams.get('q') || '',
-          });
-          return sendJson(res, method, 200, snap);
-        }
-        if (method === 'POST' && pathname === '/api/triage/batch24h/run') {
-          const body = await readJsonBody(req);
-          const result = triage.startBatch24hPull(body || {});
-          return sendJson(res, method, 202, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/batch24h/cancel') {
-          const result = triage.cancelBatch24hPull();
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/batch24h/clear') {
-          const result = triage.clearBatch24h();
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/batch24h/merge') {
-          const body = await readJsonBody(req);
-          const result = triage.mergeBatch24hGroups(body?.groupIds || []);
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/batch24h/split') {
-          const body = await readJsonBody(req);
-          const result = triage.splitBatch24hAlerts(body || {});
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/batch24h/remove-alerts') {
-          const body = await readJsonBody(req);
-          const result = triage.removeBatch24hAlerts(body || {});
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/batch24h/dismiss') {
-          const body = await readJsonBody(req);
-          const result = triage.dismissBatch24hGroups({
-            groupIds: body?.groupIds || (body?.groupId ? [body.groupId] : []),
-            verdict: body?.verdict || '',
-          });
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/batch24h/ignore-exclude') {
-          const body = await readJsonBody(req);
-          const result = triage.ignoreAndExcludeBatch24h(body || {});
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'POST' && pathname === '/api/triage/batch24h/promote') {
-          const body = await readJsonBody(req, 12 * 1024 * 1024);
-          const result = triage.promoteBatch24hToCase(body || {}, reqUser);
-          return sendJson(res, method, 200, result);
-        }
-        if (method === 'GET' && pathname === '/api/triage/history') {
-          const data = triage.listCaseHistory({
-            tenant: urlObj.searchParams.get('tenant') || '',
-            q: urlObj.searchParams.get('q') || '',
-            limit: urlObj.searchParams.get('limit') || 200,
-          });
-          return sendJson(res, method, 200, data);
-        }
-        if (method === 'POST' && pathname.startsWith('/api/triage/history/') && pathname.endsWith('/fetch-wazuh')) {
-          const id = pathname.slice('/api/triage/history/'.length, -'/fetch-wazuh'.length);
-          if (!id || id.includes('/')) return sendJson(res, method, 400, { error: 'ID Audit Triage tidak valid' });
-          const result = await triage.fetchHistoryWazuhDetails(id);
-          return sendJson(res, method, 200, result);
-        }
         return sendJson(res, method, 404, { error: 'API endpoint not found' });
       } catch (err) {
         return sendJson(res, method, err.status || 500, err.body || { error: err.message || 'Internal Server Error' });
@@ -3091,9 +3107,7 @@ function createServer(options = {}) {
   server.ready = ready;
   server.store = store;
   server.authStore = authStore;
-  server.triage = triage;
   server.on('close', () => {
-    triage.stop();
     if (ownsPgBackend && pgBackend) {
       pgBackend.close().catch(() => {});
     }

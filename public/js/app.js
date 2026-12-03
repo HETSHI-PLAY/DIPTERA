@@ -134,20 +134,28 @@
     const baseUrl = (typeof sc.baseUrl === 'string' && sc.baseUrl.trim())
       ? sc.baseUrl.trim().replace(/\/+$/, '')
       : meta.defaultBaseUrl;
+    const webhookBaseUrl = (typeof sc.webhookBaseUrl === 'string' && sc.webhookBaseUrl.trim())
+      ? sc.webhookBaseUrl.trim().replace(/\/+$/, '')
+      : '';
     const formPath = (typeof sc.formPath === 'string' && sc.formPath.trim())
       ? sc.formPath.trim()
       : meta.defaultFormPath;
-    const irisBaseUrl = (typeof sc.irisBaseUrl === 'string' && sc.irisBaseUrl.trim())
+    const irisBaseUrl = (typeof sc.irisBaseUrl === 'string')
       ? sc.irisBaseUrl.trim().replace(/\/+$/, '')
       : meta.defaultIrisBaseUrl;
+    const callbackUrl = (typeof sc.callbackUrl === 'string' && sc.callbackUrl.trim())
+      ? sc.callbackUrl.trim().replace(/\/+$/, '')
+      : '';
     const caseIdMode = meta.hasIrisAuto
       ? (sc.caseIdMode === 'manual' ? 'manual' : 'auto_iris')
       : 'manual';
 
     return {
       baseUrl,
+      webhookBaseUrl,
       formPath,
       irisBaseUrl,
+      callbackUrl,
       caseIdMode,
       submitMode: 'sequential',
       timeoutMin: 30,
@@ -304,6 +312,10 @@
   }
 
   function effectiveCallbackUrl(ws = 'asoc') {
+    const localCb = String(wsState(ws)?.settings?.callbackUrl || '').trim();
+    if (localCb) return localCb;
+    const pub = String(state?.globalSettings?.publicUrl || CONFIG?.publicUrl || '').trim().replace(/\/+$/, '');
+    if (pub) return pub + '/api/n8n-callback';
     const sc = wsServerCfg(ws);
     if (sc && typeof sc.callbackUrl === 'string' && sc.callbackUrl.trim()) {
       return sc.callbackUrl.trim();
@@ -311,10 +323,11 @@
     return window.location.origin + '/api/n8n-callback';
   }
 
-  function approvalEndpointUrl() {
-    if (CONFIG && typeof CONFIG.publicUrl === 'string' && CONFIG.publicUrl.trim()) {
-      return CONFIG.publicUrl.trim().replace(/\/+$/, '') + '/api/approvals';
-    }
+  function approvalEndpointUrl(previewPublicUrl = null) {
+    const pub = previewPublicUrl !== null
+      ? String(previewPublicUrl || '').trim().replace(/\/+$/, '')
+      : String(state?.globalSettings?.publicUrl || CONFIG?.publicUrl || '').trim().replace(/\/+$/, '');
+    if (pub) return pub + '/api/approvals';
     return window.location.origin + '/api/approvals';
   }
 
@@ -385,6 +398,13 @@
       asoc: buildInitialWorkspaceState('asoc'),
       soc: buildInitialWorkspaceState('soc'),
     },
+    globalSettings: {
+      publicUrl: (typeof CONFIG.publicUrl === 'string' ? CONFIG.publicUrl.trim().replace(/\/+$/, '') : ''),
+      approvalRewriteMode: CONFIG.approvalRewriteMode || 'auto',
+      updatedAt: CONFIG.settingsUpdatedAt || null,
+      updatedBy: null,
+    },
+    lastAppliedServerSettingsAt: CONFIG.settingsUpdatedAt || null,
     history: [],
     historyCounts: { asoc: 0, soc: 0 },
     expandedHistoryId: null,
@@ -400,6 +420,9 @@
     approvalStatusFilter: 'pending',
     approvalWorkspaceFilter: 'all',
     approvalSeverityFilter: '',
+    approvalCreatorFilter: '',
+    approvalCreators: [],
+    approvalHasUnknownCreator: false,
     analystName: '',
     knownPendingApprovalIds: null,
     expandedApprovalMdIds: new Set(),
@@ -416,9 +439,6 @@
     resetPwTargetUser: null,
   };
 
-  const bridgeViewListeners = [];
-  const bridgeAuthListeners = [];
-  const bridgeLogoutListeners = [];
   let persistTimer = null;
   let sharedPollTimer = null;
   let approvalPollTimer = null;
@@ -494,6 +514,14 @@
               ? sWs.settings.fields
               : defSet.fields,
           };
+          if (CONFIG.settingsUpdatedAt) {
+            target.settings.baseUrl = defSet.baseUrl;
+            target.settings.webhookBaseUrl = defSet.webhookBaseUrl;
+            target.settings.formPath = defSet.formPath;
+            target.settings.irisBaseUrl = defSet.irisBaseUrl;
+            target.settings.callbackUrl = defSet.callbackUrl;
+            target.settings.caseIdMode = defSet.caseIdMode;
+          }
           if (!WORKSPACE_META[ws].hasIrisAuto) target.settings.caseIdMode = 'manual';
         }
         if (WORKSPACE_META[ws].hasRepeating && sWs.activeMode === 'repeating') {
@@ -595,7 +623,6 @@
     const hadUser = Boolean(state.currentUser);
     state.currentUser = null;
     stopPollingTimers();
-    for (const fn of bridgeLogoutListeners) { try { fn(); } catch {} }
     setAuthUiState(null, true);
     if (hadUser) {
       toast({ type: 'info', title: 'Sesi berakhir', body: 'Silakan login kembali untuk melanjutkan.' });
@@ -722,7 +749,6 @@
       await apiFetch('/api/auth/logout', { method: 'POST', body: '{}' });
     } catch {}
     stopPollingTimers();
-    for (const fn of bridgeLogoutListeners) { try { fn(); } catch {} }
     state.users = [];
     state.knownPendingApprovalIds = null;
     state.knownOpenRejectionIds = null;
@@ -978,10 +1004,101 @@
     }
   }
 
+  function applyServerSettingsPayload(settingsPayload) {
+    if (!settingsPayload || typeof settingsPayload !== 'object') return;
+    const prevUpdatedAt = state.lastAppliedServerSettingsAt;
+    const nextUpdatedAt = settingsPayload.updatedAt || null;
+    state.globalSettings = {
+      publicUrl: typeof settingsPayload.publicUrl === 'string' ? settingsPayload.publicUrl.trim().replace(/\/+$/, '') : '',
+      approvalRewriteMode: settingsPayload.approvalRewriteMode || 'auto',
+      updatedAt: nextUpdatedAt,
+      updatedBy: settingsPayload.updatedBy || null,
+    };
+    for (const ws of ['asoc', 'soc']) {
+      const srvWs = settingsPayload.workspaces?.[ws];
+      if (!srvWs || typeof srvWs !== 'object') continue;
+      const target = state.workspaces[ws].settings;
+      if (srvWs.baseUrl !== undefined) target.baseUrl = srvWs.baseUrl || target.baseUrl;
+      if (srvWs.webhookBaseUrl !== undefined) target.webhookBaseUrl = srvWs.webhookBaseUrl || '';
+      if (srvWs.formPath !== undefined) target.formPath = srvWs.formPath || target.formPath;
+      if (srvWs.irisBaseUrl !== undefined) target.irisBaseUrl = srvWs.irisBaseUrl || '';
+      if (srvWs.callbackUrl !== undefined) target.callbackUrl = srvWs.callbackUrl || '';
+      if (srvWs.caseIdMode !== undefined) {
+        target.caseIdMode = WORKSPACE_META[ws].hasIrisAuto
+          ? (srvWs.caseIdMode === 'manual' ? 'manual' : 'auto_iris')
+          : 'manual';
+      }
+    }
+    state.lastAppliedServerSettingsAt = nextUpdatedAt || prevUpdatedAt;
+    const epEl = $('#appr-endpoint-url');
+    if (epEl) epEl.textContent = 'POST ' + approvalEndpointUrl();
+    updateFormLink();
+    persist();
+  }
+
+  function applyServerSettings(data, { force = false } = {}) {
+    const gs = data?.globalSettings;
+    if (gs && typeof gs === 'object') {
+      state.globalSettings = {
+        publicUrl: typeof gs.publicUrl === 'string' ? gs.publicUrl.trim().replace(/\/+$/, '') : state.globalSettings.publicUrl,
+        approvalRewriteMode: gs.approvalRewriteMode || state.globalSettings.approvalRewriteMode || 'auto',
+        updatedAt: gs.updatedAt || null,
+        updatedBy: gs.updatedBy || null,
+      };
+    }
+    const serverUpdatedAt = gs?.updatedAt || null;
+    const hasUpdate = Boolean(serverUpdatedAt && serverUpdatedAt !== state.lastAppliedServerSettingsAt);
+    let changed = false;
+
+    for (const ws of ['asoc', 'soc']) {
+      const srvWs = data?.workspaces?.[ws]?.settings;
+      if (!srvWs || typeof srvWs !== 'object') continue;
+      const target = state.workspaces[ws].settings;
+      if (force || hasUpdate) {
+        if (srvWs.baseUrl !== undefined) target.baseUrl = srvWs.baseUrl || target.baseUrl;
+        if (srvWs.webhookBaseUrl !== undefined) target.webhookBaseUrl = srvWs.webhookBaseUrl || '';
+        if (srvWs.formPath !== undefined) target.formPath = srvWs.formPath || target.formPath;
+        if (srvWs.irisBaseUrl !== undefined) target.irisBaseUrl = srvWs.irisBaseUrl || '';
+        if (srvWs.callbackUrl !== undefined) target.callbackUrl = srvWs.callbackUrl || '';
+        if (srvWs.caseIdMode !== undefined) {
+          target.caseIdMode = WORKSPACE_META[ws].hasIrisAuto
+            ? (srvWs.caseIdMode === 'manual' ? 'manual' : 'auto_iris')
+            : 'manual';
+        }
+        changed = true;
+      } else {
+        if (!target.baseUrl && srvWs.baseUrl) target.baseUrl = srvWs.baseUrl;
+        if (target.webhookBaseUrl === undefined) target.webhookBaseUrl = srvWs.webhookBaseUrl || '';
+        if (target.callbackUrl === undefined) target.callbackUrl = srvWs.callbackUrl || '';
+      }
+    }
+
+    if (serverUpdatedAt && hasUpdate) {
+      state.lastAppliedServerSettingsAt = serverUpdatedAt;
+    }
+
+    const epEl = $('#appr-endpoint-url');
+    if (epEl && (state.view !== 'settings' || force || hasUpdate)) {
+      epEl.textContent = 'POST ' + approvalEndpointUrl();
+    }
+    if (changed) {
+      updateFormLink();
+      persist();
+      if (state.view === 'settings') {
+        const panel = $('#settings-workspace-panel');
+        const editingInPanel = panel && document.activeElement && panel.contains(document.activeElement);
+        if (force || (hasUpdate && !editingInPanel)) {
+          fillSettingsForm(state.settingsWorkspace);
+        }
+      }
+    }
+  }
+
   async function fetchSharedState(silent = false) {
     try {
       const data = await apiFetch('/api/state');
       state.serverOnline = true;
+      applyServerSettings(data, { force: !silent });
       for (const ws of ['asoc', 'soc']) {
         const wsData = data?.workspaces?.[ws];
         if (wsData?.counters) {
@@ -2282,6 +2399,7 @@
           workspace: 'asoc',
           callbackUrl: effectiveCallbackUrl('asoc'),
           createdBy: state.currentUser ? (state.currentUser.displayName || state.currentUser.username) : null,
+          createdByUsername: state.currentUser?.username || null,
           createdByUserId: state.currentUser?.id || null,
         }));
       }
@@ -2713,6 +2831,92 @@
     return null;
   }
 
+  function isApprovalCreatedBySelf(item) {
+    if (!item) return false;
+    const itemUser = String(item.createdByUsername || '').trim().toLowerCase();
+    const itemName = String(item.createdByName || '').trim().toLowerCase();
+    if (state.currentUser) {
+      if (state.currentUser.id && item.createdByUserId && String(item.createdByUserId) === String(state.currentUser.id)) {
+        return true;
+      }
+      const u = String(state.currentUser.username || '').trim().toLowerCase();
+      const d = String(state.currentUser.displayName || '').trim().toLowerCase();
+      if (u && (itemUser === u || itemName === u)) return true;
+      if (d && itemName === d) return true;
+      return false;
+    }
+    const manual = String(state.analystName || '').trim().toLowerCase();
+    if (!manual) return false;
+    return itemUser === manual || itemName === manual;
+  }
+
+  function renderApprovalCreatorOptions() {
+    const sel = $('#appr-filter-creator');
+    const othersBtn = $('#btn-appr-others-only');
+    const hasSelf = Boolean(state.currentUser || String(state.analystName || '').trim());
+
+    if (othersBtn) {
+      othersBtn.hidden = !hasSelf;
+      const othersActive = state.approvalCreatorFilter === 'others';
+      othersBtn.classList.toggle('is-active', othersActive);
+      othersBtn.setAttribute('aria-pressed', String(othersActive));
+      othersBtn.textContent = othersActive ? 'Hanya Analis Lain ✓' : 'Hanya Analis Lain';
+    }
+
+    if (!sel) return;
+    const curVal = state.approvalCreatorFilter || '';
+    const frag = document.createDocumentFragment();
+
+    const optAll = document.createElement('option');
+    optAll.value = '';
+    optAll.textContent = 'Semua Pembuat';
+    frag.appendChild(optAll);
+
+    if (hasSelf) {
+      const optOthers = document.createElement('option');
+      optOthers.value = 'others';
+      optOthers.textContent = 'Bukan Saya (Analis Lain)';
+      frag.appendChild(optOthers);
+
+      const optMe = document.createElement('option');
+      optMe.value = 'me';
+      optMe.textContent = 'Dibuat oleh Saya';
+      frag.appendChild(optMe);
+    }
+
+    const creators = Array.isArray(state.approvalCreators) ? state.approvalCreators : [];
+    if (creators.length) {
+      const grp = document.createElement('optgroup');
+      grp.label = 'Per Pembuat';
+      for (const c of creators) {
+        const opt = document.createElement('option');
+        opt.value = c.key;
+        const countSuffix = c.pendingCount > 0 ? `${c.pendingCount} menunggu` : `${c.totalCount}`;
+        opt.textContent = `${c.name} (${countSuffix})`;
+        grp.appendChild(opt);
+      }
+      frag.appendChild(grp);
+    }
+
+    if (state.approvalHasUnknownCreator) {
+      const optUnk = document.createElement('option');
+      optUnk.value = 'unknown';
+      optUnk.textContent = 'Tanpa Info Pembuat';
+      frag.appendChild(optUnk);
+    }
+
+    sel.replaceChildren(frag);
+    if (curVal && !Array.from(sel.options).some((o) => o.value === curVal)) {
+      const fallbackOpt = document.createElement('option');
+      fallbackOpt.value = curVal;
+      fallbackOpt.textContent = curVal === 'others'
+        ? 'Bukan Saya (Analis Lain)'
+        : (curVal === 'me' ? 'Dibuat oleh Saya' : curVal);
+      sel.appendChild(fallbackOpt);
+    }
+    sel.value = curVal;
+  }
+
   function syncApprovalFilterControls() {
     document.querySelectorAll('.appr-status-btn[data-appr-status]').forEach((btn) => {
       const active = btn.dataset.apprStatus === state.approvalStatusFilter;
@@ -2723,6 +2927,7 @@
     if (wsSel && wsSel.value !== state.approvalWorkspaceFilter) wsSel.value = state.approvalWorkspaceFilter;
     const sevSel = $('#appr-filter-sev');
     if (sevSel && sevSel.value !== state.approvalSeverityFilter) sevSel.value = state.approvalSeverityFilter;
+    renderApprovalCreatorOptions();
   }
 
   function notifyNewApprovals(pendingItems) {
@@ -2794,6 +2999,7 @@
     const status = state.approvalStatusFilter || 'pending';
     const ws = state.approvalWorkspaceFilter || 'all';
     const sev = state.approvalSeverityFilter || '';
+    const creator = state.approvalCreatorFilter || '';
     const q = ($('#appr-search')?.value || '').trim();
 
     const params = new URLSearchParams({
@@ -2802,6 +3008,10 @@
       limit: '200',
     });
     if (sev) params.set('severity', sev);
+    if (creator) params.set('createdBy', creator);
+    if (!state.currentUser && String(state.analystName || '').trim()) {
+      params.set('currentAnalyst', String(state.analystName || '').trim());
+    }
     if (q) params.set('q', q);
 
     const listEl = $('#approvals-list');
@@ -2813,7 +3023,7 @@
     const selStart = typingTextarea ? typingTextarea.selectionStart : null;
     const selEnd = typingTextarea ? typingTextarea.selectionEnd : null;
     const apprSig = (list) =>
-      list.map((x) => `${x.id}:${x.status}:${x.updatedAt}:${x.lastError || ''}:${x.rejectionStatus || ''}:${x.decidedBy || ''}:${x.createdByName || ''}`).join('|');
+      list.map((x) => `${x.id}:${x.status}:${x.updatedAt}:${x.lastError || ''}:${x.rejectionStatus || ''}:${x.decidedBy || ''}:${x.createdByName || ''}:${x.createdByUsername || ''}`).join('|');
     const prevSig = apprSig(state.approvals);
 
     if (!silent && listEl) {
@@ -2825,6 +3035,10 @@
     try {
       const data = await apiFetch('/api/approvals?' + params.toString());
       const nextItems = Array.isArray(data?.items) ? data.items : [];
+      state.approvalCreators = Array.isArray(data?.creators) ? data.creators : [];
+      state.approvalHasUnknownCreator = Boolean(data?.hasUnknownCreator);
+      renderApprovalCreatorOptions();
+
       const nextSig = apprSig(nextItems);
       const domAlreadyRendered = nextItems.length === 0
         ? Boolean(emptyEl && !emptyEl.hidden)
@@ -2837,7 +3051,7 @@
         updateWorkspaceBadges();
       }
 
-      const isUnfilteredPendingSet = ws === 'all' && !sev && !q && (status === 'pending' || status === 'all');
+      const isUnfilteredPendingSet = ws === 'all' && !sev && !creator && !q && (status === 'pending' || status === 'all');
       if (isUnfilteredPendingSet) {
         const pendingOnly = nextItems.filter((x) => x.status === 'pending');
         if (opts.notifyNew === false && state.knownPendingApprovalIds === null) {
@@ -2895,7 +3109,7 @@
       listEl.replaceChildren();
       listEl.hidden = true;
       emptyEl.hidden = false;
-      const hasFilters = Boolean(($('#appr-search')?.value || '').trim() || state.approvalWorkspaceFilter !== 'all' || state.approvalSeverityFilter);
+      const hasFilters = Boolean(($('#appr-search')?.value || '').trim() || state.approvalWorkspaceFilter !== 'all' || state.approvalSeverityFilter || state.approvalCreatorFilter);
       const titleMap = {
         pending: 'Tidak ada permintaan approval menunggu',
         approved: 'Belum ada approval yang disetujui',
@@ -2907,7 +3121,7 @@
         ? 'Tidak ada approval yang cocok dengan filter'
         : (titleMap[state.approvalStatusFilter] || titleMap.all);
       $('#approvals-empty-desc').textContent = hasFilters
-        ? 'Ubah kata kunci atau filter workspace/severity.'
+        ? 'Ubah kata kunci atau filter workspace/severity/pembuat.'
         : 'Permintaan approval dari workflow n8n akan terkumpul di sini.';
       return;
     }
@@ -2939,8 +3153,11 @@
         ? state.approvalDraftReasons.get(item.id)
         : (item.reason || '');
 
+      const isOwn = isApprovalCreatedBySelf(item);
       const kvParts = [];
-      if (item.createdByName || item.createdByUsername) kvParts.push(`<span class="approval-kv-item"><strong>Dibuat oleh:</strong> ${esc(item.createdByName || item.createdByUsername)}</span>`);
+      if (item.createdByName || item.createdByUsername) {
+        kvParts.push(`<span class="approval-kv-item"><strong>Dibuat oleh:</strong> ${esc(item.createdByName || item.createdByUsername)}${isOwn ? ' <span class="chip appr-self-chip">Case Anda</span>' : ''}</span>`);
+      }
       if (item.workflowName) kvParts.push(`<span class="approval-kv-item"><strong>Workflow:</strong> ${esc(item.workflowName)}</span>`);
       if (item.tenant) kvParts.push(`<span class="approval-kv-item"><strong>Tenant:</strong> ${esc(item.tenant)}</span>`);
       if (item.clientName) kvParts.push(`<span class="approval-kv-item"><strong>Client:</strong> ${esc(item.clientName)}</span>`);
@@ -3013,6 +3230,11 @@
 
         ${item.status === 'pending' ? `
           <div class="approval-decision-bar">
+            ${isOwn ? `
+              <div class="appr-self-warn">
+                Perhatian: Case ini dibuat oleh Anda sendiri — sebaiknya di-approve oleh analis lain.
+              </div>
+            ` : ''}
             ${item.lastError ? `
               <div class="error-box">
                 <strong>Gagal mengirim keputusan ke n8n: ${esc(item.lastError)}</strong>
@@ -3302,7 +3524,7 @@
         body: JSON.stringify({
           completedBy: state.analystName.trim() || null,
           skipResume: Boolean(opts.skipResume),
-          n8nBaseUrl: (wsState(rejItem?.workspace).settings.baseUrl || '').trim() || undefined,
+          n8nBaseUrl: (wsState(rejItem?.workspace).settings.webhookBaseUrl || wsState(rejItem?.workspace).settings.baseUrl || '').trim() || undefined,
         }),
       });
       if (resp?.resumedN8n) {
@@ -3380,7 +3602,7 @@
           decision,
           reason: String(reason || '').trim(),
           decidedBy: state.analystName.trim(),
-          n8nBaseUrl: (wsState(item.workspace).settings.baseUrl || '').trim() || undefined,
+          n8nBaseUrl: (wsState(item.workspace).settings.webhookBaseUrl || wsState(item.workspace).settings.baseUrl || '').trim() || undefined,
         }),
       });
       state.approvalDraftReasons.delete(item.id);
@@ -3458,10 +3680,14 @@
       ? 'IRIS Case ID Terakhir (Acuan Server)'
       : 'Case ID Terakhir SOC (Acuan Server)';
 
-    $('#set-base-url').value = w.settings.baseUrl;
-    $('#set-form-path').value = w.settings.formPath;
-    $('#set-iris-url').value = w.settings.irisBaseUrl;
+    $('#set-base-url').value = w.settings.baseUrl || '';
+    if ($('#set-webhook-base-url')) $('#set-webhook-base-url').value = w.settings.webhookBaseUrl || '';
+    $('#set-form-path').value = w.settings.formPath || '';
+    $('#set-iris-url').value = w.settings.irisBaseUrl || '';
     $('#set-case-id-mode').value = w.settings.caseIdMode;
+    if ($('#set-callback-url')) $('#set-callback-url').value = w.settings.callbackUrl || '';
+    if ($('#set-public-url')) $('#set-public-url').value = state.globalSettings.publicUrl || '';
+    if ($('#set-approval-rewrite-mode')) $('#set-approval-rewrite-mode').value = state.globalSettings.approvalRewriteMode || 'auto';
     $('#set-submit-mode').value = w.settings.submitMode;
     $('#set-timeout').value = w.settings.timeoutMin;
     $('#set-auto-number').checked = w.settings.autoNumber !== false;
@@ -3472,6 +3698,18 @@
     $('#set-last-case-id').value = w.counters.lastIrisCaseId || '';
     $('#set-fields-json').value = JSON.stringify(w.settings.fields, null, 2);
     $('#base-url-page-hint').textContent = 'Tebakan halaman ini: ' + guessBaseUrl();
+    const epEl = $('#appr-endpoint-url');
+    if (epEl) epEl.textContent = 'POST ' + approvalEndpointUrl();
+    const syncMetaEl = $('#settings-sync-meta');
+    if (syncMetaEl) {
+      if (state.globalSettings.updatedAt) {
+        syncMetaEl.hidden = false;
+        syncMetaEl.textContent = `Tersinkron di server (${fmtWib(state.globalSettings.updatedAt)}${state.globalSettings.updatedBy ? ' oleh ' + state.globalSettings.updatedBy : ''})`;
+      } else {
+        syncMetaEl.hidden = true;
+        syncMetaEl.textContent = '';
+      }
+    }
     renderTenantsSettingsList(state.settingsWorkspace);
   }
 
@@ -3529,13 +3767,62 @@
     const tenantField = parsedFields.find((f) => f.role === 'tenant');
     if (tenantField) tenantField.options = tenants;
 
+    const baseUrlVal = $('#set-base-url').value.trim().replace(/\/+$/, '');
+    const webhookBaseUrlVal = ($('#set-webhook-base-url')?.value || '').trim().replace(/\/+$/, '');
+    const formPathVal = $('#set-form-path').value.trim();
+    const irisBaseUrlVal = meta.hasIrisAuto
+      ? $('#set-iris-url').value.trim().replace(/\/+$/, '')
+      : '';
+    const callbackUrlVal = ($('#set-callback-url')?.value || '').trim().replace(/\/+$/, '');
+    const caseIdModeVal = meta.hasIrisAuto ? ($('#set-case-id-mode').value === 'manual' ? 'manual' : 'auto_iris') : 'manual';
+    const publicUrlVal = ($('#set-public-url')?.value || '').trim().replace(/\/+$/, '');
+    const approvalRewriteModeVal = $('#set-approval-rewrite-mode')?.value || 'auto';
+
+    if (!baseUrlVal) {
+      toast({ type: 'error', title: 'n8n Base URL wajib diisi', body: 'Masukkan URL dasar n8n yang valid.' });
+      return;
+    }
+    if (!formPathVal) {
+      toast({ type: 'error', title: 'Form path wajib diisi', body: 'Masukkan path form n8n.' });
+      return;
+    }
+
+    const actorName = (state.currentUser && (state.currentUser.displayName || state.currentUser.username))
+      || state.analystName.trim()
+      || 'settings';
+
+    let settingsResp = null;
+    try {
+      settingsResp = await apiFetch('/api/settings', {
+        method: 'POST',
+        body: JSON.stringify({
+          workspace: ws,
+          baseUrl: baseUrlVal,
+          webhookBaseUrl: webhookBaseUrlVal,
+          formPath: formPathVal,
+          irisBaseUrl: irisBaseUrlVal,
+          callbackUrl: callbackUrlVal,
+          caseIdMode: caseIdModeVal,
+          publicUrl: publicUrlVal,
+          approvalRewriteMode: approvalRewriteModeVal,
+          updatedBy: actorName,
+        }),
+      });
+    } catch (e) {
+      if (e?.status === 400) {
+        toast({ type: 'error', title: 'Pengaturan URL tidak valid', body: e.message });
+        return;
+      }
+      toast({ type: 'error', title: 'Tersimpan lokal, gagal simpan ke server', body: e.message });
+    }
+
     w.settings = {
-      baseUrl: $('#set-base-url').value.trim().replace(/\/+$/, '') || meta.defaultBaseUrl,
-      formPath: $('#set-form-path').value.trim() || meta.defaultFormPath,
-      irisBaseUrl: meta.hasIrisAuto
-        ? ($('#set-iris-url').value.trim().replace(/\/+$/, '') || meta.defaultIrisBaseUrl)
-        : '',
-      caseIdMode: meta.hasIrisAuto ? ($('#set-case-id-mode').value === 'manual' ? 'manual' : 'auto_iris') : 'manual',
+      baseUrl: baseUrlVal,
+      webhookBaseUrl: webhookBaseUrlVal,
+      formPath: formPathVal,
+      irisBaseUrl: irisBaseUrlVal,
+      callbackUrl: callbackUrlVal,
+      caseIdMode: caseIdModeVal,
       submitMode: $('#set-submit-mode').value === 'parallel' ? 'parallel' : 'sequential',
       timeoutMin: Math.max(1, Number($('#set-timeout').value) || 30),
       autoNumber: $('#set-auto-number').checked,
@@ -3545,6 +3832,15 @@
       desktopNotify: $('#set-desktop-notify').checked,
       fields: parsedFields,
     };
+    state.globalSettings = {
+      publicUrl: publicUrlVal,
+      approvalRewriteMode: approvalRewriteModeVal,
+      updatedAt: settingsResp?.settings?.updatedAt || state.globalSettings.updatedAt,
+      updatedBy: settingsResp?.settings?.updatedBy || state.globalSettings.updatedBy,
+    };
+    if (settingsResp?.settings) {
+      applyServerSettingsPayload(settingsResp.settings);
+    }
 
     if (w.settings.desktopNotify && typeof Notification !== 'undefined' && Notification.permission === 'default') {
       Notification.requestPermission().catch(() => {});
@@ -3562,17 +3858,18 @@
           lastIrisCaseId,
           tenants,
           ticketsByTenant,
-          updatedBy: 'settings',
+          updatedBy: actorName,
         }),
       });
       if (resp?.counters) w.counters = resp.counters;
       state.serverOnline = true;
-      toast({ type: 'success', title: `Pengaturan ${meta.code} disimpan`, body: 'Acuan server disinkronkan untuk seluruh tim.' });
+      toast({ type: 'success', title: `Pengaturan ${meta.code} disimpan`, body: 'Pengaturan URL, webhook & acuan nomor disinkronkan di server untuk seluruh tim.' });
     } catch (e) {
       w.counters = { ...w.counters, lastIrisCaseId, tenants, ticketsByTenant };
-      toast({ type: 'error', title: 'Tersimpan lokal, gagal sinkron server', body: e.message });
+      toast({ type: 'error', title: 'Tersimpan lokal, gagal sinkron counter server', body: e.message });
     }
 
+    fillSettingsForm(ws);
     recomputeQueueTickets(ws, { noPersist: true });
     if (ws === state.activeWorkspace) {
       updateFormLink();
@@ -3621,13 +3918,6 @@
     if (!heading) return;
     if (state.view === 'history') heading.textContent = 'Riwayat';
     else if (state.view === 'approvals') heading.textContent = 'Approval';
-    else if (state.view === 'triage') heading.textContent = 'AI Triage Queue';
-    else if (state.view === 'triage-24h') heading.textContent = 'Tarik Alert 24 Jam Terakhir';
-    else if (state.view === 'live-feed') heading.textContent = 'Realtime Wazuh Feed (1:1)';
-    else if (state.view === 'triage-history') heading.textContent = 'Audit Case Triage';
-    else if (state.view === 'triage-exclusions') heading.textContent = 'Daftar Exclusion Rules';
-    else if (state.view === 'triage-stats') heading.textContent = 'Statistik AI Triage';
-    else if (state.view === 'triage-inspector') heading.textContent = 'Inspector Alert (Wazuh View)';
     else if (state.view === 'settings') heading.textContent = 'Pengaturan';
     else heading.textContent = (ws === 'asoc' && w.activeMode === 'repeating') ? 'Antrian (Repeating)' : 'Antrian';
   }
@@ -3640,47 +3930,26 @@
   }
 
   function switchView(view) {
-    const allowed = ['queue', 'history', 'approvals', 'settings', 'triage', 'triage-24h', 'live-feed', 'triage-history', 'triage-exclusions', 'triage-stats', 'triage-inspector'];
+    const allowed = ['queue', 'history', 'approvals', 'settings'];
     state.view = allowed.includes(view) ? view : 'queue';
     const isQueue = state.view === 'queue';
     const isHist = state.view === 'history';
     const isAppr = state.view === 'approvals';
-    const isTriage = state.view === 'triage';
-    const isTriage24h = state.view === 'triage-24h';
-    const isLive = state.view === 'live-feed';
-    const isTrgHist = state.view === 'triage-history';
-    const isTrgEx = state.view === 'triage-exclusions';
-    const isTrgStats = state.view === 'triage-stats';
-    const isTrgInsp = state.view === 'triage-inspector';
     const isSettings = state.view === 'settings';
 
     $('#view-queue').hidden = !isQueue;
     $('#view-history').hidden = !isHist;
     $('#view-approvals').hidden = !isAppr;
-    if ($('#view-triage')) $('#view-triage').hidden = !isTriage;
-    if ($('#view-triage-24h')) $('#view-triage-24h').hidden = !isTriage24h;
-    if ($('#view-live-feed')) $('#view-live-feed').hidden = !isLive;
-    if ($('#view-triage-history')) $('#view-triage-history').hidden = !isTrgHist;
-    if ($('#view-triage-exclusions')) $('#view-triage-exclusions').hidden = !isTrgEx;
-    if ($('#view-triage-stats')) $('#view-triage-stats').hidden = !isTrgStats;
-    if ($('#view-triage-inspector')) $('#view-triage-inspector').hidden = !isTrgInsp;
     $('#view-settings').hidden = !isSettings;
 
     syncSidebarItemState($('#tab-queue'), isQueue);
     syncSidebarItemState($('#tab-history'), isHist);
     syncSidebarItemState($('#tab-approvals'), isAppr);
-    syncSidebarItemState($('#tab-triage'), isTriage);
-    syncSidebarItemState($('#tab-triage-24h'), isTriage24h);
-    syncSidebarItemState($('#tab-live-feed'), isLive);
-    syncSidebarItemState($('#tab-triage-history'), isTrgHist);
-    syncSidebarItemState($('#tab-triage-exclusions'), isTrgEx);
-    syncSidebarItemState($('#tab-triage-stats'), isTrgStats);
     syncSidebarItemState($('#tab-settings'), isSettings);
 
     if (isMobileViewport()) setSidebarOpen(false);
     updateViewHeading();
     renderRejectionBanner();
-    for (const fn of bridgeViewListeners) { try { fn(state.view); } catch {} }
 
     if (isHist) {
       state.historyWorkspace = state.activeWorkspace;
@@ -3802,14 +4071,29 @@
     $('#set-ws-soc').addEventListener('click', () => fillSettingsForm('soc'));
 
     $('#btn-base-from-page').addEventListener('click', () => { $('#set-base-url').value = guessBaseUrl(); });
+    $('#set-public-url')?.addEventListener('input', (e) => {
+      const epEl = $('#appr-endpoint-url');
+      if (epEl) epEl.textContent = 'POST ' + approvalEndpointUrl(e.target.value);
+    });
     $('#btn-add-tenant').addEventListener('click', () => addTenantSettingsRow('', ''));
     $('#btn-save-settings').addEventListener('click', saveSettings);
     $('#btn-close-settings').addEventListener('click', () => switchView('queue'));
-    $('#btn-reset-settings').addEventListener('click', () => {
+    $('#btn-reset-settings').addEventListener('click', async () => {
       const ws = state.settingsWorkspace;
-      wsState(ws).settings = buildDefaultSettings(ws);
-      fillSettingsForm(ws);
-      toast({ type: 'info', title: `Pengaturan lokal ${WORKSPACE_META[ws].code} di-reset`, body: 'Klik Simpan & Sinkronkan untuk menerapkan.' });
+      try {
+        const resp = await apiFetch('/api/settings', {
+          method: 'POST',
+          body: JSON.stringify({ workspace: ws, resetWorkspace: true }),
+        });
+        wsState(ws).settings = buildDefaultSettings(ws);
+        if (resp?.settings) applyServerSettingsPayload(resp.settings);
+        fillSettingsForm(ws);
+        toast({ type: 'info', title: `Pengaturan ${WORKSPACE_META[ws].code} dikembalikan ke default server` });
+      } catch (e) {
+        wsState(ws).settings = buildDefaultSettings(ws);
+        fillSettingsForm(ws);
+        toast({ type: 'info', title: `Pengaturan lokal ${WORKSPACE_META[ws].code} di-reset`, body: e.message });
+      }
     });
     $('#btn-clear-all').addEventListener('click', (e) => {
       const btn = e.currentTarget;
@@ -3989,6 +4273,16 @@
       state.approvalSeverityFilter = e.target.value || '';
       fetchApprovals(false);
     });
+    $('#appr-filter-creator')?.addEventListener('change', (e) => {
+      state.approvalCreatorFilter = e.target.value || '';
+      syncApprovalFilterControls();
+      fetchApprovals(false);
+    });
+    $('#btn-appr-others-only')?.addEventListener('click', () => {
+      state.approvalCreatorFilter = state.approvalCreatorFilter === 'others' ? '' : 'others';
+      syncApprovalFilterControls();
+      fetchApprovals(false);
+    });
     $('#btn-appr-refresh').addEventListener('click', () => fetchApprovals(false));
     wireDoubleConfirm($('#btn-appr-clear'), 'Klik lagi untuk Kosongkan Approval', async () => {
       try {
@@ -4008,9 +4302,15 @@
       }
     });
     $('#btn-copy-appr-url').addEventListener('click', () => copyText(approvalEndpointUrl(), 'Endpoint Approval'));
+    let apprAnalystTimer = null;
     $('#appr-analyst-name').addEventListener('input', (e) => {
       state.analystName = e.target.value;
       persist();
+      renderApprovalCreatorOptions();
+      if (state.view === 'approvals' && (state.approvalCreatorFilter === 'others' || state.approvalCreatorFilter === 'me')) {
+        clearTimeout(apprAnalystTimer);
+        apprAnalystTimer = setTimeout(() => fetchApprovals(true, { notifyNew: false }), 250);
+      }
     });
     $('#btn-rejection-open-tab').addEventListener('click', () => {
       state.approvalStatusFilter = 'denied';
@@ -4051,19 +4351,11 @@
 
     document.addEventListener('keydown', (e) => {
       const authVisible = $('#auth-screen') && !$('#auth-screen').hidden;
-      const rawModalOpen = $('#raw-json-modal') && !$('#raw-json-modal').hidden;
-      const exModalOpen = $('#exclude-preview-modal') && !$('#exclude-preview-modal').hidden;
       const userModalOpen = $('#user-modal') && !$('#user-modal').hidden;
-      const anyModalOpen = rawModalOpen || exModalOpen || userModalOpen;
+      const anyModalOpen = userModalOpen;
 
       if (e.key === 'Escape') {
-        if (rawModalOpen) {
-          e.preventDefault();
-          $('#btn-close-raw-json')?.click();
-        } else if (exModalOpen) {
-          e.preventDefault();
-          $('#btn-close-ex-modal')?.click();
-        } else if ($('#app-shell')?.classList.contains('sidebar-open')) {
+        if ($('#app-shell')?.classList.contains('sidebar-open')) {
           e.preventDefault();
           setSidebarOpen(false);
         } else if (userModalOpen) {
@@ -4088,12 +4380,6 @@
           const searchMap = {
             history: '#hist-search',
             approvals: '#appr-search',
-            triage: '#trg-search',
-            'triage-24h': '#b24-search',
-            'live-feed': '#live-search',
-            'triage-history': '#trghist-search',
-            'triage-exclusions': '#ex-search',
-            'triage-inspector': '#insp-search',
           };
           const targetSearch = searchMap[state.view] ? $(searchMap[state.view]) : null;
           if (targetSearch && !targetSearch.hidden) {
@@ -4172,10 +4458,10 @@
         }
       }
     }
-    for (const fn of bridgeAuthListeners) { try { fn(state.currentUser); } catch {} }
+    await consumeProvidenceHandoffFromUrl();
   }
 
-  function promoteTriageAlertsToForm({ tenant, chunks, workspace } = {}) {
+  function importHandoffAlertsToForm({ tenant, chunks, workspace } = {}) {
     const targetWs = workspace === 'asoc' ? 'asoc' : (workspace === 'soc' ? 'soc' : state.activeWorkspace);
     if (state.activeWorkspace !== targetWs) switchWorkspace(targetWs);
     switchView('queue');
@@ -4244,65 +4530,59 @@
     };
   }
 
-  function previewNextCardMeta(tenant, ws = state.activeWorkspace) {
-    const targetWs = ws === 'soc' ? 'soc' : 'asoc';
-    const w = wsState(targetWs);
-    const tkKey = roleKey('ticket', targetWs);
-    const tnKey = roleKey('tenant', targetWs);
-    const cidKey = roleKey('caseId', targetWs);
-    let resolvedTenant = String(tenant || '').trim();
-    const tenantField = w.settings.fields.find((f) => f.key === tnKey);
-    if (tenantField && Array.isArray(tenantField.options) && resolvedTenant) {
-      const low = resolvedTenant.toLowerCase();
-      const matchedOpt = tenantField.options.find((opt) => String(opt).toLowerCase() === low || String(opt).toLowerCase().includes(low) || low.includes(String(opt).toLowerCase()));
-      if (matchedOpt) resolvedTenant = matchedOpt;
+  async function consumeProvidenceHandoffFromUrl() {
+    let rawParam = '';
+    try {
+      const sp = new URLSearchParams(window.location.search);
+      rawParam = String(sp.get('providenceHandoff') || '').trim();
+    } catch {
+      return;
+    }
+    if (!rawParam) return;
+
+    try {
+      const cleanUrl = new URL(window.location.href);
+      cleanUrl.searchParams.delete('providenceHandoff');
+      window.history.replaceState({}, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
+    } catch {}
+
+    let handoffUrl;
+    try {
+      handoffUrl = new URL(rawParam);
+    } catch {
+      toast({ type: 'error', title: 'URL handoff Providence tidak valid' });
+      return;
+    }
+    if ((handoffUrl.protocol !== 'http:' && handoffUrl.protocol !== 'https:') || !handoffUrl.pathname.includes('/api/triage/handoff/')) {
+      toast({ type: 'error', title: 'Endpoint handoff Providence tidak valid' });
+      return;
     }
 
-    let ticketNumber = null;
-    if (tkKey && tnKey && resolvedTenant && N.computeQueueTickets && w.settings.autoNumber !== false) {
-      const tempCards = w.cards.map((c) => ({ id: c.id, status: c.status, ticketAuto: c.ticketAuto, values: { ...c.values } }));
-      const tempCard = { id: '__preview__', status: 'idle', ticketAuto: true, values: { [tnKey]: resolvedTenant } };
-      tempCards.push(tempCard);
-      N.computeQueueTickets(tempCards, w.counters.ticketsByTenant || {}, {
-        autoNumber: true,
-        ticketKey: tkKey,
-        tenantKey: tnKey,
+    try {
+      const res = await fetch(handoffUrl.toString());
+      const json = safeJson(await res.text());
+      if (!res.ok || !json?.handoff) {
+        throw new Error(json?.error || ('HTTP ' + res.status));
+      }
+      const h = json.handoff;
+      const info = importHandoffAlertsToForm({
+        tenant: h.tenant,
+        chunks: h.chunks,
+        workspace: h.workspace,
       });
-      ticketNumber = tempCard.values[tkKey] || null;
+      toast({
+        type: 'success',
+        title: `Kartu form diimpor dari Providence (${info.tenant || '—'})`,
+        body: `${info.cardCount} kartu siap dikirim pada workspace ${String(info.workspace || 'asoc').toUpperCase()}.`,
+      });
+    } catch (err) {
+      toast({
+        type: 'error',
+        title: 'Gagal mengambil data handoff dari Providence',
+        body: err.message + ' — gunakan tombol Salin Raw Alert JSON di Providence sebagai cadangan.',
+      });
     }
-
-    let irisCaseId = null;
-    if (targetWs === 'soc' && cidKey && N.nextValue) {
-      let cursor = w.counters.lastIrisCaseId || null;
-      for (const prev of w.cards) {
-        const pv = String(prev.values[cidKey] ?? '').trim();
-        if (pv && N.lastNumber(pv) != null) cursor = pv;
-      }
-      irisCaseId = cursor ? N.nextValue(cursor) : null;
-    }
-    return { workspace: targetWs, tenant: resolvedTenant, ticketNumber, irisCaseId };
   }
-
-  window.DipteraBridge = {
-    apiFetch,
-    toast,
-    copyText,
-    fmtWib,
-    esc,
-    switchView,
-    previewNextCardMeta,
-    promoteTriageAlertsToForm,
-    getActiveWorkspace: () => state.activeWorkspace,
-    getKnownTenants: () => wsState(state.activeWorkspace).counters?.tenants || [],
-    onViewChange: (fn) => { if (typeof fn === 'function') bridgeViewListeners.push(fn); },
-    onAuthReady: (fn) => {
-      if (typeof fn === 'function') {
-        bridgeAuthListeners.push(fn);
-        if (state.appStarted) fn(state.currentUser);
-      }
-    },
-    onLogout: (fn) => { if (typeof fn === 'function') bridgeLogoutListeners.push(fn); },
-  };
 
   async function init() {
     loadLocalState();

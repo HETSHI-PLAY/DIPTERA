@@ -64,13 +64,15 @@ async function main() {
       assert.match(app.headers['content-type'] || '', /javascript/);
       assert.match(app.body, /Diptera/);
 
-      const triageUi = await request(port, '/js/triage-ui.js');
-      assert.equal(triageUi.status, 200);
-      assert.match(triageUi.headers['content-type'] || '', /javascript/);
-
       const extractJs = await request(port, '/js/extract.js');
       assert.equal(extractJs.status, 200);
       assert.match(extractJs.headers['content-type'] || '', /javascript/);
+
+      const triageUiRemoved = await request(port, '/js/triage-ui.js');
+      assert.equal(triageUiRemoved.status, 404);
+
+      const triageApiRemoved = await request(port, '/api/triage/queue');
+      assert.equal(triageApiRemoved.status, 404);
 
       const numberingJs = await request(port, '/js/numbering.js');
       assert.equal(numberingJs.status, 200);

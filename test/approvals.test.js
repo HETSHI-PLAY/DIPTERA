@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 
-const { createServer, resolveResumeUrl } = require('../src/server.js');
+const { createServer, createStore, resolveResumeUrl } = require('../src/server.js');
 
 function req(port, method, urlPath, body, extraHeaders = {}) {
   return new Promise((resolve, reject) => {
@@ -450,11 +450,14 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.ok(htmlRes.text.includes('id="view-approvals"'));
     assert.ok(htmlRes.text.includes('id="approvals-list"'));
     assert.ok(htmlRes.text.includes('id="rejection-banner"'));
+    assert.ok(htmlRes.text.includes('id="appr-filter-creator"'));
+    assert.ok(htmlRes.text.includes('id="btn-appr-others-only"'));
 
     const jsRes = await req(port, 'GET', '/js/app.js');
     assert.equal(jsRes.status, 200);
     assert.ok(jsRes.text.includes('submitApprovalDecision'));
     assert.ok(jsRes.text.includes('renderApprovalsList'));
+    assert.ok(jsRes.text.includes('renderApprovalCreatorOptions'));
     assert.ok(jsRes.text.includes('renderRejectionBanner'));
     assert.ok(jsRes.text.includes('completeRejection'));
     assert.ok(jsRes.text.includes('markApprovalRevised'));
@@ -639,7 +642,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     // 9. Resume host/port rewrite (default port fix, auto cross-host preservation, & APPROVAL_REWRITE_RESUME_HOST=always)
     assert.equal(
       resolveResumeUrl(
-        'http://10.20.100.65:5688/webhook-waiting/6295?signature=abc',
+        'http://10.20.100.65:9999/webhook-waiting/6295?signature=abc',
         'http://10.20.100.134:5678',
         'auto',
         ['http://10.20.100.65:5678', 'http://10.20.100.134:5678'],
@@ -713,7 +716,65 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
       fs.rmSync(rewriteAlwaysDir, { recursive: true, force: true });
     }
 
-    // 10. Bulk clear History & Approvals endpoints
+    // 10. Creator filter (createdBy, others, me, unknown, creators list)
+    await req(port, 'DELETE', '/api/approvals?workspace=all&status=all');
+    const c1 = await req(port, 'POST', '/api/approvals', {
+      workspace: 'asoc',
+      resumeUrl: `${mockBase}/webhook/creator-1`,
+      caseName: 'Case Analis Satu',
+      createdByUserId: 'usr_1',
+      createdByUsername: 'user1',
+      createdByName: 'Analis Satu',
+    });
+    assert.equal(c1.status, 201);
+    const c2 = await req(port, 'POST', '/api/approvals', {
+      workspace: 'asoc',
+      resumeUrl: `${mockBase}/webhook/creator-2`,
+      caseName: 'Case Analis Dua',
+      createdByUserId: 'usr_2',
+      createdByUsername: 'user2',
+      createdByName: 'Analis Dua',
+    });
+    assert.equal(c2.status, 201);
+    const c3 = await req(port, 'POST', '/api/approvals', {
+      workspace: 'asoc',
+      resumeUrl: `${mockBase}/webhook/creator-unknown`,
+      caseName: 'Case Tanpa Pembuat',
+    });
+    assert.equal(c3.status, 201);
+
+    const allCreatorsRes = await req(port, 'GET', '/api/approvals?status=pending');
+    assert.equal(allCreatorsRes.status, 200);
+    assert.equal(allCreatorsRes.json.items.length, 3);
+    assert.equal(allCreatorsRes.json.hasUnknownCreator, true);
+    assert.ok(Array.isArray(allCreatorsRes.json.creators));
+    assert.equal(allCreatorsRes.json.creators.length, 2);
+    assert.deepEqual(
+      allCreatorsRes.json.creators.map((x) => ({ name: x.name, pendingCount: x.pendingCount, totalCount: x.totalCount })),
+      [
+        { name: 'Analis Dua', pendingCount: 1, totalCount: 1 },
+        { name: 'Analis Satu', pendingCount: 1, totalCount: 1 },
+      ],
+    );
+
+    const byUser2 = await req(port, 'GET', '/api/approvals?status=pending&createdBy=user2');
+    assert.equal(byUser2.status, 200);
+    assert.deepEqual(byUser2.json.items.map((x) => x.caseName), ['Case Analis Dua']);
+
+    const othersForUser1 = await req(port, 'GET', '/api/approvals?status=pending&createdBy=others&currentAnalyst=Analis+Satu');
+    assert.equal(othersForUser1.status, 200);
+    assert.ok(!othersForUser1.json.items.some((x) => x.caseName === 'Case Analis Satu'));
+    assert.equal(othersForUser1.json.items.length, 2);
+
+    const meForUser1 = await req(port, 'GET', '/api/approvals?status=pending&createdBy=me&currentAnalyst=Analis+Satu');
+    assert.equal(meForUser1.status, 200);
+    assert.deepEqual(meForUser1.json.items.map((x) => x.caseName), ['Case Analis Satu']);
+
+    const unknownOnly = await req(port, 'GET', '/api/approvals?status=pending&createdBy=unknown');
+    assert.equal(unknownOnly.status, 200);
+    assert.deepEqual(unknownOnly.json.items.map((x) => x.caseName), ['Case Tanpa Pembuat']);
+
+    // 11. Bulk clear History & Approvals endpoints
     const clrHist = await req(port, 'DELETE', '/api/history?workspace=asoc');
     assert.equal(clrHist.status, 200);
     assert.equal(clrHist.json.ok, true);
@@ -723,7 +784,110 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(clrAppr.json.ok, true);
     assert.equal(clrAppr.json.counts.total, 0);
 
-    console.log('ALL_APPROVAL_TESTS_PASSED (10/10)');
+    // 12. Server-persisted Workspace & Webhook Settings (GET/POST /api/settings, /config.js, /api/state, decideApproval)
+    const setTmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'diptera-settings-'));
+    const setEnv = {
+      DEFAULT_WORKSPACE: 'asoc',
+      ASOC_N8N_BASE_URL: 'http://10.20.100.65:5678',
+      SOC_N8N_BASE_URL: 'http://10.20.100.134:5678',
+      APPROVAL_REWRITE_RESUME_HOST: 'port',
+    };
+    const setServer1 = createServer({ dataDir: setTmpDir, env: setEnv });
+    await new Promise((r) => setServer1.listen(0, '127.0.0.1', r));
+    const setPort1 = setServer1.address().port;
+    try {
+      const initGet = await req(setPort1, 'GET', '/api/settings');
+      assert.equal(initGet.status, 200);
+      assert.equal(initGet.json.settings.workspaces.asoc.baseUrl, 'http://10.20.100.65:5678');
+      assert.equal(initGet.json.settings.approvalRewriteMode, 'port');
+
+      const badSave = await req(setPort1, 'POST', '/api/settings', {
+        workspace: 'asoc',
+        baseUrl: 'not-a-valid-url',
+      });
+      assert.equal(badSave.status, 400);
+
+      const goodSave = await req(setPort1, 'POST', '/api/settings', {
+        workspace: 'asoc',
+        baseUrl: 'http://10.20.99.10:5678/',
+        webhookBaseUrl: `${mockBase}/`,
+        formPath: 'custom-alpha',
+        irisBaseUrl: 'https://10.20.99.20/',
+        callbackUrl: 'http://10.20.99.50:8787/api/n8n-callback/',
+        caseIdMode: 'manual',
+        publicUrl: 'http://10.20.99.50:8787/',
+        approvalRewriteMode: 'auto',
+        updatedBy: 'Analis Pengaturan',
+      });
+      assert.equal(goodSave.status, 200);
+      assert.equal(goodSave.json.ok, true);
+      assert.equal(goodSave.json.settings.publicUrl, 'http://10.20.99.50:8787');
+      assert.equal(goodSave.json.settings.approvalRewriteMode, 'auto');
+      assert.equal(goodSave.json.settings.updatedBy, 'Analis Pengaturan');
+      assert.ok(goodSave.json.settings.updatedAt);
+      assert.equal(goodSave.json.settings.workspaces.asoc.baseUrl, 'http://10.20.99.10:5678');
+      assert.equal(goodSave.json.settings.workspaces.asoc.webhookBaseUrl, mockBase);
+      assert.equal(goodSave.json.settings.workspaces.asoc.callbackUrl, 'http://10.20.99.50:8787/api/n8n-callback');
+      assert.equal(goodSave.json.settings.workspaces.asoc.caseIdMode, 'manual');
+
+      const stateAfterSave = await req(setPort1, 'GET', '/api/state');
+      assert.equal(stateAfterSave.status, 200);
+      assert.equal(stateAfterSave.json.globalSettings.publicUrl, 'http://10.20.99.50:8787');
+      assert.equal(stateAfterSave.json.workspaces.asoc.settings.webhookBaseUrl, mockBase);
+
+      const cfgAfterSave = await req(setPort1, 'GET', '/config.js');
+      assert.equal(cfgAfterSave.status, 200);
+      assert.ok(cfgAfterSave.text.includes('http://10.20.99.10:5678'));
+      assert.ok(cfgAfterSave.text.includes(mockBase));
+      assert.ok(cfgAfterSave.text.includes('http://10.20.99.50:8787'));
+
+      // Create approval pointing at mismatched n8n host; verify decideApproval follows saved webhookBaseUrl
+      const apprBySettings = await req(setPort1, 'POST', '/api/approvals', {
+        workspace: 'asoc',
+        resumeUrl: 'http://10.20.100.134:5678/webhook-waiting/from-settings-test',
+        caseName: 'Webhook From Settings',
+      });
+      assert.equal(apprBySettings.status, 201);
+      const beforeSetCalls = mockWebhookCalls.length;
+      const decideBySettings = await req(setPort1, 'POST', `/api/approvals/${apprBySettings.json.approval.id}/decide`, {
+        decision: 'approve',
+      });
+      assert.equal(decideBySettings.status, 200);
+      assert.equal(decideBySettings.json.approval.status, 'approved');
+      assert.equal(mockWebhookCalls.length, beforeSetCalls + 1);
+      assert.equal(mockWebhookCalls[mockWebhookCalls.length - 1].pathname, '/webhook-waiting/from-settings-test');
+
+      // Reload a fresh store instance from disk and verify persistence
+      assert.equal(fs.existsSync(path.join(setTmpDir, 'workspace-settings.json')), true);
+      const reloadedStore = createStore(setTmpDir, setEnv);
+      await reloadedStore.ready;
+      const reloadedSettings = reloadedStore.getWorkspaceSettings();
+      assert.equal(reloadedSettings.workspaces.asoc.baseUrl, 'http://10.20.99.10:5678');
+      assert.equal(reloadedSettings.workspaces.asoc.webhookBaseUrl, mockBase);
+      assert.equal(reloadedSettings.publicUrl, 'http://10.20.99.50:8787');
+      await reloadedStore.close();
+
+      // Reset workspace reverts overrides back to env defaults
+      const resetRes = await req(setPort1, 'POST', '/api/settings', {
+        workspace: 'asoc',
+        resetWorkspace: true,
+      });
+      assert.equal(resetRes.status, 200);
+      assert.equal(resetRes.json.settings.workspaces.asoc.baseUrl, 'http://10.20.100.65:5678');
+      assert.equal(resetRes.json.settings.workspaces.asoc.webhookBaseUrl, '');
+      assert.equal(resetRes.json.settings.workspaces.asoc.formPath, 'alpha-form');
+
+      // Verify Pengaturan HTML exposes all configurable URL & webhook controls
+      const htmlContent = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+      for (const id of ['set-base-url', 'set-webhook-base-url', 'set-callback-url', 'set-public-url', 'set-approval-rewrite-mode']) {
+        assert.ok(htmlContent.includes(`id="${id}"`), `Missing #${id} in public/index.html`);
+      }
+    } finally {
+      setServer1.close();
+      fs.rmSync(setTmpDir, { recursive: true, force: true });
+    }
+
+    console.log('ALL_APPROVAL_TESTS_PASSED (12/12)');
   } finally {
     server.close();
     secServer.close();

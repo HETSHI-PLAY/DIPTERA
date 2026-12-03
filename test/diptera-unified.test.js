@@ -179,7 +179,14 @@ function req(port, method, urlPath, body) {
     assert.equal(parsedHtml.caseId, '2675');
     assert.equal(parsedHtml.severity, 'HIGH');
 
-    console.log('ALL_UNIFIED_DIPTERA_TESTS_PASSED (8/8)');
+    // 9. AI Triage dipindahkan ke Providence + handoff receiver aktif di Diptera
+    const html = fs.readFileSync(path.join(__dirname, '..', 'public', 'index.html'), 'utf8');
+    const appJs = fs.readFileSync(path.join(__dirname, '..', 'public', 'js', 'app.js'), 'utf8');
+    assert.equal(html.includes('view-triage'), false);
+    assert.equal(html.includes('triage-ui.js'), false);
+    assert.equal(appJs.includes('consumeProvidenceHandoffFromUrl'), true);
+
+    console.log('ALL_UNIFIED_DIPTERA_TESTS_PASSED (9/9)');
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });
