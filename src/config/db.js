@@ -100,6 +100,15 @@ const SCHEMA_STATEMENTS = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_rejections_status_created ON rejections (status, created_at DESC)`,
+  `CREATE TABLE IF NOT EXISTS history_raw_logs (
+    history_id TEXT PRIMARY KEY REFERENCES history_entries(id) ON DELETE CASCADE,
+    workspace TEXT NOT NULL DEFAULT 'asoc',
+    raw_log TEXT NOT NULL,
+    size_bytes INTEGER NOT NULL DEFAULT 0,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    expires_at TIMESTAMPTZ NOT NULL
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_history_raw_logs_expires ON history_raw_logs (expires_at)`,
 ];
 
 function hasPostgresConfig(env = process.env) {
@@ -408,6 +417,65 @@ function createPostgresBackend(options = {}) {
     await query('DELETE FROM rejections WHERE id = $1', [id]);
   }
 
+  async function upsertHistoryRawLog({ historyId, workspace = 'asoc', rawLog, sizeBytes = 0, createdAt, expiresAt }) {
+    const now = new Date().toISOString();
+    await query(
+      `INSERT INTO history_raw_logs (history_id, workspace, raw_log, size_bytes, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz)
+       ON CONFLICT (history_id) DO UPDATE SET
+         workspace = EXCLUDED.workspace,
+         raw_log = EXCLUDED.raw_log,
+         size_bytes = EXCLUDED.size_bytes,
+         expires_at = EXCLUDED.expires_at`,
+      [
+        String(historyId),
+        String(workspace || 'asoc'),
+        String(rawLog),
+        Number(sizeBytes) || Buffer.byteLength(String(rawLog), 'utf8'),
+        asIso(createdAt, now),
+        asIso(expiresAt, new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()),
+      ],
+    );
+  }
+
+  async function getHistoryRawLog(historyId) {
+    const res = await query(
+      `SELECT history_id, workspace, raw_log, size_bytes, created_at, expires_at
+       FROM history_raw_logs
+       WHERE history_id = $1 AND expires_at > NOW()`,
+      [String(historyId)],
+    );
+    return res.rows?.[0] || null;
+  }
+
+  async function loadRawLogMeta() {
+    const res = await query(
+      `SELECT history_id, workspace, size_bytes, created_at, expires_at
+       FROM history_raw_logs
+       WHERE expires_at > NOW()`,
+    );
+    return (res.rows || []).map((row) => ({
+      historyId: String(row.history_id),
+      workspace: String(row.workspace || 'asoc'),
+      sizeBytes: Number(row.size_bytes) || 0,
+      createdAt: asIso(row.created_at),
+      expiresAt: asIso(row.expires_at),
+    }));
+  }
+
+  async function deleteHistoryRawLog(historyId) {
+    await query('DELETE FROM history_raw_logs WHERE history_id = $1', [String(historyId)]);
+  }
+
+  async function pruneExpiredRawLogs() {
+    const res = await query(
+      `DELETE FROM history_raw_logs
+       WHERE expires_at <= NOW()
+       RETURNING history_id`,
+    );
+    return (res.rows || []).map((r) => String(r.history_id));
+  }
+
   async function close() {
     if (closed) return;
     closed = true;
@@ -424,6 +492,11 @@ function createPostgresBackend(options = {}) {
     upsertWorkspaceCounter,
     upsertHistory,
     deleteHistory,
+    upsertHistoryRawLog,
+    getHistoryRawLog,
+    loadRawLogMeta,
+    deleteHistoryRawLog,
+    pruneExpiredRawLogs,
     upsertApproval,
     deleteApproval,
     upsertRejection,

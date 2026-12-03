@@ -392,18 +392,150 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(getCall.query.reason, 'LGTM');
     assert.equal(getCall.query.decidedBy, 'Citra');
 
-    // 5. Auto-expire past deadline & n8n 404 expiredHint + manual PATCH expired
+    // 5. Dual-tab expiry (appears in BOTH pending & expired, still approvable) + n8n 404 expiredHint + /api/approvals/expired
     const pastDeadline = await req(port, 'POST', '/api/approvals', {
       resumeUrl: `${mockBase}/webhook-waiting/exec-past-404`,
+      caseId: 501,
       caseName: 'Already Expired Case',
       deadlineAt: new Date(Date.now() - 5000).toISOString(),
     });
     assert.equal(pastDeadline.status, 201);
     const pastId = pastDeadline.json.approval.id;
+    assert.equal(pastDeadline.json.approval.status, 'pending');
+    assert.equal(pastDeadline.json.approval.isExpired, true);
+
     const pastList = await req(port, 'GET', `/api/approvals?status=expired`);
-    assert.ok(pastList.json.items.some((x) => x.id === pastId));
-    const decideExpired = await req(port, 'POST', `/api/approvals/${pastId}/decide`, { decision: 'approve' });
-    assert.equal(decideExpired.status, 409);
+    assert.ok(pastList.json.items.some((x) => x.id === pastId), 'Expired item must appear in Kedaluwarsa tab');
+    const pastPendList = await req(port, 'GET', `/api/approvals?status=pending`);
+    assert.ok(pastPendList.json.items.some((x) => x.id === pastId), 'Expired item must ALSO stay in Menunggu tab so it can still be approved');
+    assert.ok(pastPendList.json.counts.pending >= 1 && pastPendList.json.counts.expired >= 1);
+
+    const decideExpired = await req(port, 'POST', `/api/approvals/${pastId}/decide`, { decision: 'approve', decidedBy: 'LateApprover' });
+    assert.equal(decideExpired.status, 200);
+    assert.equal(decideExpired.json.approval.status, 'approved');
+    const afterExpApprove = await req(port, 'GET', `/api/approvals?status=expired`);
+    assert.equal(afterExpApprove.json.items.some((x) => x.id === pastId), false);
+
+    // n8n /api/approvals/expired marks active item expired while preserving pending status
+    const liveExpireTarget = await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-live-exp-502`,
+      execId: '502',
+      caseId: 502,
+      caseName: 'Live Expiry Notification',
+      deadlineAt: new Date(Date.now() + 3600000).toISOString(),
+    });
+    assert.equal(liveExpireTarget.status, 201);
+    const liveExpId = liveExpireTarget.json.approval.id;
+    const markExpWebhook = await req(port, 'POST', '/api/approvals/expired', {
+      execId: '502',
+      caseId: 502,
+      resumeUrl: `${mockBase}/webhook-waiting/exec-live-exp-502-wait2`,
+    });
+    assert.equal(markExpWebhook.status, 200);
+    assert.equal(markExpWebhook.json.approval.id, liveExpId);
+    assert.equal(markExpWebhook.json.approval.status, 'pending');
+    assert.equal(markExpWebhook.json.approval.isExpired, true);
+    assert.equal(markExpWebhook.json.approval.expiredNotifiedByN8n, true);
+    assert.equal(markExpWebhook.json.approval.resumeUrl, `${mockBase}/webhook-waiting/exec-live-exp-502-wait2`);
+
+    // 5b. Auto-cancel Batch 1 when Batch 2 enters for same irisCaseId
+    const batch1 = await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-batch1-601`,
+      execId: '601',
+      caseId: 601,
+      caseName: 'Batch 1 Case 601',
+    });
+    assert.equal(batch1.status, 201);
+    const batch1Id = batch1.json.approval.id;
+    const callsBeforeSupersede = mockWebhookCalls.length;
+
+    const batch2 = await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-batch2-602`,
+      execId: '602',
+      caseId: 601,
+      caseName: 'Batch 2 Case 601',
+    });
+    assert.equal(batch2.status, 201);
+    assert.equal(batch2.json.cancelledSuperseded, 1);
+    const cancelCall = mockWebhookCalls[callsBeforeSupersede];
+    assert.equal(cancelCall.pathname, '/webhook-waiting/exec-batch1-601');
+    assert.equal(cancelCall.body.decision, 'cancel');
+    assert.equal(cancelCall.body.cancelled, true);
+    const batch1After = await req(port, 'GET', `/api/approvals/${batch1Id}`);
+    assert.equal(batch1After.json.approval.status, 'cancelled');
+
+    // 5c. Auto-cancel on DELETE /api/approvals/:id
+    const delTarget = await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-del-603`,
+      execId: '603',
+      caseId: 603,
+      caseName: 'Delete Tab Cancel Test',
+    });
+    assert.equal(delTarget.status, 201);
+    const callsBeforeDel = mockWebhookCalls.length;
+    const delRes = await req(port, 'DELETE', `/api/approvals/${delTarget.json.approval.id}`);
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.json.cancelledExecutions, 1);
+    assert.equal(mockWebhookCalls[callsBeforeDel].pathname, '/webhook-waiting/exec-del-603');
+    assert.equal(mockWebhookCalls[callsBeforeDel].body.decision, 'cancel');
+
+    // 5d. Explicit delete decision + Pre-delete Closed-case guard callback (/api/approvals/delete-result)
+    const expOpenForDel = await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-del-open-604`,
+      execId: '604',
+      caseId: 604,
+      caseName: 'Open Case Delete OK',
+      deadlineAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const expOpenId = expOpenForDel.json.approval.id;
+    setTimeout(() => {
+      req(port, 'POST', '/api/approvals/delete-result', {
+        approvalId: expOpenId,
+        caseId: 604,
+        deleted: true,
+        status: 'deleted',
+        irisCaseState: 'Deleted',
+      }).catch(() => {});
+    }, 30);
+    const delOpenDecide = await req(port, 'POST', `/api/approvals/${expOpenId}/decide`, {
+      decision: 'delete',
+      decidedBy: 'Wira',
+    });
+    assert.equal(delOpenDecide.status, 200);
+    assert.equal(delOpenDecide.json.deleted, true);
+    assert.equal(delOpenDecide.json.approval.status, 'deleted');
+
+    const expClosedForDel = await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-del-closed-605`,
+      execId: '605',
+      caseId: 605,
+      caseName: 'Closed Case Delete Blocked',
+      deadlineAt: new Date(Date.now() - 1000).toISOString(),
+    });
+    const expClosedId = expClosedForDel.json.approval.id;
+    setTimeout(() => {
+      req(port, 'POST', '/api/approvals/delete-result', {
+        approvalId: expClosedId,
+        caseId: 605,
+        deleted: false,
+        blocked: true,
+        status: 'delete_blocked',
+        irisCaseState: 'Closed',
+        warning: 'Penghapusan dibatalkan: Case #605 sudah berstatus Closed di DFIR-IRIS.',
+      }).catch(() => {});
+    }, 30);
+    const delClosedDecide = await req(port, 'POST', `/api/approvals/${expClosedId}/decide`, {
+      decision: 'delete',
+      decidedBy: 'Wira',
+    });
+    assert.equal(delClosedDecide.status, 409);
+    assert.equal(delClosedDecide.json.blocked, true);
+    assert.match(delClosedDecide.json.warning, /Closed/i);
+    assert.equal(delClosedDecide.json.approval.deleteBlocked, true);
+    const callsBeforeRetryDel = mockWebhookCalls.length;
+    const delClosedRetry = await req(port, 'POST', `/api/approvals/${expClosedId}/decide`, { decision: 'delete' });
+    assert.equal(delClosedRetry.status, 409);
+    assert.equal(mockWebhookCalls.length, callsBeforeRetryDel);
 
     // n8n returns 404 on resume -> Diptera returns 502 with expiredHint: true
     mockBehavior = { status: 404, body: { message: 'Execution not found' } };
@@ -438,6 +570,11 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     const secOk = await req(secPort, 'POST', '/api/approvals', { resumeUrl: `${mockBase}/webhook-waiting/sec-1` }, { 'X-Diptera-Secret': 'super-secret-token' });
     assert.equal(secOk.status, 201);
 
+    const expUnauth = await req(secPort, 'POST', '/api/approvals/expired', { resumeUrl: `${mockBase}/webhook-waiting/sec-1` });
+    assert.equal(expUnauth.status, 401);
+    const delResUnauth = await req(secPort, 'POST', '/api/approvals/delete-result', { approvalId: 'x', deleted: true });
+    assert.equal(delResUnauth.status, 401);
+
     const rejUnauth = await req(secPort, 'POST', '/api/rejections', { caseName: 'Unauth Rejection' });
     assert.equal(rejUnauth.status, 401);
     const rejSecOk = await req(secPort, 'POST', '/api/rejections', { caseName: 'Auth Rejection' }, { 'X-Diptera-Secret': 'super-secret-token' });
@@ -458,6 +595,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.ok(jsRes.text.includes('renderRejectionBanner'));
     assert.ok(jsRes.text.includes('completeRejection'));
     assert.ok(jsRes.text.includes('markApprovalRevised'));
+    assert.ok(jsRes.text.includes('Hapus Case IRIS'));
 
     const cssRes = await req(port, 'GET', '/css/styles.css');
     assert.equal(cssRes.status, 200);
@@ -723,7 +861,83 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(clrAppr.json.ok, true);
     assert.equal(clrAppr.json.counts.total, 0);
 
-    console.log('ALL_APPROVAL_TESTS_PASSED (10/10)');
+    // 11. Creator enrichment from history, creator filter, and sorting (newest/oldest/case_desc/case_asc)
+    await req(port, 'POST', '/api/history', {
+      id: 'sort_job_1',
+      workspace: 'asoc',
+      tenant: 'petra',
+      irisCaseId: '#2701',
+      status: 'done',
+      createdByName: 'Afif',
+      createdByUsername: 'afif',
+    });
+    await req(port, 'POST', '/api/history', {
+      id: 'sort_job_2',
+      workspace: 'asoc',
+      tenant: 'sgu',
+      irisCaseId: '#2710',
+      status: 'done',
+      createdByName: 'Wira',
+      createdByUsername: 'wira',
+    });
+
+    const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+    await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-sort-1`,
+      execId: '701',
+      jobId: 'sort_job_1',
+      caseId: 2701,
+      caseName: 'Sort Case #2701',
+    });
+    await sleepMs(15);
+    await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-sort-2`,
+      execId: '702',
+      jobId: 'sort_job_2',
+      caseId: 2710,
+      caseName: 'Sort Case #2710',
+    });
+    await sleepMs(15);
+    await req(port, 'POST', '/api/approvals', {
+      resumeUrl: `${mockBase}/webhook-waiting/exec-sort-3`,
+      execId: '703',
+      caseId: 2705,
+      caseName: 'Sort Case #2705',
+      createdByName: 'Afif',
+    });
+
+    const listNewest = await req(port, 'GET', '/api/approvals?status=pending&sort=newest');
+    assert.equal(listNewest.status, 200);
+    assert.deepEqual(listNewest.json.items.map((x) => x.irisCaseId), ['#2705', '#2710', '#2701']);
+    assert.deepEqual(listNewest.json.items.map((x) => x.createdByName), ['Afif', 'Wira', 'Afif']);
+    assert.deepEqual(listNewest.json.creators, ['Afif', 'Wira']);
+
+    const listOldest = await req(port, 'GET', '/api/approvals?status=pending&sort=oldest');
+    assert.equal(listOldest.status, 200);
+    assert.deepEqual(listOldest.json.items.map((x) => x.irisCaseId), ['#2701', '#2710', '#2705']);
+
+    const listCaseDesc = await req(port, 'GET', '/api/approvals?status=pending&sort=case_desc');
+    assert.equal(listCaseDesc.status, 200);
+    assert.deepEqual(listCaseDesc.json.items.map((x) => x.irisCaseId), ['#2710', '#2705', '#2701']);
+
+    const listCaseAsc = await req(port, 'GET', '/api/approvals?status=pending&sort=case_asc');
+    assert.equal(listCaseAsc.status, 200);
+    assert.deepEqual(listCaseAsc.json.items.map((x) => x.irisCaseId), ['#2701', '#2705', '#2710']);
+
+    const filterCreator = await req(port, 'GET', '/api/approvals?status=pending&creator=Afif&sort=case_asc');
+    assert.equal(filterCreator.status, 200);
+    assert.deepEqual(filterCreator.json.items.map((x) => x.irisCaseId), ['#2701', '#2705']);
+
+    const uiHtml = await req(port, 'GET', '/');
+    assert.match(uiHtml.text, /appr-sort/);
+    assert.match(uiHtml.text, /appr-filter-creator/);
+    const uiCss = await req(port, 'GET', '/css/styles.css');
+    assert.match(uiCss.text, /appr-creator-badge/);
+    const uiJs = await req(port, 'GET', '/js/app.js');
+    assert.match(uiJs.text, /appr-creator-badge/);
+    assert.match(uiJs.text, /approvalSort/);
+
+    console.log('ALL_APPROVAL_TESTS_PASSED (11/11)');
   } finally {
     server.close();
     secServer.close();

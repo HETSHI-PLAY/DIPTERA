@@ -58,6 +58,10 @@ const MAX_HISTORY = 1000;
 const MAX_APPROVALS = 1000;
 const MAX_REJECTIONS = 500;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_LOG_BODY_BYTES = 10 * 1024 * 1024;
+const MAX_RAW_LOG_CHARS = 8 * 1024 * 1024;
+const DEFAULT_RAW_LOG_TTL_MS = 24 * 60 * 60 * 1000;
+const RAW_LOG_PRUNE_INTERVAL_MS = 15 * 60 * 1000;
 const DEFAULT_APPROVAL_RESUME_TIMEOUT_MS = 45000;
 const WORKSPACES = ['asoc', 'soc'];
 
@@ -413,8 +417,14 @@ function atomicWriteJson(filePath, data) {
 function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = {}) {
   const countersPath = path.join(dataDir, 'counters.json');
   const historyPath = path.join(dataDir, 'history.json');
+  const historyLogsPath = path.join(dataDir, 'history-logs.json');
   const approvalsPath = path.join(dataDir, 'approvals.json');
   const rejectionsPath = path.join(dataDir, 'rejections.json');
+  const rawLogTtlMsRaw = Number(env.RAW_LOG_TTL_MS);
+  const rawLogTtlHoursRaw = Number(env.RAW_LOG_TTL_HOURS);
+  const rawLogTtlMs = (Number.isFinite(rawLogTtlMsRaw) && rawLogTtlMsRaw > 0)
+    ? rawLogTtlMsRaw
+    : ((Number.isFinite(rawLogTtlHoursRaw) && rawLogTtlHoursRaw > 0) ? rawLogTtlHoursRaw * 3600 * 1000 : DEFAULT_RAW_LOG_TTL_MS);
   const envCfg = parseEnvConfig(env);
   const pgBackend = storeOpts.pgBackend !== undefined
     ? storeOpts.pgBackend
@@ -508,12 +518,16 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
 
   function normalizeApprovalItems(list) {
     if (!Array.isArray(list)) return [];
-    const allowedStatus = new Set(['pending', 'approved', 'denied', 'revised', 'expired']);
-    return list.map((item) => ({
-      ...item,
-      workspace: normalizeWorkspace(item.workspace, 'asoc'),
-      status: allowedStatus.has(item.status) ? item.status : 'pending',
-    }));
+    const allowedStatus = new Set(['pending', 'approved', 'denied', 'revised', 'expired', 'deleted', 'cancelled']);
+    return list.map((item) => {
+      const status = allowedStatus.has(item.status) ? item.status : 'pending';
+      return {
+        ...item,
+        workspace: normalizeWorkspace(item.workspace, 'asoc'),
+        status,
+        isExpired: Boolean(item.isExpired || status === 'expired'),
+      };
+    });
   }
 
   function normalizeRejectionItems(list) {
@@ -559,8 +573,118 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
   let history = pgBackend ? [] : loadHistory();
   let approvals = pgBackend ? [] : loadApprovals();
   let rejections = pgBackend ? [] : loadRejections();
+  const rawLogMeta = new Map();
+  const rawLogBodies = new Map();
+
+  function isRawLogActive(meta, nowMs = Date.now()) {
+    if (!meta || !meta.expiresAt) return false;
+    const exp = Date.parse(meta.expiresAt);
+    return Number.isFinite(exp) && exp > nowMs;
+  }
+
+  function writeJsonRawLogs() {
+    if (pgBackend) return;
+    atomicWriteJson(historyLogsPath, Array.from(rawLogBodies.values()));
+  }
+
+  function loadJsonRawLogs() {
+    if (pgBackend) return;
+    try {
+      const raw = fs.readFileSync(historyLogsPath, 'utf8');
+      const arr = JSON.parse(raw);
+      if (!Array.isArray(arr)) return;
+      const nowMs = Date.now();
+      let dropped = false;
+      for (const item of arr) {
+        if (!item || !item.historyId || typeof item.rawLog !== 'string') continue;
+        if (!isRawLogActive(item, nowMs)) {
+          dropped = true;
+          continue;
+        }
+        const id = String(item.historyId);
+        const rec = {
+          historyId: id,
+          workspace: normalizeWorkspace(item.workspace, 'asoc'),
+          rawLog: item.rawLog,
+          sizeBytes: Number(item.sizeBytes) || Buffer.byteLength(item.rawLog, 'utf8'),
+          createdAt: item.createdAt || new Date().toISOString(),
+          expiresAt: item.expiresAt,
+        };
+        rawLogBodies.set(id, rec);
+        rawLogMeta.set(id, {
+          historyId: id,
+          workspace: rec.workspace,
+          sizeBytes: rec.sizeBytes,
+          createdAt: rec.createdAt,
+          expiresAt: rec.expiresAt,
+        });
+      }
+      if (dropped) writeJsonRawLogs();
+    } catch {
+      // history-logs.json opsional
+    }
+  }
+
+  if (!pgBackend) loadJsonRawLogs();
+
+  function attachRawLogMeta(item) {
+    if (!item || typeof item !== 'object') return item;
+    const out = { ...item };
+    delete out.rawLog;
+    delete out.hadRawLog;
+    const meta = rawLogMeta.get(item.id);
+    if (meta && isRawLogActive(meta)) {
+      out.hasRawLog = true;
+      out.rawLogExpiresAt = meta.expiresAt;
+    } else {
+      if (meta) {
+        rawLogMeta.delete(item.id);
+        if (!pgBackend && rawLogBodies.delete(item.id)) writeJsonRawLogs();
+      }
+      out.hasRawLog = false;
+      out.rawLogExpiresAt = null;
+    }
+    return out;
+  }
+
+  function stageSaveRawLog(historyId, rawLogText, workspace = 'asoc') {
+    if (!historyId || typeof rawLogText !== 'string') return null;
+    if (!rawLogText.trim()) return null;
+    const trimmedLog = rawLogText.length > MAX_RAW_LOG_CHARS
+      ? rawLogText.slice(0, MAX_RAW_LOG_CHARS)
+      : rawLogText;
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + rawLogTtlMs).toISOString();
+    const sizeBytes = Buffer.byteLength(trimmedLog, 'utf8');
+    const ws = normalizeWorkspace(workspace, 'asoc');
+    const meta = {
+      historyId: String(historyId),
+      workspace: ws,
+      sizeBytes,
+      createdAt,
+      expiresAt,
+    };
+    rawLogMeta.set(meta.historyId, meta);
+    if (pgBackend) {
+      queuePg(() => pgBackend.upsertHistoryRawLog({
+        historyId: meta.historyId,
+        workspace: ws,
+        rawLog: trimmedLog,
+        sizeBytes,
+        createdAt,
+        expiresAt,
+      }));
+    } else {
+      rawLogBodies.set(meta.historyId, { ...meta, rawLog: trimmedLog });
+      writeJsonRawLogs();
+    }
+    return meta;
+  }
+
   const inFlightDecisions = new Set();
   const inFlightRejectionResumes = new Set();
+  const pendingDeleteWaiters = new Map();
   let lock = Promise.resolve();
   let pgPending = [];
 
@@ -635,7 +759,45 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     } else {
       rejections = normalizeRejectionItems(dbData.rejections);
     }
+
+    await pgBackend.pruneExpiredRawLogs();
+    const metaRows = await pgBackend.loadRawLogMeta();
+    rawLogMeta.clear();
+    for (const row of metaRows) {
+      if (isRawLogActive(row)) rawLogMeta.set(row.historyId, row);
+    }
   })();
+
+  const rawLogPruneTimer = setInterval(() => {
+    pruneExpiredRawLogs().catch(() => {});
+  }, RAW_LOG_PRUNE_INTERVAL_MS);
+  if (rawLogPruneTimer.unref) rawLogPruneTimer.unref();
+
+  async function pruneExpiredRawLogs() {
+    return withLock(async () => {
+      const nowMs = Date.now();
+      let changedJson = false;
+      for (const [id, meta] of rawLogMeta.entries()) {
+        if (!isRawLogActive(meta, nowMs)) {
+          rawLogMeta.delete(id);
+          if (rawLogBodies.delete(id)) changedJson = true;
+        }
+      }
+      if (!pgBackend) {
+        for (const [id, rec] of rawLogBodies.entries()) {
+          if (!isRawLogActive(rec, nowMs)) {
+            rawLogBodies.delete(id);
+            changedJson = true;
+          }
+        }
+        if (changedJson) writeJsonRawLogs();
+        return { ok: true, prunedCount: changedJson ? 1 : 0 };
+      }
+      const prunedIds = await pgBackend.pruneExpiredRawLogs();
+      for (const id of prunedIds) rawLogMeta.delete(id);
+      return { ok: true, prunedCount: prunedIds.length };
+    });
+  }
 
   function sanitizeHistoryPatch(input) {
     // Sengaja hanya menerima field metadata + markdown; raw alert TIDAK pernah disimpan.
@@ -674,7 +836,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     if (input.source !== undefined) out.source = str(input.source, 64);
     if (input.approvalId !== undefined) out.approvalId = str(input.approvalId, 120);
     if (input.approvalStatus !== undefined) {
-      const allowedAppr = new Set(['pending', 'approved', 'denied', 'revised', 'expired']);
+      const allowedAppr = new Set(['pending', 'approved', 'denied', 'revised', 'expired', 'deleted', 'cancelled']);
       out.approvalStatus = allowedAppr.has(input.approvalStatus) ? input.approvalStatus : null;
     }
     if (input.rejectionId !== undefined) out.rejectionId = str(input.rejectionId, 120);
@@ -1045,8 +1207,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     for (const item of approvals) {
       if (item.status !== 'pending' || !item.deadlineAt) continue;
       const dlMs = Date.parse(item.deadlineAt);
-      if (!Number.isNaN(dlMs) && nowMs >= dlMs) {
-        item.status = 'expired';
+      if (!Number.isNaN(dlMs) && nowMs >= dlMs && !item.isExpired) {
+        item.isExpired = true;
+        item.expiredAt = item.expiredAt || nowIso;
         item.updatedAt = nowIso;
         changed = true;
         if (pgBackend) saveApprovals(item);
@@ -1075,6 +1238,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       denied: 0,
       revised: 0,
       expired: 0,
+      deleted: 0,
+      cancelled: 0,
       total: approvals.length,
       byWorkspace: {
         asoc: { pending: 0, total: 0 },
@@ -1087,6 +1252,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       if (item.status === 'pending') {
         counts.pending++;
         counts.byWorkspace[ws].pending++;
+        if (item.isExpired) counts.expired++;
       } else if (item.status === 'approved') {
         counts.approved++;
       } else if (item.status === 'denied') {
@@ -1095,6 +1261,10 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         counts.revised++;
       } else if (item.status === 'expired') {
         counts.expired++;
+      } else if (item.status === 'deleted') {
+        counts.deleted++;
+      } else if (item.status === 'cancelled') {
+        counts.cancelled++;
       }
     }
     return counts;
@@ -1109,7 +1279,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     }
     if (!h) return false;
     h.approvalId = item.id;
-    h.approvalStatus = item.status;
+    h.approvalStatus = (item.status === 'pending' && item.isExpired) ? 'expired' : item.status;
     if (item.decidedBy || item.decidedByUserId) {
       h.reviewedByUserId = item.decidedByUserId || h.reviewedByUserId || null;
       h.reviewedByUsername = item.decidedByUsername || h.reviewedByUsername || null;
@@ -1127,6 +1297,43 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     return true;
   }
 
+  async function sendCancelSignal(item, reason = 'cancelled') {
+    if (!item || !item.resumeUrl) return { ok: false, skipped: true };
+    const wsBase = envCfg.workspaces[normalizeWorkspace(item.workspace, 'asoc')]?.baseUrl;
+    const allWsBases = [
+      wsBase,
+      envCfg.workspaces.asoc?.baseUrl,
+      envCfg.workspaces.soc?.baseUrl,
+    ].filter(Boolean);
+    const targetUrl = resolveResumeUrl(item.resumeUrl, wsBase, envCfg.approvalRewriteResumeHost, allWsBases);
+    const parsedTarget = parseHttpUrl(targetUrl);
+    if (!parsedTarget || !isHostAllowed(parsedTarget, envCfg.approvalAllowedHosts)) {
+      return { ok: false, skipped: true };
+    }
+    try {
+      const resp = await sendWebhookResume({
+        url: parsedTarget.toString(),
+        method: item.resumeMethod || 'POST',
+        payload: {
+          approvalId: item.id || null,
+          decision: 'cancel',
+          cancelled: true,
+          status: 'cancelled',
+          reason,
+          workspace: normalizeWorkspace(item.workspace, 'asoc'),
+          caseId: item.irisCaseId || null,
+          execId: item.execId || null,
+          jobId: item.jobId || null,
+        },
+        timeoutMs: Math.min(envCfg.approvalResumeTimeoutMs, 8000),
+        allowInsecureTls: envCfg.approvalAllowInsecureTls,
+      });
+      return { ok: resp.statusCode >= 200 && resp.statusCode < 300, statusCode: resp.statusCode };
+    } catch (err) {
+      return { ok: false, error: err.message };
+    }
+  }
+
   function countHistoryByWs(ws) {
     return history.filter((item) => normalizeWorkspace(item.workspace, 'asoc') === ws).length;
   }
@@ -1135,6 +1342,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     ready,
     hasPostgres: Boolean(pgBackend),
     async close() {
+      clearInterval(rawLogPruneTimer);
       await ready.catch(() => {});
       await withLock(() => {}).catch(() => {});
       if (ownsPgBackend && pgBackend) {
@@ -1292,7 +1500,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       const activeWs = wsFilter || 'asoc';
       return {
         workspace: activeWs,
-        items: filtered.slice(0, limit),
+        items: filtered.slice(0, limit).map(attachRawLogMeta),
         total: filtered.length,
         counts: {
           asoc: countHistoryByWs('asoc'),
@@ -1303,8 +1511,77 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     },
 
     getHistoryById(id) {
-      return history.find((x) => x.id === id) || null;
+      const rec = history.find((x) => x.id === id) || null;
+      return rec ? attachRawLogMeta(rec) : null;
     },
+
+    saveHistoryRawLog(id, rawLogText, workspace = null) {
+      return withLock(() => {
+        const rec = history.find((x) => x.id === id);
+        if (!rec) return null;
+        const ws = normalizeWorkspace(workspace || rec.workspace, 'asoc');
+        if (!rec.hadRawLog) {
+          rec.hadRawLog = true;
+          saveHistory(rec);
+        }
+        return stageSaveRawLog(id, rawLogText, ws);
+      });
+    },
+
+    async getHistoryRawLog(id) {
+      if (pgBackend) await ready;
+      const key = String(id || '').trim();
+      if (!key) return { status: 'not_found' };
+      const histRec = history.find((x) => x.id === key);
+      const meta = rawLogMeta.get(key);
+      if (meta && !isRawLogActive(meta)) {
+        await withLock(() => {
+          rawLogMeta.delete(key);
+          if (pgBackend) queuePg(() => pgBackend.deleteHistoryRawLog(key));
+          else if (rawLogBodies.delete(key)) writeJsonRawLogs();
+        });
+        return { status: 'expired' };
+      }
+      if (pgBackend) {
+        const row = await pgBackend.getHistoryRawLog(key);
+        if (!row) {
+          if (meta) {
+            rawLogMeta.delete(key);
+            await withLock(() => queuePg(() => pgBackend.deleteHistoryRawLog(key)));
+            return { status: 'expired' };
+          }
+          if (histRec?.hadRawLog) return { status: 'expired' };
+          return { status: 'not_found' };
+        }
+        return {
+          status: 'ok',
+          id: String(row.history_id),
+          rawLog: String(row.raw_log),
+          sizeBytes: Number(row.size_bytes) || Buffer.byteLength(String(row.raw_log), 'utf8'),
+          createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : String(row.created_at),
+          expiresAt: row.expires_at instanceof Date ? row.expires_at.toISOString() : String(row.expires_at),
+        };
+      }
+      const rec = rawLogBodies.get(key);
+      if (!rec) return { status: (meta || histRec?.hadRawLog) ? 'expired' : 'not_found' };
+      if (!isRawLogActive(rec)) {
+        await withLock(() => {
+          rawLogMeta.delete(key);
+          if (rawLogBodies.delete(key)) writeJsonRawLogs();
+        });
+        return { status: 'expired' };
+      }
+      return {
+        status: 'ok',
+        id: rec.historyId,
+        rawLog: rec.rawLog,
+        sizeBytes: rec.sizeBytes,
+        createdAt: rec.createdAt,
+        expiresAt: rec.expiresAt,
+      };
+    },
+
+    pruneExpiredRawLogs,
 
     createHistory(payload = {}, actorUser = null) {
       return withLock(() => {
@@ -1378,9 +1655,14 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             countersChanged = true;
           }
         }
+        const hasIncomingRawLog = typeof payload.rawLog === 'string' && Boolean(payload.rawLog.trim());
+        if (hasIncomingRawLog) savedRecord.hadRawLog = true;
         if (countersChanged) saveCounters(ws, 'history-create');
         saveHistory(savedRecord);
-        return savedRecord;
+        if (hasIncomingRawLog) {
+          stageSaveRawLog(savedRecord.id, payload.rawLog, ws);
+        }
+        return attachRawLogMeta(savedRecord);
       });
     },
 
@@ -1416,9 +1698,14 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             countersChanged = true;
           }
         }
+        const hasIncomingRawLog = typeof payload.rawLog === 'string' && Boolean(payload.rawLog.trim());
+        if (hasIncomingRawLog) updated.hadRawLog = true;
         if (countersChanged) saveCounters(ws, 'history-update');
         saveHistory(updated);
-        return updated;
+        if (hasIncomingRawLog) {
+          stageSaveRawLog(updated.id, payload.rawLog, ws);
+        }
+        return attachRawLogMeta(updated);
       });
     },
 
@@ -1427,6 +1714,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const before = history.length;
         history = history.filter((x) => x.id !== id);
         if (history.length !== before) {
+          rawLogMeta.delete(id);
+          if (!pgBackend && rawLogBodies.delete(id)) writeJsonRawLogs();
           saveHistory(null, id);
           return true;
         }
@@ -1448,10 +1737,24 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           }
         }
         history = kept;
+        let logsChanged = false;
+        for (const item of removed) {
+          rawLogMeta.delete(item.id);
+          if (rawLogBodies.delete(item.id)) logsChanged = true;
+        }
         if (pgBackend) {
           for (const item of removed) queuePg(() => pgBackend.deleteHistory(item.id));
-        } else if (removed.length > 0 || wsFilter === null) {
-          atomicWriteJson(historyPath, history);
+        } else {
+          if (removed.length > 0 || wsFilter === null) {
+            atomicWriteJson(historyPath, history);
+          }
+          if (logsChanged || wsFilter === null) {
+            if (wsFilter === null) {
+              rawLogMeta.clear();
+              rawLogBodies.clear();
+            }
+            writeJsonRawLogs();
+          }
         }
         return {
           ok: true,
@@ -1600,6 +1903,33 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       });
     },
 
+    resolveApprovalCreator(item) {
+      if (!item || typeof item !== 'object') return null;
+      if (item.createdByName || item.createdByUsername) {
+        return {
+          createdByUserId: item.createdByUserId || null,
+          createdByUsername: item.createdByUsername || null,
+          createdByName: item.createdByName || null,
+        };
+      }
+      const itemWs = normalizeWorkspace(item.workspace, 'asoc');
+      const linked = (item.jobId && history.find((h) => h.id === item.jobId))
+        || (item.irisCaseId && history.find((h) => normalizeWorkspace(h.workspace, 'asoc') === itemWs && h.irisCaseId === item.irisCaseId))
+        || (item.tenant && item.ticketNumber && history.find((h) =>
+          normalizeWorkspace(h.workspace, 'asoc') === itemWs
+          && String(h.tenant || '').toLowerCase() === String(item.tenant).toLowerCase()
+          && String(h.ticketNumber || '') === String(item.ticketNumber),
+        ));
+      if (linked && (linked.createdByName || linked.createdByUsername)) {
+        return {
+          createdByUserId: linked.createdByUserId || null,
+          createdByUsername: linked.createdByUsername || null,
+          createdByName: linked.createdByName || null,
+        };
+      }
+      return null;
+    },
+
     listApprovals(filters = {}) {
       refreshExpiredApprovals();
       const limit = Math.min(Math.max(Number(filters.limit) || 200, 1), MAX_APPROVALS);
@@ -1609,12 +1939,27 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       const statusFilter = statusRaw === 'all' ? null : statusRaw;
       const tenant = String(filters.tenant || '').trim().toLowerCase();
       const severity = String(filters.severity || '').trim().toUpperCase();
+      const creatorFilter = String(filters.creator || '').trim().toLowerCase();
+      const sortRaw = String(filters.sort || 'newest').trim().toLowerCase();
+      const sortMode = new Set(['newest', 'oldest', 'case_desc', 'case_asc']).has(sortRaw) ? sortRaw : 'newest';
       const q = String(filters.q || '').trim().toLowerCase();
 
-      const filtered = approvals.filter((item) => {
+      const enriched = approvals.map((item) => {
+        const resolved = this.resolveApprovalCreator(item);
+        return resolved ? { ...item, ...resolved } : item;
+      });
+
+      const baseFiltered = enriched.filter((item) => {
         const itemWs = normalizeWorkspace(item.workspace, 'asoc');
         if (wsFilter && itemWs !== wsFilter) return false;
-        if (statusFilter && String(item.status || '').toLowerCase() !== statusFilter) return false;
+        if (statusFilter) {
+          const itemSt = String(item.status || '').toLowerCase();
+          if (statusFilter === 'expired') {
+            if (!((itemSt === 'pending' && Boolean(item.isExpired)) || itemSt === 'expired')) return false;
+          } else if (itemSt !== statusFilter) {
+            return false;
+          }
+        }
         if (tenant && String(item.tenant || '').toLowerCase() !== tenant) return false;
         if (severity && String(item.severity || '').toUpperCase() !== severity) return false;
         if (q) {
@@ -1643,29 +1988,75 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         return true;
       });
 
+      const creatorSet = new Set();
+      for (const item of baseFiltered) {
+        const label = String(item.createdByName || item.createdByUsername || '').trim();
+        if (label) creatorSet.add(label);
+      }
+      const creators = Array.from(creatorSet).sort((a, b) => a.localeCompare(b, 'id', { sensitivity: 'base' }));
+
+      const filtered = creatorFilter
+        ? baseFiltered.filter((item) => {
+          const cName = String(item.createdByName || '').trim().toLowerCase();
+          const cUser = String(item.createdByUsername || '').trim().toLowerCase();
+          const cId = String(item.createdByUserId || '').trim().toLowerCase();
+          if (creatorFilter === '__system__') {
+            return !cName && !cUser;
+          }
+          return cName === creatorFilter || cUser === creatorFilter || cId === creatorFilter;
+        })
+        : baseFiltered;
+
+      const parseNumericCaseId = (val) => {
+        const m = String(val ?? '').match(/(\d+)/);
+        return m ? Number(m[1]) : null;
+      };
+      const compareTime = (a, b) => {
+        const ta = Date.parse(a.createdAt || '');
+        const tb = Date.parse(b.createdAt || '');
+        if (Number.isFinite(ta) && Number.isFinite(tb) && ta !== tb) return ta - tb;
+        return String(a.createdAt || '').localeCompare(String(b.createdAt || ''));
+      };
+      const compareCaseNum = (a, b, desc) => {
+        const na = parseNumericCaseId(a.irisCaseId);
+        const nb = parseNumericCaseId(b.irisCaseId);
+        if (na === null && nb === null) return 0;
+        if (na === null) return 1;
+        if (nb === null) return -1;
+        return desc ? (nb - na) : (na - nb);
+      };
+
       const sorted = filtered.slice().sort((a, b) => {
-        if (!statusFilter) {
-          const aPend = a.status === 'pending' ? 0 : 1;
-          const bPend = b.status === 'pending' ? 0 : 1;
-          if (aPend !== bPend) return aPend - bPend;
+        if (sortMode === 'oldest') {
+          return compareTime(a, b) || compareCaseNum(a, b, false);
         }
-        return String(b.createdAt || '').localeCompare(String(a.createdAt || ''));
+        if (sortMode === 'case_desc') {
+          return compareCaseNum(a, b, true) || compareTime(b, a);
+        }
+        if (sortMode === 'case_asc') {
+          return compareCaseNum(a, b, false) || compareTime(a, b);
+        }
+        return compareTime(b, a) || compareCaseNum(a, b, true);
       });
 
       return {
         items: sorted.slice(0, limit),
         total: sorted.length,
         counts: approvalCounts(),
+        creators,
       };
     },
 
     getApprovalById(id) {
       refreshExpiredApprovals();
-      return approvals.find((x) => x.id === id) || null;
+      const rec = approvals.find((x) => x.id === id) || null;
+      if (!rec) return null;
+      const resolved = this.resolveApprovalCreator(rec);
+      return resolved ? { ...rec, ...resolved } : rec;
     },
 
-    createApproval(payload = {}) {
-      return withLock(() => {
+    async createApproval(payload = {}) {
+      const prep = await withLock(() => {
         refreshExpiredApprovals();
         const str = (v, max = 500) => (v == null ? null : String(v).trim().slice(0, max) || null);
         const rawResumeUrl = payload.resumeUrl || payload.resume_url || payload.webhookUrl || payload.resumeURL || '';
@@ -1710,9 +2101,20 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         }
 
         const now = new Date().toISOString();
+        const isExpiredFlag = Boolean(payload.isExpired || (deadlineAt && Date.now() >= Date.parse(deadlineAt)));
+        const expiredAtVal = isExpiredFlag ? (str(payload.expiredAt, 64) || now) : null;
+        const expiredNotifiedByN8n = Boolean(payload.expiredNotifiedByN8n);
+
         let linkedHist = jobId ? history.find((h) => h.id === jobId) : null;
         if (!linkedHist && irisCaseId) {
           linkedHist = history.find((h) => normalizeWorkspace(h.workspace, 'asoc') === ws && h.irisCaseId === irisCaseId);
+        }
+        if (!linkedHist && tenant && ticketNumber) {
+          linkedHist = history.find((h) =>
+            normalizeWorkspace(h.workspace, 'asoc') === ws
+            && String(h.tenant || '').toLowerCase() === tenant.toLowerCase()
+            && String(h.ticketNumber || '') === ticketNumber,
+          );
         }
         const createdByUserId = str(payload.createdByUserId, 120) || linkedHist?.createdByUserId || null;
         const createdByUsername = str(payload.createdByUsername, 120) || linkedHist?.createdByUsername || null;
@@ -1733,6 +2135,11 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           if (caseUrl !== null) existingPending.caseUrl = caseUrl;
           if (alertData !== null) existingPending.alertData = alertData;
           if (metadata !== null) existingPending.metadata = metadata;
+          if (isExpiredFlag) {
+            existingPending.isExpired = true;
+            existingPending.expiredAt = existingPending.expiredAt || expiredAtVal;
+          }
+          if (expiredNotifiedByN8n) existingPending.expiredNotifiedByN8n = true;
           if (!existingPending.createdByName && createdByName) {
             existingPending.createdByUserId = createdByUserId;
             existingPending.createdByUsername = createdByUsername;
@@ -1743,11 +2150,51 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           saveApprovals(existingPending);
           syncHistoryApprovalStatus(existingPending);
           return {
-            ok: true,
-            approval: existingPending,
             deduplicated: true,
+            approval: existingPending,
+            cancelTargets: [],
             counts: approvalCounts(),
           };
+        }
+
+        // Auto-cancel approval & rejection lama untuk irisCaseId yang sama (Batch 2 menimpa Batch 1)
+        const cancelTargets = [];
+        const seenResumeUrls = new Set([resumeUrl]);
+        if (irisCaseId) {
+          for (const oldAppr of approvals) {
+            if (oldAppr.workspace !== ws || oldAppr.irisCaseId !== irisCaseId) continue;
+            if (oldAppr.status !== 'pending' && oldAppr.status !== 'expired') continue;
+            if (execId && oldAppr.execId && oldAppr.execId === execId) continue;
+            if (oldAppr.resumeUrl === resumeUrl) continue;
+
+            oldAppr.status = 'cancelled';
+            oldAppr.decision = 'cancel';
+            oldAppr.reason = `Dibatalkan otomatis karena digantikan approval baru untuk Case ${irisCaseId}`;
+            oldAppr.decidedAt = now;
+            oldAppr.updatedAt = now;
+            saveApprovals(oldAppr);
+            if (oldAppr.resumeUrl && !seenResumeUrls.has(oldAppr.resumeUrl)) {
+              seenResumeUrls.add(oldAppr.resumeUrl);
+              cancelTargets.push({ ...oldAppr });
+            }
+          }
+          for (const oldRej of rejections) {
+            if (oldRej.status !== 'open') continue;
+            if (normalizeWorkspace(oldRej.workspace, 'asoc') !== ws || oldRej.irisCaseId !== irisCaseId) continue;
+            if (execId && oldRej.execId && oldRej.execId === execId) continue;
+            if (oldRej.resumeUrl && !seenResumeUrls.has(oldRej.resumeUrl)) {
+              seenResumeUrls.add(oldRej.resumeUrl);
+              cancelTargets.push({
+                id: oldRej.approvalId || oldRej.id,
+                workspace: ws,
+                resumeUrl: oldRej.resumeUrl,
+                resumeMethod: oldRej.resumeMethod || 'POST',
+                irisCaseId: oldRej.irisCaseId,
+                execId: oldRej.execId,
+                jobId: oldRej.jobId,
+              });
+            }
+          }
         }
 
         const explicitAttempt = Number(payload.attempt);
@@ -1790,6 +2237,13 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           resumeUrl,
           resumeMethod,
           deadlineAt,
+          isExpired: isExpiredFlag,
+          expiredAt: expiredAtVal,
+          expiredNotifiedByN8n,
+          deleteState: null,
+          deleteBlocked: false,
+          deleteBlockedReason: null,
+          irisCaseState: null,
           attempt,
           decision: null,
           reason: null,
@@ -1816,11 +2270,163 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         });
 
         return {
-          ok: true,
-          approval: record,
           deduplicated: false,
+          approval: record,
+          cancelTargets,
           counts: approvalCounts(),
         };
+      });
+
+      let cancelledSuperseded = 0;
+      if (prep.cancelTargets.length > 0) {
+        const cancelResults = await Promise.allSettled(
+          prep.cancelTargets.map((t) => sendCancelSignal(t, 'superseded_by_new_approval')),
+        );
+        cancelledSuperseded = cancelResults.filter((r) => r.status === 'fulfilled' && r.value?.ok).length;
+      }
+
+      return {
+        ok: true,
+        approval: prep.approval,
+        deduplicated: prep.deduplicated,
+        cancelledSuperseded,
+        counts: prep.counts,
+      };
+    },
+
+    async markApprovalExpired(payload = {}) {
+      const str = (v, max = 500) => (v == null ? null : String(v).trim().slice(0, max) || null);
+      const rawResumeUrl = payload.resumeUrl || payload.resume_url || payload.webhookUrl || payload.resumeURL || '';
+      let validatedResumeUrl = null;
+      if (rawResumeUrl) {
+        const parsedResume = parseHttpUrl(rawResumeUrl);
+        if (!parsedResume) {
+          throw Object.assign(new Error('resumeUrl tidak valid (harus http/https)'), { status: 400 });
+        }
+        if (!isHostAllowed(parsedResume, envCfg.approvalAllowedHosts)) {
+          throw Object.assign(new Error('Host resumeUrl tidak diizinkan oleh APPROVAL_ALLOWED_HOSTS'), { status: 403 });
+        }
+        validatedResumeUrl = parsedResume.toString();
+      }
+
+      const existingRes = await withLock(() => {
+        const ws = normalizeWorkspace(payload.workspace, 'asoc');
+        const approvalId = str(payload.approvalId, 120);
+        const execId = str(payload.execId || payload.executionId || execIdFromResumeUrl(validatedResumeUrl), 120);
+        const jobId = str(payload.jobId || payload.dipteraJobId, 120);
+        const irisCaseId = normalizeCaseIdValue(payload.caseId ?? payload.irisCaseId ?? payload.case_id);
+        const nowIso = new Date().toISOString();
+
+        let target = approvalId ? approvals.find((x) => x.id === approvalId) : null;
+        if (!target && execId) {
+          target = approvals.find((x) => (x.status === 'pending' || x.status === 'expired') && x.execId === execId);
+        }
+        if (!target && validatedResumeUrl) {
+          target = approvals.find((x) => (x.status === 'pending' || x.status === 'expired') && x.resumeUrl === validatedResumeUrl);
+        }
+        if (!target && jobId) {
+          target = approvals.find((x) => (x.status === 'pending' || x.status === 'expired') && x.jobId === jobId);
+        }
+        if (!target && irisCaseId) {
+          target = approvals.find((x) => (x.status === 'pending' || x.status === 'expired') && x.workspace === ws && x.irisCaseId === irisCaseId);
+        }
+        if (!target) return null;
+
+        if (target.status === 'expired') target.status = 'pending';
+        target.isExpired = true;
+        target.expiredAt = target.expiredAt || str(payload.expiredAt, 64) || nowIso;
+        target.expiredNotifiedByN8n = true;
+        if (validatedResumeUrl) {
+          target.resumeUrl = validatedResumeUrl;
+          target.resumeMethod = String(payload.resumeMethod || target.resumeMethod || 'POST').trim().toUpperCase() === 'GET' ? 'GET' : 'POST';
+        }
+        target.updatedAt = nowIso;
+        saveApprovals(target);
+        syncHistoryApprovalStatus(target);
+        return {
+          ok: true,
+          approval: target,
+          counts: approvalCounts(),
+        };
+      });
+
+      if (existingRes) return existingRes;
+      if (!validatedResumeUrl) {
+        throw Object.assign(new Error('Approval tidak ditemukan dan resumeUrl kosong'), { status: 404 });
+      }
+      return this.createApproval({
+        ...payload,
+        resumeUrl: validatedResumeUrl,
+        isExpired: true,
+        expiredNotifiedByN8n: true,
+      });
+    },
+
+    handleDeleteResult(payload = {}) {
+      return withLock(() => {
+        const str = (v, max = 500) => (v == null ? null : String(v).trim().slice(0, max) || null);
+        const ws = normalizeWorkspace(payload.workspace, 'asoc');
+        const approvalId = str(payload.approvalId, 120);
+        const execId = str(payload.execId || payload.executionId, 120);
+        const irisCaseId = normalizeCaseIdValue(payload.caseId ?? payload.irisCaseId ?? payload.case_id);
+        const nowIso = new Date().toISOString();
+
+        let target = approvalId ? approvals.find((x) => x.id === approvalId) : null;
+        if (!target && execId) {
+          target = approvals.find((x) => x.execId === execId && ['pending', 'expired'].includes(x.status));
+        }
+        if (!target && irisCaseId) {
+          target = approvals.find((x) => x.workspace === ws && x.irisCaseId === irisCaseId && ['pending', 'expired'].includes(x.status));
+        }
+        if (!target) {
+          return { ok: false, error: 'Approval tidak ditemukan', counts: approvalCounts() };
+        }
+
+        const isBlocked = payload.status === 'delete_blocked' || payload.blocked === true || payload.deleted === false;
+        const irisCaseState = str(payload.irisCaseState || payload.caseState, 64) || (isBlocked ? 'Closed' : 'Deleted');
+
+        if (isBlocked) {
+          const warning = str(payload.warning || payload.reason || payload.message, 2000)
+            || `Case ${target.irisCaseId || ''} sudah berstatus Closed di DFIR-IRIS dan tidak boleh dihapus.`;
+          target.status = 'expired';
+          target.isExpired = true;
+          target.deleteState = 'blocked';
+          target.deleteBlocked = true;
+          target.deleteBlockedReason = warning;
+          target.irisCaseState = irisCaseState;
+          target.lastError = warning;
+          target.updatedAt = nowIso;
+          saveApprovals(target);
+          syncHistoryApprovalStatus(target);
+
+          const waiter = pendingDeleteWaiters.get(target.id);
+          if (waiter) {
+            clearTimeout(waiter.timer);
+            pendingDeleteWaiters.delete(target.id);
+            waiter.resolve({ blocked: true, deleted: false, warning, approval: target });
+          }
+          return { ok: true, blocked: true, warning, approval: target, counts: approvalCounts() };
+        }
+
+        target.status = 'deleted';
+        target.decision = 'delete';
+        target.deleteState = 'deleted';
+        target.deleteBlocked = false;
+        target.deleteBlockedReason = null;
+        target.irisCaseState = irisCaseState;
+        target.decidedAt = target.decidedAt || nowIso;
+        target.lastError = null;
+        target.updatedAt = nowIso;
+        saveApprovals(target);
+        syncHistoryApprovalStatus(target);
+
+        const waiter = pendingDeleteWaiters.get(target.id);
+        if (waiter) {
+          clearTimeout(waiter.timer);
+          pendingDeleteWaiters.delete(target.id);
+          waiter.resolve({ blocked: false, deleted: true, approval: target });
+        }
+        return { ok: true, deleted: true, approval: target, counts: approvalCounts() };
       });
     },
 
@@ -1831,9 +2437,13 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         decision = 'approve';
       } else if (['deny', 'denied', 'decline', 'declined', 'reject', 'rejected', 'false', '❌ decline'].includes(rawDecision)) {
         decision = 'deny';
+      } else if (['delete', 'delete_case', 'remove_case'].includes(rawDecision)) {
+        decision = 'delete';
+      } else if (['cancel', 'cancelled', 'canceled'].includes(rawDecision)) {
+        decision = 'cancel';
       }
       if (!decision) {
-        throw Object.assign(new Error('Decision harus "approve" atau "deny"'), { status: 400 });
+        throw Object.assign(new Error('Decision harus "approve", "deny", "delete", atau "cancel"'), { status: 400 });
       }
 
       const reason = String(payload.reason ?? payload.notes ?? '').trim().slice(0, 2000) || null;
@@ -1849,10 +2459,17 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         if (!record) {
           throw Object.assign(new Error('Approval tidak ditemukan'), { status: 404 });
         }
-        if (record.status !== 'pending') {
+        if (record.status !== 'pending' && record.status !== 'expired') {
           throw Object.assign(new Error(`Approval sudah berstatus ${record.status}`), {
             status: 409,
             body: { ok: false, error: `Approval sudah berstatus ${record.status}`, approval: record, counts: approvalCounts() },
+          });
+        }
+        if (decision === 'delete' && (record.deleteBlocked || String(record.irisCaseState || '').toLowerCase() === 'closed')) {
+          const warn = record.deleteBlockedReason || `Case ${record.irisCaseId || ''} sudah berstatus Closed di DFIR-IRIS dan tidak boleh dihapus.`;
+          throw Object.assign(new Error(warn), {
+            status: 409,
+            body: { ok: false, blocked: true, warning: warn, error: warn, approval: record, counts: approvalCounts() },
           });
         }
         if (inFlightDecisions.has(id)) {
@@ -1885,13 +2502,22 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
 
       const decidedAt = new Date().toISOString();
       const rec = prep.snapshot;
+      const statusStr = decision === 'approve'
+        ? 'approved'
+        : (decision === 'deny' ? 'denied' : (decision === 'delete' ? 'delete_requested' : 'cancelled'));
+      const approvalStatusLabel = decision === 'approve'
+        ? '✅ Approve'
+        : (decision === 'deny' ? '❌ Decline' : (decision === 'delete' ? '🗑️ Delete' : '🛑 Cancel'));
       const webhookPayload = {
         approvalId: rec.id,
         decision,
+        action: decision,
         approved: decision === 'approve',
-        status: decision === 'approve' ? 'approved' : 'denied',
-        approvalStatus: decision === 'approve' ? '✅ Approve' : '❌ Decline',
-        'Approval Status': decision === 'approve' ? '✅ Approve' : '❌ Decline',
+        deleteCase: decision === 'delete',
+        cancelled: decision === 'cancel',
+        status: statusStr,
+        approvalStatus: approvalStatusLabel,
+        'Approval Status': approvalStatusLabel,
         reason: reason || '',
         Reason: reason || '',
         decidedBy: decidedBy || '',
@@ -1902,6 +2528,22 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         tenant: rec.tenant || null,
         jobId: rec.jobId || null,
       };
+
+      let deleteWaiterPromise = null;
+      if (decision === 'delete') {
+        const oldWaiter = pendingDeleteWaiters.get(id);
+        if (oldWaiter) {
+          clearTimeout(oldWaiter.timer);
+          pendingDeleteWaiters.delete(id);
+        }
+        deleteWaiterPromise = new Promise((resolve) => {
+          const timer = setTimeout(() => {
+            pendingDeleteWaiters.delete(id);
+            resolve(null);
+          }, 5500);
+          pendingDeleteWaiters.set(id, { resolve, timer });
+        });
+      }
 
       let resp = null;
       let netErr = null;
@@ -1920,10 +2562,72 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       }
 
       if (!netErr && resp && resp.statusCode >= 200 && resp.statusCode < 300) {
+        if (decision === 'delete') {
+          const deleteOutcome = deleteWaiterPromise ? await deleteWaiterPromise : null;
+          if (deleteOutcome && deleteOutcome.blocked) {
+            await withLock(() => {
+              const target = approvals.find((x) => x.id === id);
+              if (target) {
+                target.decidedByUserId = decidedByUserId;
+                target.decidedByUsername = decidedByUsername;
+                target.decidedBy = decidedBy;
+                target.resumeHttpStatus = resp.statusCode;
+                target.resumeResponse = String(resp.body || '').slice(0, 500) || null;
+                target.updatedAt = new Date().toISOString();
+                saveApprovals(target);
+              }
+            });
+            const latest = approvals.find((x) => x.id === id) || rec;
+            throw Object.assign(new Error(deleteOutcome.warning), {
+              status: 409,
+              body: {
+                ok: false,
+                blocked: true,
+                warning: deleteOutcome.warning,
+                error: deleteOutcome.warning,
+                approval: latest,
+                counts: approvalCounts(),
+              },
+            });
+          }
+
+          return withLock(() => {
+            const target = approvals.find((x) => x.id === id);
+            if (!target) throw Object.assign(new Error('Approval tidak ditemukan'), { status: 404 });
+            if (target.deleteState !== 'deleted' && target.deleteState !== 'blocked') {
+              target.deleteState = 'checking';
+            }
+            if ((target.status === 'pending' || target.status === 'expired') && deleteOutcome?.deleted) {
+              target.status = 'deleted';
+              target.deleteState = 'deleted';
+            }
+            target.decision = 'delete';
+            target.reason = reason;
+            target.decidedByUserId = decidedByUserId;
+            target.decidedByUsername = decidedByUsername;
+            target.decidedBy = decidedBy;
+            target.decidedAt = decidedAt;
+            target.resumeHttpStatus = resp.statusCode;
+            target.resumeResponse = String(resp.body || '').slice(0, 500) || null;
+            if (!target.deleteBlocked) target.lastError = null;
+            target.updatedAt = new Date().toISOString();
+            saveApprovals(target);
+            syncHistoryApprovalStatus(target);
+            return {
+              ok: true,
+              deleted: target.status === 'deleted',
+              pendingCheck: target.deleteState === 'checking',
+              approval: target,
+              n8nStatus: resp.statusCode,
+              counts: approvalCounts(),
+            };
+          });
+        }
+
         return withLock(() => {
           const target = approvals.find((x) => x.id === id);
           if (!target) throw Object.assign(new Error('Approval tidak ditemukan'), { status: 404 });
-          target.status = decision === 'approve' ? 'approved' : 'denied';
+          target.status = decision === 'approve' ? 'approved' : (decision === 'deny' ? 'denied' : 'cancelled');
           target.decision = decision;
           target.reason = reason;
           target.decidedByUserId = decidedByUserId;
@@ -1936,13 +2640,13 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           target.updatedAt = decidedAt;
           saveApprovals(target);
           syncHistoryApprovalStatus(target);
-          if (decision === 'approve') {
+          if (decision === 'approve' || decision === 'cancel') {
             resolveOpenRejectionsFor({
               execId: target.execId,
               jobId: target.jobId,
               irisCaseId: target.irisCaseId,
               workspace: target.workspace,
-              resolvedReason: 'approved',
+              resolvedReason: decision === 'approve' ? 'approved' : 'cancelled',
             });
           }
           return {
@@ -1952,6 +2656,12 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             counts: approvalCounts(),
           };
         });
+      }
+
+      const pendingWaiter = pendingDeleteWaiters.get(id);
+      if (pendingWaiter) {
+        clearTimeout(pendingWaiter.timer);
+        pendingDeleteWaiters.delete(id);
       }
 
       const n8nStatus = resp?.statusCode ?? null;
@@ -1993,13 +2703,20 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         refreshExpiredApprovals();
         const target = approvals.find((x) => x.id === id);
         if (!target) return null;
-        const allowed = new Set(['pending', 'approved', 'denied', 'revised', 'expired']);
+        const allowed = new Set(['pending', 'approved', 'denied', 'revised', 'expired', 'deleted', 'cancelled']);
         if (payload.status !== undefined && allowed.has(payload.status)) {
           target.status = payload.status;
+          if (payload.status === 'expired') {
+            target.isExpired = true;
+            target.expiredAt = target.expiredAt || new Date().toISOString();
+          }
           if (payload.status === 'revised') {
             target.revisedAt = new Date().toISOString();
             target.rejectionStatus = 'resolved';
           }
+        }
+        if (payload.isExpired !== undefined) {
+          target.isExpired = Boolean(payload.isExpired);
         }
         if (payload.lastError !== undefined) {
           target.lastError = payload.lastError == null ? null : String(payload.lastError).slice(0, 500);
@@ -2018,21 +2735,34 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       });
     },
 
-    deleteApproval(id) {
-      return withLock(() => {
-        const before = approvals.length;
+    async deleteApproval(id) {
+      const prep = await withLock(() => {
+        const target = approvals.find((x) => x.id === id);
+        if (!target) return null;
         approvals = approvals.filter((x) => x.id !== id);
-        if (approvals.length === before) return null;
         saveApprovals(null, id);
+        const shouldCancel = (target.status === 'pending' || target.status === 'expired') && Boolean(target.resumeUrl);
         return {
-          ok: true,
+          cancelTarget: shouldCancel ? { ...target } : null,
           counts: approvalCounts(),
         };
       });
+      if (!prep) return null;
+
+      let cancelledExecutions = 0;
+      if (prep.cancelTarget) {
+        const res = await sendCancelSignal(prep.cancelTarget, 'deleted_from_diptera_approvals');
+        if (res.ok) cancelledExecutions = 1;
+      }
+      return {
+        ok: true,
+        cancelledExecutions,
+        counts: prep.counts,
+      };
     },
 
-    clearApprovals({ workspace = 'all', status = 'all' } = {}) {
-      return withLock(() => {
+    async clearApprovals({ workspace = 'all', status = 'all' } = {}) {
+      const prep = await withLock(() => {
         refreshExpiredApprovals();
         const wsRaw = String(workspace || 'all').trim().toLowerCase();
         const wsFilter = wsRaw === 'all' ? null : normalizeWorkspace(wsRaw, 'asoc');
@@ -2043,7 +2773,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const keptAppr = [];
         for (const item of approvals) {
           const matchWs = !wsFilter || normalizeWorkspace(item.workspace, 'asoc') === wsFilter;
-          const matchSt = !stFilter || String(item.status || '').toLowerCase() === stFilter;
+          const itemSt = String(item.status || '').toLowerCase();
+          const matchSt = !stFilter
+            || (stFilter === 'expired' ? ((itemSt === 'pending' && Boolean(item.isExpired)) || itemSt === 'expired') : itemSt === stFilter);
           if (matchWs && matchSt) removedAppr.push(item);
           else keptAppr.push(item);
         }
@@ -2070,14 +2802,40 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           }
         }
 
+        const cancelTargets = [];
+        const seenUrls = new Set();
+        for (const item of removedAppr) {
+          if ((item.status === 'pending' || item.status === 'expired') && item.resumeUrl && !seenUrls.has(item.resumeUrl)) {
+            seenUrls.add(item.resumeUrl);
+            cancelTargets.push({ ...item });
+          }
+        }
+
         return {
-          ok: true,
           deletedCount: removedAppr.length,
           deletedRejections: removedRej.length,
+          cancelTargets,
           counts: approvalCounts(),
           rejectionCounts: rejectionCounts(),
         };
       });
+
+      let cancelledExecutions = 0;
+      if (prep.cancelTargets.length > 0) {
+        const res = await Promise.allSettled(
+          prep.cancelTargets.map((t) => sendCancelSignal(t, 'cleared_from_diptera_approvals')),
+        );
+        cancelledExecutions = res.filter((r) => r.status === 'fulfilled' && r.value?.ok).length;
+      }
+
+      return {
+        ok: true,
+        deletedCount: prep.deletedCount,
+        deletedRejections: prep.deletedRejections,
+        cancelledExecutions,
+        counts: prep.counts,
+        rejectionCounts: prep.rejectionCounts,
+      };
     },
 
     listRejections(filters = {}) {
@@ -2429,7 +3187,7 @@ function send(res, method, status, type, body, extraHeaders = {}) {
 function sendJson(res, method, status, obj, extraHeaders = {}) {
   send(res, method, status, MIME['.json'], JSON.stringify(obj), {
     'access-control-allow-origin': '*',
-    'access-control-allow-methods': 'GET, POST, PATCH, DELETE, OPTIONS',
+    'access-control-allow-methods': 'GET, POST, PUT, PATCH, DELETE, OPTIONS',
     'access-control-allow-headers': 'Content-Type, X-Diptera-Secret, Authorization',
     ...extraHeaders,
   });
@@ -2576,6 +3334,22 @@ function createServer(options = {}) {
           const result = await store.createApproval(body);
           return sendJson(res, method, result.deduplicated ? 200 : 201, result);
         }
+        if (method === 'POST' && pathname === '/api/approvals/expired') {
+          if (!checkApprovalSecret(req, curEnvCfg.approvalSecret, curEnvCfg.approvalSecretHash)) {
+            return sendJson(res, method, 401, { error: 'Unauthorized: invalid X-Diptera-Secret' });
+          }
+          const body = await readJsonBody(req);
+          const result = await store.markApprovalExpired(body);
+          return sendJson(res, method, 200, result);
+        }
+        if (method === 'POST' && pathname === '/api/approvals/delete-result') {
+          if (!checkApprovalSecret(req, curEnvCfg.approvalSecret, curEnvCfg.approvalSecretHash)) {
+            return sendJson(res, method, 401, { error: 'Unauthorized: invalid X-Diptera-Secret' });
+          }
+          const body = await readJsonBody(req);
+          const result = await store.handleDeleteResult(body);
+          return sendJson(res, method, result.ok ? 200 : 404, result);
+        }
         if (method === 'POST' && pathname === '/api/rejections') {
           if (!checkApprovalSecret(req, curEnvCfg.approvalSecret, curEnvCfg.approvalSecretHash)) {
             return sendJson(res, method, 401, { error: 'Unauthorized: invalid X-Diptera-Secret' });
@@ -2687,7 +3461,7 @@ function createServer(options = {}) {
           return sendJson(res, method, 200, result);
         }
         if (method === 'POST' && pathname === '/api/history') {
-          const body = await readJsonBody(req);
+          const body = await readJsonBody(req, MAX_LOG_BODY_BYTES);
           const record = await store.createHistory(body, reqUser);
           const ws = normalizeWorkspace(record.workspace, 'asoc');
           return sendJson(res, method, 201, {
@@ -2695,6 +3469,44 @@ function createServer(options = {}) {
             record,
             counters: store.getState().workspaces[ws].counters,
           });
+        }
+        const logMatch = pathname.match(/^\/api\/history\/([^/]+)\/log$/);
+        if (logMatch) {
+          const id = logMatch[1];
+          if (method === 'GET') {
+            const logRes = await store.getHistoryRawLog(id);
+            if (logRes.status === 'expired') {
+              return sendJson(res, method, 410, {
+                error: 'Log sudah kedaluwarsa (>24 jam) dan telah dihapus.',
+                expired: true,
+              });
+            }
+            if (logRes.status !== 'ok') {
+              return sendJson(res, method, 404, { error: 'Log tidak tersedia untuk riwayat ini.' });
+            }
+            return sendJson(res, method, 200, {
+              ok: true,
+              id: logRes.id,
+              rawLog: logRes.rawLog,
+              sizeBytes: logRes.sizeBytes,
+              createdAt: logRes.createdAt,
+              expiresAt: logRes.expiresAt,
+            });
+          }
+          if (method === 'PUT') {
+            const body = await readJsonBody(req, MAX_LOG_BODY_BYTES);
+            if (typeof body.rawLog !== 'string' || !body.rawLog.trim()) {
+              return sendJson(res, method, 400, { error: 'rawLog wajib diisi.' });
+            }
+            const meta = await store.saveHistoryRawLog(id, body.rawLog);
+            if (!meta) return sendJson(res, method, 404, { error: 'Riwayat tidak ditemukan.' });
+            return sendJson(res, method, 200, {
+              ok: true,
+              id,
+              hasRawLog: true,
+              rawLogExpiresAt: meta.expiresAt,
+            });
+          }
         }
         if (pathname.startsWith('/api/history/')) {
           const id = pathname.slice('/api/history/'.length);
@@ -2727,6 +3539,8 @@ function createServer(options = {}) {
             status: urlObj.searchParams.get('status') || 'all',
             tenant: urlObj.searchParams.get('tenant'),
             severity: urlObj.searchParams.get('severity'),
+            creator: urlObj.searchParams.get('creator'),
+            sort: urlObj.searchParams.get('sort') || 'newest',
             q: urlObj.searchParams.get('q'),
             limit: urlObj.searchParams.get('limit'),
           });
@@ -3094,6 +3908,9 @@ function createServer(options = {}) {
   server.triage = triage;
   server.on('close', () => {
     triage.stop();
+    if (!options.store && store && typeof store.close === 'function') {
+      store.close().catch(() => {});
+    }
     if (ownsPgBackend && pgBackend) {
       pgBackend.close().catch(() => {});
     }
