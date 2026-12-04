@@ -4664,7 +4664,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       const validPeriods = ['today', 'week', 'month', 'year'];
       const activePeriod = validPeriods.includes(String(period).toLowerCase()) ? String(period).toLowerCase() : 'today';
 
-      // Build user directory index
+      // Build user directory index: when Manajemen User directory is active, restrict leaderboard to active registered users
+      const hasUserDirectory = Array.isArray(usersList) && usersList.length > 0;
       const userMap = new Map();
       for (const u of (usersList || [])) {
         if (!u || u.isActive === false) continue;
@@ -4697,6 +4698,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         if (byUsername && userMap.has(byUsername)) return byUsername;
         const byName = resolveUserDirectoryMatch(rawName, usersList);
         if (byName && userMap.has(byName)) return byName;
+        if (hasUserDirectory) return null;
         const fallback = resolveActivityActorId(rawId, rawUsername, rawName);
         if (fallback) {
           ensureEntry(fallback, rawName || rawUsername || rawId);

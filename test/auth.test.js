@@ -728,12 +728,34 @@ function createMockPgPool() {
     assert.equal(delAv.status, 200);
     assert.equal(delAv.json.user.avatarUrl, null);
 
-    // 5. Authenticated analyst access to /api/stats (PostgreSQL-backed activity & streak)
+    // 5. Authenticated analyst access to /api/stats + external/inactive users excluded from leaderboard
     const statsAuthRes = await req(port, 'GET', '/api/stats?period=today&workspace=all', undefined, avAnalystCookie);
     assert.equal(statsAuthRes.status, 200);
     assert.equal(statsAuthRes.json.ok, true);
     assert.ok(statsAuthRes.json.personal?.streak);
     assert.ok(Array.isArray(statsAuthRes.json.leaderboard) && statsAuthRes.json.leaderboard.length >= 1);
+
+    await migStore.createHistory({
+      id: 'job_ext_ghost',
+      workspace: 'asoc',
+      mode: 'reporting',
+      tenant: 'petra',
+      status: 'done',
+      createdByName: 'rongawi',
+    });
+    const ghostStats = migStore.getStats({
+      period: 'year',
+      workspace: 'all',
+      usersList: [
+        { id: 'u_active', username: 'hetshi', displayName: 'hetshi', role: 'admin', isActive: true },
+        { id: 'u_inactive', username: 'retired', displayName: 'retired', role: 'analyst', isActive: false },
+      ],
+    });
+    assert.deepEqual(
+      ghostStats.leaderboard.map((u) => u.username),
+      ['hetshi'],
+      'Leaderboard must only show active users registered in Manajemen User',
+    );
 
     console.log('ALL_AUTH_AND_ATTRIBUTION_TESTS_PASSED');
   } finally {
