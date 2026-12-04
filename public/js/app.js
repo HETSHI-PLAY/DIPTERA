@@ -286,6 +286,19 @@
     return m + 'm ' + (s % 60) + 'd';
   }
 
+  function fmtDurationCompact(ms) {
+    const n = Number(ms);
+    if (!Number.isFinite(n) || n < 0) return null;
+    const totalSec = Math.round(n / 1000);
+    if (totalSec < 60) return `${totalSec}d`;
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    if (mins < 60) return `${mins}m ${String(secs).padStart(2, '0')}d`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return `${hrs}j ${String(remMins).padStart(2, '0')}m`;
+  }
+
   function fmtWib(iso) {
     if (!iso) return '—';
     const d = new Date(iso);
@@ -467,7 +480,15 @@
     lastAppliedServerSettingsAt: CONFIG.settingsUpdatedAt || null,
     history: [],
     historyCounts: { asoc: 0, soc: 0 },
+    historyDatePreset: 'all',
+    historyCreatorFilter: '',
+    historyCreators: [],
+    historySummary: { totalCases: 0, totalAlerts: 0 },
     expandedHistoryId: null,
+    statsPeriod: 'today',
+    statsWorkspace: 'all',
+    statsLeaderboardSort: 'alerts',
+    statsData: null,
     approvals: [],
     approvalCounts: {
       pending: 0,
@@ -1632,15 +1653,56 @@
     }
   }
 
+  function syncHistoryDateControls() {
+    const preset = state.historyDatePreset || 'all';
+    const btnToday = $('#hist-btn-today');
+    if (btnToday) {
+      const active = preset === 'today';
+      btnToday.classList.toggle('active', active);
+      btnToday.setAttribute('aria-pressed', String(active));
+    }
+    const selDate = $('#hist-filter-date');
+    if (selDate && selDate.value !== preset) selDate.value = preset;
+  }
+
+  function populateHistoryCreatorFilter() {
+    const sel = $('#hist-filter-creator');
+    if (!sel) return;
+    const prev = state.historyCreatorFilter || '';
+    const list = Array.isArray(state.historyCreators) ? state.historyCreators : [];
+    sel.innerHTML = '<option value="">Semua Pembuat</option>' +
+      list.map((c) => `<option value="${esc(c.key)}">${esc(c.label)}</option>`).join('');
+    sel.value = list.some((c) => c.key === prev) ? prev : '';
+    if (!sel.value) state.historyCreatorFilter = '';
+  }
+
+  function renderHistorySummaryPill() {
+    const pill = $('#hist-summary-pill');
+    if (!pill) return;
+    const s = state.historySummary || { totalCases: 0, totalAlerts: 0 };
+    const isFiltered = state.historyDatePreset !== 'all' || Boolean(state.historyCreatorFilter) || Boolean(($('#hist-search')?.value || '').trim()) || Boolean($('#hist-filter-tenant')?.value) || Boolean($('#hist-filter-mode')?.value);
+    if (!isFiltered && s.totalCases === 0) {
+      pill.hidden = true;
+      return;
+    }
+    pill.hidden = false;
+    pill.textContent = `${s.totalCases} case · ${s.totalAlerts} alert`;
+  }
+
   async function fetchHistory() {
     const ws = state.historyWorkspace;
+    syncHistoryDateControls();
     const params = new URLSearchParams({ workspace: ws, limit: '200' });
     const q = ($('#hist-search')?.value || '').trim();
     const tenant = $('#hist-filter-tenant')?.value || '';
     const mode = $('#hist-filter-mode')?.value || '';
+    const datePreset = state.historyDatePreset || 'all';
+    const creator = state.historyCreatorFilter || '';
     if (q) params.set('q', q);
     if (tenant) params.set('tenant', tenant);
     if (mode && ws === 'asoc') params.set('mode', mode);
+    if (datePreset && datePreset !== 'all') params.set('datePreset', datePreset);
+    if (creator) params.set('creator', creator);
 
     const tbody = $('#history-tbody');
     const emptyEl = $('#history-empty');
@@ -1654,6 +1716,8 @@
     try {
       const data = await apiFetch('/api/history?' + params.toString());
       state.history = Array.isArray(data.items) ? data.items : [];
+      state.historyCreators = Array.isArray(data.creators) ? data.creators : [];
+      state.historySummary = data.filteredSummary || { totalCases: state.history.length, totalAlerts: state.history.length };
       if (data.counts) {
         state.historyCounts = data.counts;
       } else if (typeof data.total === 'number') {
@@ -1663,6 +1727,8 @@
         state.workspaces[ws].counters = data.counters;
         if (ws === state.activeWorkspace) renderSharedBar();
       }
+      populateHistoryCreatorFilter();
+      renderHistorySummaryPill();
       updateHistoryTabCounts();
       renderHistoryTable();
     } catch (e) {
@@ -3604,8 +3670,18 @@
 
       const histHasLog = Boolean(item.hasRawLog) && (!item.rawLogExpiresAt || Date.parse(item.rawLogExpiresAt) > Date.now());
 
+      const itemDurationText = item.durationMs != null
+        ? fmtDurationCompact(item.durationMs)
+        : (item.startedAt && item.finishedAt ? fmtDurationCompact(Date.parse(item.finishedAt) - Date.parse(item.startedAt)) : null);
+      const durationSubHtml = itemDurationText
+        ? `<span class="hist-duration" title="Lama pembuatan case: ${esc(itemDurationText)}"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 14"/></svg>${esc(itemDurationText)}</span>`
+        : '';
+
       tr.innerHTML = `
-        <td class="mono">${esc(fmtWib(item.createdAt))}</td>
+        <td class="hist-time-cell">
+          <span class="hist-time-main mono">${esc(fmtWib(item.createdAt))}</span>
+          ${durationSubHtml}
+        </td>
         <td><span class="chip mode-${esc(item.mode)}">${itemWs === 'soc' ? 'SOC' : (item.mode === 'repeating' ? 'Repeating' : 'Reporting')}</span></td>
         <td>${esc(item.tenant || '—')}</td>
         <td class="mono">${esc(item.ticketNumber || '—')}</td>
@@ -4217,12 +4293,12 @@
       const isExpiredItem = Boolean(item.isExpired || item.status === 'expired');
       const canApproveOrDeny = item.status === 'pending' || (item.status === 'expired' && !item.deleteBlocked);
       const showDeleteCaseBtn = isExpiredItem && (item.status === 'pending' || item.status === 'expired');
-      const curClassVal = String(item.classification || '').trim();
-      const classToneCls = curClassVal.toLowerCase().includes('false') ? 'is-fp' : (curClassVal ? 'is-tp' : '');
-      const classOptions = ['True Positive', 'True Positive with impact', 'True Positive without impact', 'False Positive'];
-      if (curClassVal && !classOptions.some((o) => o.toLowerCase() === curClassVal.toLowerCase())) {
-        classOptions.unshift(curClassVal);
-      }
+      const rawClassVal = String(item.classification || '').trim();
+      const curClassVal = rawClassVal
+        ? (rawClassVal.toLowerCase().includes('false') || rawClassVal.toLowerCase() === 'fp' ? 'False Positive' : 'True Positive')
+        : '';
+      const classToneCls = curClassVal === 'False Positive' ? 'is-fp' : (curClassVal ? 'is-tp' : '');
+      const classOptions = ['True Positive', 'False Positive'];
       const classEditorHtml = `
         <span class="appr-class-editor">
           <select class="appr-class-select ${classToneCls}" aria-label="Ubah klasifikasi TP atau FP (sinkron ke IRIS)" title="Ubah klasifikasi TP ↔ FP &amp; sinkronkan ke DFIR-IRIS">
@@ -5073,6 +5149,7 @@
     if (!heading) return;
     if (state.view === 'history') heading.textContent = 'Riwayat';
     else if (state.view === 'approvals') heading.textContent = 'Approval';
+    else if (state.view === 'stats') heading.textContent = 'Statistik';
     else if (state.view === 'settings') heading.textContent = 'Pengaturan';
     else heading.textContent = (ws === 'asoc' && w.activeMode === 'repeating') ? 'Antrian (Repeating)' : 'Antrian';
   }
@@ -5084,22 +5161,345 @@
     else el.removeAttribute('aria-current');
   }
 
+  /* ---------------- Statistics & Burning Shield Streak View ---------------- */
+
+  const STATS_PERIOD_LABEL = {
+    today: 'Hari Ini',
+    week: 'Minggu Ini',
+    month: 'Bulan Ini',
+    year: 'Tahun Ini',
+  };
+
+  function buildBurningShieldSvg(streakStatus = 'broken') {
+    const dimOpacity = streakStatus === 'broken' ? '0.28' : '0.92';
+    return `
+      <svg class="burning-shield-svg" viewBox="0 0 84 88" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <defs>
+          <linearGradient id="dipteraFlameOuterGrad" x1="42" y1="4" x2="42" y2="76" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="var(--streak-flame-core)" />
+            <stop offset="45%" stop-color="var(--streak-flame-mid)" />
+            <stop offset="100%" stop-color="var(--streak-flame-outer)" />
+          </linearGradient>
+        </defs>
+        <g class="shield-flame-outer">
+          <path d="M42 4C34 15 22 20 22 36c0 7 2 12 6 16-5-3-11-11-9-21-8 8-10 19-7 30 3 13 15 23 30 25 15-2 27-12 30-25 3-11 1-22-7-30 2 10-4 18-9 21 4-4 6-9 6-16 0-16-12-21-20-32Z" fill="url(#dipteraFlameOuterGrad)" />
+        </g>
+        <g class="shield-flame-inner">
+          <path d="M42 15c-5 8-12 13-12 24 0 8 5 14 12 17 7-3 12-9 12-17 0-11-7-16-12-24Z" fill="var(--streak-flame-core)" opacity="${dimOpacity}" />
+        </g>
+        <path d="M42 22 63 30v17c0 14.5-9.2 26.4-21 30.5C30.2 73.4 21 61.5 21 47V30l21-8Z" fill="var(--streak-shield-bg)" stroke="var(--streak-shield-stroke)" stroke-width="2.6" stroke-linejoin="round" />
+        <path d="M42 26v46.5M25 34.5l17-6.5 17 6.5" stroke="var(--streak-shield-stroke)" stroke-opacity="0.35" stroke-width="1.2" />
+        <path d="M42 35l3.2 9.2 9.3 3.3-9.3 3.3L42 60l-3.2-9.2-9.3-3.3 9.3-3.3L42 35Z" fill="${streakStatus === 'broken' ? 'var(--streak-off)' : 'var(--streak-shield-stroke)'}" />
+      </svg>`;
+  }
+
+  function buildMiniShieldSvg(streakStatus = 'broken') {
+    const active = streakStatus === 'lit' || streakStatus === 'pending_today';
+    if (!active) {
+      return `
+        <svg class="lb-mini-shield" viewBox="0 0 24 24" fill="none" stroke="var(--muted)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9" />
+          <polyline points="12 7 12 12 15 14" />
+        </svg>`;
+    }
+    return `
+      <svg class="lb-mini-shield" viewBox="0 0 24 26" fill="none" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+        <path d="M12 1c-2.5 3.6-5.5 5.4-5.5 10.2 0 4.5 2.5 7.7 5.5 9.1 3-1.4 5.5-4.6 5.5-9.1C17.5 6.4 14.5 4.6 12 1Z" fill="var(--streak-flame-outer)" />
+        <path d="M12 6 19 8.8v5.5c0 4.6-3 8.4-7 9.7-4-1.3-7-5.1-7-9.7V8.8L12 6Z" fill="var(--streak-shield-bg)" stroke="var(--streak-flame-mid)" stroke-width="1.8" stroke-linejoin="round" />
+        <path d="M12 9.5c-1.3 2-2.8 3.4-2.8 5.6 0 1.7 1.2 3.1 2.8 3.8 1.6-.7 2.8-2.1 2.8-3.8 0-2.2-1.5-3.6-2.8-5.6Z" fill="var(--streak-flame-core)" />
+      </svg>`;
+  }
+
+  function buildRankMedalSvg(rank) {
+    if (rank === 1) {
+      return '<span class="lb-rank-badge" title="Peringkat #1"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--rank-gold)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="6" fill="var(--amber-bg)"/><text x="12" y="12.2" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--rank-gold)" stroke="none">1</text><path d="M15.477 12.89 17 22l-5-3-5 3 1.523-9.11"/></svg></span>';
+    }
+    if (rank === 2) {
+      return '<span class="lb-rank-badge" title="Peringkat #2"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--rank-silver)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="6" fill="var(--surface-2)"/><text x="12" y="12.2" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--rank-silver)" stroke="none">2</text><path d="M15.477 12.89 17 22l-5-3-5 3 1.523-9.11"/></svg></span>';
+    }
+    if (rank === 3) {
+      return '<span class="lb-rank-badge" title="Peringkat #3"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="var(--rank-bronze)" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="9" r="6" fill="var(--amber-bg)"/><text x="12" y="12.2" text-anchor="middle" font-size="8.5" font-weight="700" fill="var(--rank-bronze)" stroke="none">3</text><path d="M15.477 12.89 17 22l-5-3-5 3 1.523-9.11"/></svg></span>';
+    }
+    return `<span class="mono lb-rank-num">${rank}</span>`;
+  }
+
+  function fmtRelativeTimeId(iso) {
+    const ms = Date.parse(iso || '');
+    if (!Number.isFinite(ms)) return '';
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diffSec < 60) return 'Baru saja';
+    const diffMin = Math.floor(diffSec / 60);
+    if (diffMin < 60) return `${diffMin} mnt lalu`;
+    const diffHr = Math.floor(diffMin / 60);
+    if (diffHr < 24) return `${diffHr} jam lalu`;
+    const diffDay = Math.floor(diffHr / 24);
+    return `${diffDay} hari lalu`;
+  }
+
+  function buildActivityIconSvg(type) {
+    if (type === 'approved') {
+      return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>';
+    }
+    if (type === 'denied') {
+      return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><line x1="15" y1="9" x2="9" y2="15"/><line x1="9" y1="9" x2="15" y2="15"/></svg>';
+    }
+    if (type === 'classification' || type === 'revised') {
+      return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+    }
+    return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+  }
+
+  function syncStatsControls() {
+    document.querySelectorAll('[data-stats-period]').forEach((btn) => {
+      const act = btn.dataset.statsPeriod === state.statsPeriod;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+    document.querySelectorAll('[data-stats-ws]').forEach((btn) => {
+      const act = btn.dataset.statsWs === state.statsWorkspace;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+    document.querySelectorAll('[data-lb-sort]').forEach((btn) => {
+      const act = btn.dataset.lbSort === state.statsLeaderboardSort;
+      btn.classList.toggle('active', act);
+      btn.setAttribute('aria-pressed', String(act));
+    });
+  }
+
+  function sortedLeaderboardRows(rows, mode) {
+    const list = (Array.isArray(rows) ? rows : []).slice();
+    if (mode === 'cases') {
+      return list.sort((a, b) => (b.casesCreated - a.casesCreated) || (b.alertsSubmitted - a.alertsSubmitted) || (b.currentStreak - a.currentStreak));
+    }
+    if (mode === 'review') {
+      return list.sort((a, b) => {
+        const aHas = a.casesReviewed > 0 && a.avgReviewMs != null;
+        const bHas = b.casesReviewed > 0 && b.avgReviewMs != null;
+        if (aHas && !bHas) return -1;
+        if (!aHas && bHas) return 1;
+        if (aHas && bHas && a.avgReviewMs !== b.avgReviewMs) return a.avgReviewMs - b.avgReviewMs;
+        return (b.casesReviewed - a.casesReviewed) || (b.casesCreated - a.casesCreated);
+      });
+    }
+    if (mode === 'streak') {
+      return list.sort((a, b) => (b.currentStreak - a.currentStreak) || (b.bestStreak - a.bestStreak) || (b.casesCreated - a.casesCreated));
+    }
+    return list.sort((a, b) => (b.alertsSubmitted - a.alertsSubmitted) || (b.casesCreated - a.casesCreated) || (b.currentStreak - a.currentStreak));
+  }
+
+  function renderStatsView() {
+    const data = state.statsData;
+    if (!data || !data.personal) return;
+    const p = data.personal;
+    const me = p.user || state.currentUser || {};
+    const cur = p.current || { alertsSubmitted: 0, casesCreated: 0, casesReviewed: 0, avgReviewMs: null };
+    const streak = p.streak || { currentStreak: 0, bestStreak: 0, streakStatus: 'broken', activeDatesCount: 0, weekStrip: [] };
+
+    const avatarEl = $('#stats-personal-avatar');
+    if (avatarEl) {
+      if (me.avatarUrl) {
+        avatarEl.innerHTML = `<img src="${esc(me.avatarUrl)}" alt="${esc(me.displayName || me.username || 'User')}" />`;
+      } else {
+        const label = String(me.displayName || me.username || 'AN').trim();
+        avatarEl.textContent = label.slice(0, 2).toUpperCase();
+      }
+    }
+    if ($('#stats-personal-name')) {
+      $('#stats-personal-name').textContent = me.displayName || me.username || 'Statistik Pribadi';
+    }
+    const roleTextEl = document.querySelector('#stats-personal-role span');
+    if (roleTextEl) {
+      roleTextEl.textContent = String(me.role || '').toLowerCase() === 'admin' ? 'Admin' : 'Analis';
+    }
+    if ($('#stats-personal-range')) {
+      const rngTxt = cur.startDate && cur.endDate
+        ? (cur.startDate === cur.endDate ? `Tanggal ${cur.startDate} (WIB)` : `Rentang ${cur.startDate} s/d ${cur.endDate} (WIB)`)
+        : 'Statistik pribadi (WIB)';
+      $('#stats-personal-range').textContent = rngTxt;
+    }
+    if ($('#stats-active-period-badge')) {
+      $('#stats-active-period-badge').textContent = STATS_PERIOD_LABEL[state.statsPeriod] || 'Hari Ini';
+    }
+
+    if ($('#stats-kpi-alerts')) $('#stats-kpi-alerts').textContent = Number(cur.alertsSubmitted || 0).toLocaleString('id-ID');
+    if ($('#stats-kpi-cases')) $('#stats-kpi-cases').textContent = Number(cur.casesCreated || 0).toLocaleString('id-ID');
+    if ($('#stats-kpi-review')) {
+      $('#stats-kpi-review').textContent = cur.avgReviewMs != null ? (fmtDurationCompact(cur.avgReviewMs) || '—') : '—';
+    }
+    if ($('#stats-kpi-review-sub')) {
+      $('#stats-kpi-review-sub').textContent = cur.casesReviewed > 0 ? `Dari ${cur.casesReviewed} review approval` : 'Belum ada review';
+    }
+
+    const miniPeriodsEl = $('#stats-mini-periods');
+    if (miniPeriodsEl && p.periods) {
+      const order = ['today', 'week', 'month', 'year'];
+      miniPeriodsEl.innerHTML = order.map((k) => {
+        const row = p.periods[k] || { alertsSubmitted: 0, casesCreated: 0 };
+        const act = k === state.statsPeriod;
+        return `
+          <button type="button" class="stats-mini-period ${act ? 'is-active' : ''}" data-mini-period="${k}" aria-pressed="${String(act)}">
+            <span class="stats-mini-period-label">${esc(STATS_PERIOD_LABEL[k])}</span>
+            <span class="stats-mini-period-val">${Number(row.alertsSubmitted || 0).toLocaleString('id-ID')} alert · ${Number(row.casesCreated || 0).toLocaleString('id-ID')} case</span>
+          </button>`;
+      }).join('');
+    }
+
+    const panel = $('#stats-streak-panel');
+    if (panel) panel.dataset.streakState = streak.streakStatus || 'broken';
+    if ($('#stats-streak-shield')) $('#stats-streak-shield').innerHTML = buildBurningShieldSvg(streak.streakStatus);
+    if ($('#stats-streak-current')) $('#stats-streak-current').textContent = String(streak.currentStreak || 0);
+    if ($('#stats-streak-best')) $('#stats-streak-best').textContent = `${streak.bestStreak || 0} hr`;
+    if ($('#stats-streak-total-days')) $('#stats-streak-total-days').textContent = `${streak.activeDatesCount || 0} hr`;
+
+    const pillEl = $('#stats-streak-status-pill');
+    const descEl = $('#stats-streak-desc');
+    if (pillEl && descEl) {
+      if (streak.streakStatus === 'lit') {
+        pillEl.textContent = 'Perisai Menyala';
+        descEl.textContent = streak.activeToday
+          ? 'Mantap! Aktivitas hari ini sudah tercatat — streak Anda tetap menyala.'
+          : 'Akhir pekan aman — perisai tetap menyala menjaga streak kerja Anda.';
+      } else if (streak.streakStatus === 'pending_today') {
+        pillEl.textContent = 'Menunggu Aksi Hari Ini';
+        descEl.textContent = 'Streak aman dari hari kerja sebelumnya. Buat atau review 1 case hari ini untuk lanjut.';
+      } else {
+        pillEl.textContent = 'Siap Mulai Baru';
+        descEl.textContent = 'Buat atau review minimal 1 case hari ini untuk menyalakan kembali perisai terbakar.';
+      }
+    }
+
+    const stripEl = $('#stats-week-strip');
+    if (stripEl) {
+      const strip = Array.isArray(streak.weekStrip) ? streak.weekStrip : [];
+      stripEl.innerHTML = strip.map((d) => {
+        const cls = [
+          'week-day-pill',
+          d.active ? 'is-active' : '',
+          d.isWeekend ? 'is-weekend' : '',
+          d.isToday ? 'is-today' : '',
+        ].filter(Boolean).join(' ');
+        const mark = d.active
+          ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="m5 12 5 5L20 7"/></svg>'
+          : (d.isWeekend
+            ? '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="6" y1="12" x2="18" y2="12"/></svg>'
+            : '<svg width="10" height="10" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/></svg>');
+        const title = d.active
+          ? `${d.label} (${d.dateKey}): Aktif`
+          : (d.isWeekend ? `${d.label} (${d.dateKey}): Libur akhir pekan (aman)` : `${d.label} (${d.dateKey}): Belum ada aktivitas`);
+        return `<div class="${cls}" title="${esc(title)}"><span>${esc(d.label)}</span><span class="week-day-mark">${mark}</span></div>`;
+      }).join('');
+    }
+
+    const lbBody = $('#stats-lb-tbody');
+    const lbEmpty = $('#stats-lb-empty');
+    const sorted = sortedLeaderboardRows(data.leaderboard, state.statsLeaderboardSort);
+    const myUid = me.userId || me.id || (state.currentUser && state.currentUser.id) || null;
+    if (lbBody) {
+      const ths = document.querySelectorAll('.stats-lb-table thead th');
+      const sortColIdx = { alerts: 2, cases: 3, review: 4, streak: 5 }[state.statsLeaderboardSort] ?? 2;
+      ths.forEach((th, idx) => th.classList.toggle('is-sort-col', idx === sortColIdx));
+
+      if (!sorted.length) {
+        lbBody.innerHTML = '';
+        if (lbEmpty) lbEmpty.hidden = false;
+      } else {
+        if (lbEmpty) lbEmpty.hidden = true;
+        lbBody.innerHTML = sorted.map((row, idx) => {
+          const rank = idx + 1;
+          const isMe = Boolean(myUid && String(row.userId) === String(myUid));
+          const displayLabel = row.displayName || row.username || 'User';
+          const av = row.avatarUrl
+            ? `<span class="lb-avatar"><img src="${esc(row.avatarUrl)}" alt="${esc(displayLabel)}" /></span>`
+            : `<span class="lb-avatar">${esc(String(displayLabel).slice(0, 2).toUpperCase())}</span>`;
+          const revStr = row.casesReviewed > 0 && row.avgReviewMs != null
+            ? `${fmtDurationCompact(row.avgReviewMs)} (${row.casesReviewed})`
+            : '—';
+          return `
+            <tr class="${isMe ? 'is-me-row' : ''}">
+              <td class="col-rank">${buildRankMedalSvg(rank)}</td>
+              <td>
+                <div class="lb-user-cell">
+                  ${av}
+                  <span class="lb-user-name">${esc(displayLabel)}</span>
+                  ${isMe ? '<span class="lb-me-tag">Anda</span>' : ''}
+                </div>
+              </td>
+              <td class="num-col ${state.statsLeaderboardSort === 'alerts' ? 'is-sort-col' : ''}">${Number(row.alertsSubmitted || 0).toLocaleString('id-ID')}</td>
+              <td class="num-col ${state.statsLeaderboardSort === 'cases' ? 'is-sort-col' : ''}">${Number(row.casesCreated || 0).toLocaleString('id-ID')}</td>
+              <td class="num-col ${state.statsLeaderboardSort === 'review' ? 'is-sort-col' : ''}">${esc(revStr)}</td>
+              <td class="num-col ${state.statsLeaderboardSort === 'streak' ? 'is-sort-col' : ''}">
+                <span class="lb-streak-cell">${buildMiniShieldSvg(row.streakStatus)}<span>${row.currentStreak || 0} hr</span></span>
+              </td>
+              <td class="num-col">${row.bestStreak || 0} hr</td>
+            </tr>`;
+        }).join('');
+      }
+    }
+
+    const actList = $('#stats-activity-list');
+    const actEmpty = $('#stats-activity-empty');
+    if (actList) {
+      const activities = Array.isArray(data.recentActivities) ? data.recentActivities : [];
+      if (!activities.length) {
+        actList.innerHTML = '';
+        if (actEmpty) actEmpty.hidden = false;
+      } else {
+        if (actEmpty) actEmpty.hidden = true;
+        actList.innerHTML = activities.map((act) => {
+          const typeCls = ['approved', 'denied', 'revised', 'classification', 'case'].includes(act.type)
+            ? `is-${act.type}`
+            : 'is-case';
+          const timeLabel = fmtRelativeTimeId(act.timestamp) || '—';
+          return `
+            <div class="stats-activity-item">
+              <div class="stats-activity-left">
+                <span class="stats-activity-ico ${typeCls}">${buildActivityIconSvg(act.type)}</span>
+                <div class="stats-activity-text">
+                  <div class="stats-activity-title" title="${esc(act.title || '')}">${esc(act.title || 'Aktivitas sistem')}</div>
+                  <div class="stats-activity-sub" title="${esc(act.subtitle || '')}">${esc(act.subtitle || '—')}</div>
+                </div>
+              </div>
+              <span class="stats-activity-time" title="${esc(act.timestamp || '')}">${esc(timeLabel)}</span>
+            </div>`;
+        }).join('');
+      }
+    }
+  }
+
+  async function fetchStats() {
+    const params = new URLSearchParams({
+      period: state.statsPeriod || 'today',
+      workspace: state.statsWorkspace || 'all',
+    });
+    try {
+      const data = await apiFetch('/api/stats?' + params.toString());
+      state.statsData = data;
+      renderStatsView();
+    } catch (e) {
+      toast({ type: 'error', title: 'Gagal memuat statistik', body: e.message });
+    }
+  }
+
   function switchView(view, opts = {}) {
-    const allowed = ['queue', 'history', 'approvals', 'settings'];
+    const allowed = ['queue', 'history', 'approvals', 'stats', 'settings'];
     state.view = allowed.includes(view) ? view : 'queue';
     const isQueue = state.view === 'queue';
     const isHist = state.view === 'history';
     const isAppr = state.view === 'approvals';
+    const isStats = state.view === 'stats';
     const isSettings = state.view === 'settings';
 
     $('#view-queue').hidden = !isQueue;
     $('#view-history').hidden = !isHist;
     $('#view-approvals').hidden = !isAppr;
+    if ($('#view-stats')) $('#view-stats').hidden = !isStats;
     $('#view-settings').hidden = !isSettings;
 
     syncSidebarItemState($('#tab-queue'), isQueue);
     syncSidebarItemState($('#tab-history'), isHist);
     syncSidebarItemState($('#tab-approvals'), isAppr);
+    syncSidebarItemState($('#tab-stats'), isStats);
     syncSidebarItemState($('#tab-settings'), isSettings);
 
     if (isMobileViewport()) setSidebarOpen(false);
@@ -5117,6 +5517,9 @@
       if (nameEl && nameEl.value !== state.analystName) nameEl.value = state.analystName;
       syncApprovalFilterControls();
       fetchApprovals(false);
+    } else if (isStats) {
+      syncStatsControls();
+      fetchStats();
     } else if (isSettings) {
       fillSettingsForm(state.activeWorkspace);
       const epEl = $('#appr-endpoint-url');
@@ -5208,6 +5611,7 @@
     $('#tab-queue').addEventListener('click', () => switchView('queue'));
     $('#tab-history').addEventListener('click', () => switchView('history'));
     $('#tab-approvals').addEventListener('click', () => switchView('approvals'));
+    $('#tab-stats')?.addEventListener('click', () => switchView('stats'));
     $('#tab-settings').addEventListener('click', () => switchView('settings'));
     $('#nav-users')?.addEventListener('click', () => {
       if (isMobileViewport()) setSidebarOpen(false);
@@ -5378,6 +5782,51 @@
     });
     $('#hist-filter-tenant').addEventListener('change', fetchHistory);
     $('#hist-filter-mode').addEventListener('change', fetchHistory);
+    $('#hist-btn-today')?.addEventListener('click', () => {
+      state.historyDatePreset = state.historyDatePreset === 'today' ? 'all' : 'today';
+      syncHistoryDateControls();
+      fetchHistory();
+    });
+    $('#hist-filter-date')?.addEventListener('change', (e) => {
+      state.historyDatePreset = e.target.value || 'all';
+      syncHistoryDateControls();
+      fetchHistory();
+    });
+    $('#hist-filter-creator')?.addEventListener('change', (e) => {
+      state.historyCreatorFilter = e.target.value || '';
+      fetchHistory();
+    });
+
+    document.querySelectorAll('[data-stats-period]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.statsPeriod = btn.dataset.statsPeriod || 'today';
+        syncStatsControls();
+        fetchStats();
+      });
+    });
+    document.querySelectorAll('[data-stats-ws]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.statsWorkspace = btn.dataset.statsWs || 'all';
+        syncStatsControls();
+        fetchStats();
+      });
+    });
+    document.querySelectorAll('[data-lb-sort]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.statsLeaderboardSort = btn.dataset.lbSort || 'alerts';
+        syncStatsControls();
+        renderStatsView();
+      });
+    });
+    $('#btn-stats-refresh')?.addEventListener('click', fetchStats);
+    $('#btn-stats-see-history')?.addEventListener('click', () => switchView('history'));
+    $('#stats-mini-periods')?.addEventListener('click', (e) => {
+      const btn = e.target.closest('[data-mini-period]');
+      if (!btn) return;
+      state.statsPeriod = btn.dataset.miniPeriod || 'today';
+      syncStatsControls();
+      fetchStats();
+    });
     const wireDoubleConfirm = (btnEl, confirmLabel, onConfirm) => {
       if (!btnEl) return;
       const defaultLabel = btnEl.textContent;

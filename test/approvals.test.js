@@ -1111,7 +1111,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.match(uiJs.text, /appr-creator-badge/);
     assert.match(uiJs.text, /approvalSort/);
 
-    // 14. Classification TP <-> FP update rewrites Markdown & calls n8n IRIS classification webhook
+    // 14. Classification TP <-> FP update rewrites ENTIRE Markdown & normalizes with/without impact to True Positive
     const clsApr = await req(port, 'POST', '/api/approvals', {
       resumeUrl: `${mockBase}/webhook-waiting/exec-cls-1`,
       execId: '790',
@@ -1120,7 +1120,7 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
       caseName: '[MEDIUM] Web Probe',
       severity: 'MEDIUM',
       classification: 'True Positive',
-      markdown: '| **Nama Agent** | srv | **Klasifikasi** | True Positive |\n\n| Klasifikasi Final | True Positive |',
+      markdown: '| **Nama Agent** | srv | **Klasifikasi** | True Positive with impact |\n\n## 1. RINGKASAN\nTemuan **True Positive** (TP) pada web.\n"mail": false, "success": true\n\n| IP | 203.0.113.9 | ID | 80 | Sumber aktivitas terdeteksi pada alert (diverifikasi True Positive oleh analisis SOC) |\n\n## 5. ANALISIS\nHasil True Positive without impact.\n\n| Klasifikasi Final | True Positive |',
     });
     assert.equal(clsApr.status, 201);
     const clsCallsBefore = mockWebhookCalls.length;
@@ -1130,7 +1130,13 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(clsUpdate.status, 200);
     assert.equal(clsUpdate.json.ok, true);
     assert.equal(clsUpdate.json.approval.classification, 'False Positive');
-    assert.match(clsUpdate.json.approval.markdown, /\|\s*\*\*Klasifikasi\*\*\s*\|\s*False Positive\s*\|/);
+    const rewrittenFpMd = clsUpdate.json.approval.markdown;
+    assert.match(rewrittenFpMd, /\|\s*\*\*Klasifikasi\*\*\s*\|\s*False Positive\s*\|/);
+    assert.ok(rewrittenFpMd.includes('Temuan **False Positive** (FP) pada web.'));
+    assert.ok(rewrittenFpMd.includes('Sumber request teramati (bukan IoC aktif pada klasifikasi False Positive)'));
+    assert.ok(rewrittenFpMd.includes('Hasil False Positive.'));
+    assert.ok(rewrittenFpMd.includes('"mail": false, "success": true'), 'Bare JSON booleans must never be altered');
+    assert.equal(/True\s+Positive/i.test(rewrittenFpMd), false, 'All True Positive phrases must be rewritten');
     assert.equal(clsUpdate.json.irisSynced, true);
     const irisSyncCall = mockWebhookCalls.slice(clsCallsBefore).find((c) => c.pathname === '/webhook/diptera-iris-classification');
     assert.ok(irisSyncCall, 'Expected /webhook/diptera-iris-classification call');
@@ -1138,10 +1144,19 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     assert.equal(irisSyncCall.body.statusId, 1);
     assert.equal(irisSyncCall.body.caseId, 2701);
 
-    // Also test classification & sev_desc/sev_asc filters
+    // Also test classification=fp filter before toggling back to TP
     const filterFp = await req(port, 'GET', '/api/approvals?classification=fp');
     assert.equal(filterFp.status, 200);
     assert.ok(filterFp.json.items.some((x) => x.id === clsApr.json.approval.id));
+
+    // Verify legacy impact string normalizes to binary True Positive (statusId 3)
+    const clsBackTp = await req(port, 'POST', `/api/approvals/${clsApr.json.approval.id}/classification`, {
+      classification: 'True Positive with impact',
+    });
+    assert.equal(clsBackTp.status, 200);
+    assert.equal(clsBackTp.json.approval.classification, 'True Positive');
+    assert.ok(clsBackTp.json.approval.markdown.includes('Temuan **True Positive** (TP) pada web.'));
+    assert.equal(/False\s+Positive/i.test(clsBackTp.json.approval.markdown), false);
     const sortSev = await req(port, 'GET', '/api/approvals?status=pending&sort=sev_desc');
     assert.equal(sortSev.status, 200);
 
@@ -1212,7 +1227,58 @@ function req(port, method, urlPath, body, extraHeaders = {}) {
     const afterApprPurge = await req(port, 'GET', '/api/approvals?status=all');
     assert.equal(afterApprPurge.json.items.length, 0);
 
-    console.log('ALL_APPROVAL_TESTS_PASSED (15/15)');
+    // 16. History durationMs, datePreset=today, creator filter, and Statistics + Weekday Streak
+    const multiAlertRaw = JSON.stringify([
+      { _id: 'a1', rule: { id: '31151' } },
+      { _id: 'a2', rule: { id: '31151' } },
+      { _id: 'a3', rule: { id: '31151' } },
+    ]);
+    const hCreate = await req(port, 'POST', '/api/history', {
+      id: 'job_dur_today',
+      workspace: 'asoc',
+      mode: 'reporting',
+      tenant: 'sgu',
+      status: 'done',
+      durationMs: 92000,
+      rawLog: multiAlertRaw,
+      createdByUserId: 'usr_alice',
+      createdByUsername: 'alice',
+      createdByName: 'Alice Analis',
+      caseName: '[MEDIUM] Probe SGU',
+      severity: 'MEDIUM',
+    });
+    assert.equal(hCreate.status, 201);
+    assert.equal(hCreate.json.record.durationMs, 92000);
+    assert.equal(hCreate.json.record.alertCount, 3);
+
+    const hToday = await req(port, 'GET', '/api/history?workspace=asoc&datePreset=today&creator=alice');
+    assert.equal(hToday.status, 200);
+    assert.ok(hToday.json.items.some((x) => x.id === 'job_dur_today'));
+    assert.ok(hToday.json.filteredSummary.totalAlerts >= 3);
+
+    const statsRes = await req(port, 'GET', '/api/stats?period=today&workspace=all');
+    assert.equal(statsRes.status, 200);
+    assert.equal(statsRes.json.ok, true);
+    assert.ok(statsRes.json.personal?.periods?.today);
+    assert.ok(statsRes.json.personal?.periods?.week);
+    assert.ok(statsRes.json.personal?.periods?.month);
+    assert.ok(statsRes.json.personal?.periods?.year);
+    assert.ok(Array.isArray(statsRes.json.leaderboard));
+    assert.ok(Array.isArray(statsRes.json.recentActivities));
+    const aliceLb = statsRes.json.leaderboard.find((u) => u.displayName === 'Alice Analis' || u.username === 'alice');
+    assert.ok(aliceLb, 'Expected Alice in leaderboard');
+    assert.ok(aliceLb.alertsSubmitted >= 3);
+    assert.ok(aliceLb.casesCreated >= 1);
+    assert.ok(aliceLb.currentStreak >= 1);
+    assert.ok(aliceLb.bestStreak >= 1);
+
+    // Purge history and confirm bestStreak persists in streakStats
+    await req(port, 'DELETE', '/api/history?workspace=all');
+    const statsAfterPurge = await req(port, 'GET', '/api/stats?period=today&workspace=all');
+    const aliceAfterPurge = statsAfterPurge.json.leaderboard.find((u) => u.displayName === 'Alice Analis' || u.username === 'alice');
+    assert.ok(aliceAfterPurge && aliceAfterPurge.bestStreak >= 1, 'bestStreak must survive history purge');
+
+    console.log('ALL_APPROVAL_TESTS_PASSED (16/16)');
   } finally {
     server.close();
     secServer.close();

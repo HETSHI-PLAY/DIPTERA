@@ -6,7 +6,7 @@ const os = require('node:os');
 const path = require('node:path');
 const http = require('node:http');
 
-const { createServer } = require('../src/server.js');
+const { createServer, computeWeekdayStreak, countAlertsInRawPayload, toWibDateKey, wibPeriodRange } = require('../src/server.js');
 const extract = require('../src/services/extract.js');
 const numbering = require('../src/services/numbering.js');
 
@@ -259,7 +259,7 @@ function req(port, method, urlPath, body) {
     assert.equal(indexRes.status, 200);
     assert.match(indexRes.text, /Space[+ ]Grotesk/);
     assert.match(indexRes.text, /btn-theme-toggle/);
-    assert.match(indexRes.text, /20261203[a-z]/);
+    assert.match(indexRes.text, /20261204[a-z]/);
     for (const id of [
       'view-ws-badge',
       'gpu-route-switch',
@@ -277,6 +277,17 @@ function req(port, method, urlPath, body) {
       'set-gpu-a30-url',
       'set-gpu-gtx-url',
       'set-iris-classification-webhook',
+      'tab-stats',
+      'view-stats',
+      'stats-streak-shield',
+      'stats-mini-periods',
+      'stats-lb-tbody',
+      'stats-activity-list',
+      'btn-stats-see-history',
+      'hist-btn-today',
+      'hist-filter-date',
+      'hist-filter-creator',
+      'hist-summary-pill',
     ]) {
       assert.ok(indexRes.text.includes(`id="${id}"`), `Missing #${id} in public/index.html`);
     }
@@ -286,6 +297,8 @@ function req(port, method, urlPath, body) {
     assert.match(cssRes.text, /#0ea5e9/);
     assert.match(cssRes.text, /data-theme="dark"/);
     assert.match(cssRes.text, /appr-class-select/);
+    assert.match(cssRes.text, /\.lb-avatar/);
+    assert.match(cssRes.text, /\.stats-activity-item/);
 
     const appRes = await req(port, 'GET', '/js/app.js');
     assert.equal(appRes.status, 200);
@@ -295,8 +308,42 @@ function req(port, method, urlPath, body) {
     assert.match(appRes.text, /enqueueCardsToServer/);
     assert.match(appRes.text, /PURGE ANTRIAN/);
     assert.match(appRes.text, /PURGE APPROVAL/);
+    assert.match(appRes.text, /fetchStats/);
+    assert.match(appRes.text, /buildBurningShieldSvg/);
+    assert.doesNotMatch(appRes.text, /'True Positive with impact'/, 'with/without impact options must be removed from UI');
 
-    console.log('ALL_UNIFIED_DIPTERA_TESTS_PASSED (12/12)');
+    // 13. Weekday streak unit tests (Fri->Mon safe, weekend bonus, missed weekday resets but preserves bestStreak)
+    // 2026-12-04 is Friday, 2026-12-07 is Monday
+    const stFriToMon = computeWeekdayStreak(['2026-12-03', '2026-12-04', '2026-12-07'], '2026-12-07', 0);
+    assert.equal(stFriToMon.currentStreak, 3);
+    assert.equal(stFriToMon.bestStreak, 3);
+    assert.equal(stFriToMon.streakStatus, 'lit');
+
+    // Weekend overtime adds +1 bonus
+    const stWeekendBonus = computeWeekdayStreak(['2026-12-04', '2026-12-05', '2026-12-07'], '2026-12-07', 0);
+    assert.equal(stWeekendBonus.currentStreak, 3);
+
+    // Morning on Monday before acting -> pending_today keeps Thu+Fri=2 alive
+    const stPendingMon = computeWeekdayStreak(['2026-12-03', '2026-12-04'], '2026-12-07', 0);
+    assert.equal(stPendingMon.currentStreak, 2);
+    assert.equal(stPendingMon.streakStatus, 'pending_today');
+
+    // Missed weekday (active Wed & Fri, missed Thu) -> currentStreak broken on Tue, bestStreak preserved
+    const stMissed = computeWeekdayStreak(['2026-12-02', '2026-12-04'], '2026-12-08', 5);
+    assert.equal(stMissed.currentStreak, 0);
+    assert.equal(stMissed.bestStreak, 5);
+    assert.equal(stMissed.streakStatus, 'broken');
+
+    // Alert counter handles JSON array, NDJSON, OpenSearch hits
+    assert.equal(countAlertsInRawPayload(JSON.stringify([{ a: 1 }, { a: 2 }])), 2);
+    assert.equal(countAlertsInRawPayload('{"a":1}\n{"a":2}\n{"a":3}'), 3);
+    assert.equal(countAlertsInRawPayload(JSON.stringify({ hits: { hits: [{ _id: 1 }, { _id: 2 }, { _id: 3 }, { _id: 4 }] } })), 4);
+
+    // WIB date boundary check: 2026-12-03T18:00:00Z = 2026-12-04 01:00 WIB
+    assert.equal(toWibDateKey('2026-12-03T18:00:00.000Z'), '2026-12-04');
+    assert.equal(wibPeriodRange('today', Date.parse('2026-12-03T18:00:00.000Z')).startKey, '2026-12-04');
+
+    console.log('ALL_UNIFIED_DIPTERA_TESTS_PASSED (13/13)');
   } finally {
     server.close();
     fs.rmSync(tmpDir, { recursive: true, force: true });

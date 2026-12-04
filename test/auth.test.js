@@ -49,6 +49,8 @@ function createMockPgPool() {
     approvals: new Map(),
     rejections: new Map(),
     case_queue_jobs: new Map(),
+    user_activity_days: new Map(),
+    user_streak_stats: new Map(),
   };
 
   return {
@@ -296,6 +298,42 @@ function createMockPgPool() {
       }
       if (s.startsWith('DELETE FROM case_queue_jobs')) {
         tables.case_queue_jobs.clear();
+        return { rows: [] };
+      }
+
+      if (s.includes('FROM user_activity_days')) {
+        return { rows: Array.from(tables.user_activity_days.values()) };
+      }
+      if (s.startsWith('INSERT INTO user_activity_days')) {
+        const [user_id, activity_date, workspace, alerts_submitted, cases_created, reviews_completed, review_duration_ms_total, updated_at] = params;
+        const k = `${user_id}|${activity_date}|${workspace}`;
+        const prev = tables.user_activity_days.get(k);
+        tables.user_activity_days.set(k, {
+          user_id,
+          activity_date,
+          workspace,
+          alerts_submitted: Math.max(prev?.alerts_submitted || 0, Number(alerts_submitted) || 0),
+          cases_created: Math.max(prev?.cases_created || 0, Number(cases_created) || 0),
+          reviews_completed: Math.max(prev?.reviews_completed || 0, Number(reviews_completed) || 0),
+          review_duration_ms_total: Math.max(prev?.review_duration_ms_total || 0, Number(review_duration_ms_total) || 0),
+          updated_at,
+        });
+        return { rows: [] };
+      }
+      if (s.includes('FROM user_streak_stats')) {
+        return { rows: Array.from(tables.user_streak_stats.values()) };
+      }
+      if (s.startsWith('INSERT INTO user_streak_stats')) {
+        const [user_id, best_streak, best_streak_start, best_streak_end, updated_at] = params;
+        const prev = tables.user_streak_stats.get(user_id);
+        const nb = Math.max(prev?.best_streak || 0, Number(best_streak) || 0);
+        tables.user_streak_stats.set(user_id, {
+          user_id,
+          best_streak: nb,
+          best_streak_start: nb >= (prev?.best_streak || 0) ? (best_streak_start || prev?.best_streak_start || null) : prev?.best_streak_start,
+          best_streak_end: nb >= (prev?.best_streak || 0) ? (best_streak_end || prev?.best_streak_end || null) : prev?.best_streak_end,
+          updated_at,
+        });
         return { rows: [] };
       }
 
@@ -689,6 +727,13 @@ function createMockPgPool() {
     const delAv = await req(port, 'DELETE', '/api/auth/avatar', undefined, avAdminCookie);
     assert.equal(delAv.status, 200);
     assert.equal(delAv.json.user.avatarUrl, null);
+
+    // 5. Authenticated analyst access to /api/stats (PostgreSQL-backed activity & streak)
+    const statsAuthRes = await req(port, 'GET', '/api/stats?period=today&workspace=all', undefined, avAnalystCookie);
+    assert.equal(statsAuthRes.status, 200);
+    assert.equal(statsAuthRes.json.ok, true);
+    assert.ok(statsAuthRes.json.personal?.streak);
+    assert.ok(Array.isArray(statsAuthRes.json.leaderboard) && statsAuthRes.json.leaderboard.length >= 1);
 
     console.log('ALL_AUTH_AND_ATTRIBUTION_TESTS_PASSED');
   } finally {

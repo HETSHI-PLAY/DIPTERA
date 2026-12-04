@@ -139,6 +139,25 @@ const SCHEMA_STATEMENTS = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE INDEX IF NOT EXISTS idx_case_queue_ws_status ON case_queue_jobs (workspace, status, created_at)`,
+  `CREATE TABLE IF NOT EXISTS user_activity_days (
+    user_id TEXT NOT NULL,
+    activity_date TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT 'asoc',
+    alerts_submitted INTEGER NOT NULL DEFAULT 0,
+    cases_created INTEGER NOT NULL DEFAULT 0,
+    reviews_completed INTEGER NOT NULL DEFAULT 0,
+    review_duration_ms_total BIGINT NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    PRIMARY KEY (user_id, activity_date, workspace)
+  )`,
+  `CREATE INDEX IF NOT EXISTS idx_user_activity_date ON user_activity_days (activity_date DESC)`,
+  `CREATE TABLE IF NOT EXISTS user_streak_stats (
+    user_id TEXT PRIMARY KEY,
+    best_streak INTEGER NOT NULL DEFAULT 0,
+    best_streak_start TEXT,
+    best_streak_end TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
 ];
 
 function hasPostgresConfig(env = process.env) {
@@ -624,6 +643,85 @@ function createPostgresBackend(options = {}) {
     }
   }
 
+  async function loadActivityDays() {
+    const res = await query(
+      `SELECT user_id, activity_date, workspace, alerts_submitted, cases_created,
+              reviews_completed, review_duration_ms_total, updated_at
+       FROM user_activity_days`,
+    );
+    return (res.rows || []).map((r) => ({
+      userId: String(r.user_id),
+      activityDate: String(r.activity_date),
+      workspace: String(r.workspace || 'asoc'),
+      alertsSubmitted: Number(r.alerts_submitted) || 0,
+      casesCreated: Number(r.cases_created) || 0,
+      reviewsCompleted: Number(r.reviews_completed) || 0,
+      reviewDurationMsTotal: Number(r.review_duration_ms_total) || 0,
+      updatedAt: asIso(r.updated_at),
+    }));
+  }
+
+  async function upsertActivityDay(row) {
+    const now = new Date().toISOString();
+    await query(
+      `INSERT INTO user_activity_days (
+         user_id, activity_date, workspace, alerts_submitted, cases_created,
+         reviews_completed, review_duration_ms_total, updated_at
+       )
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8::timestamptz)
+       ON CONFLICT (user_id, activity_date, workspace) DO UPDATE SET
+         alerts_submitted = GREATEST(user_activity_days.alerts_submitted, EXCLUDED.alerts_submitted),
+         cases_created = GREATEST(user_activity_days.cases_created, EXCLUDED.cases_created),
+         reviews_completed = GREATEST(user_activity_days.reviews_completed, EXCLUDED.reviews_completed),
+         review_duration_ms_total = GREATEST(user_activity_days.review_duration_ms_total, EXCLUDED.review_duration_ms_total),
+         updated_at = EXCLUDED.updated_at`,
+      [
+        String(row.userId),
+        String(row.activityDate),
+        String(row.workspace || 'asoc'),
+        Math.max(0, Number(row.alertsSubmitted) || 0),
+        Math.max(0, Number(row.casesCreated) || 0),
+        Math.max(0, Number(row.reviewsCompleted) || 0),
+        Math.max(0, Number(row.reviewDurationMsTotal) || 0),
+        asIso(row.updatedAt, now),
+      ],
+    );
+  }
+
+  async function loadStreakStats() {
+    const res = await query(
+      `SELECT user_id, best_streak, best_streak_start, best_streak_end, updated_at
+       FROM user_streak_stats`,
+    );
+    return (res.rows || []).map((r) => ({
+      userId: String(r.user_id),
+      bestStreak: Number(r.best_streak) || 0,
+      bestStreakStart: r.best_streak_start || null,
+      bestStreakEnd: r.best_streak_end || null,
+      updatedAt: asIso(r.updated_at),
+    }));
+  }
+
+  async function upsertStreakStat(row) {
+    const now = new Date().toISOString();
+    await query(
+      `INSERT INTO user_streak_stats (user_id, best_streak, best_streak_start, best_streak_end, updated_at)
+       VALUES ($1, $2, $3, $4, $5::timestamptz)
+       ON CONFLICT (user_id) DO UPDATE SET
+         best_streak = GREATEST(user_streak_stats.best_streak, EXCLUDED.best_streak),
+         best_streak_start = CASE WHEN EXCLUDED.best_streak >= user_streak_stats.best_streak THEN COALESCE(EXCLUDED.best_streak_start, user_streak_stats.best_streak_start) ELSE user_streak_stats.best_streak_start END,
+         best_streak_end = CASE WHEN EXCLUDED.best_streak >= user_streak_stats.best_streak THEN COALESCE(EXCLUDED.best_streak_end, user_streak_stats.best_streak_end) ELSE user_streak_stats.best_streak_end END,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        String(row.userId),
+        Math.max(0, Number(row.bestStreak) || 0),
+        row.bestStreakStart || null,
+        row.bestStreakEnd || null,
+        asIso(row.updatedAt, now),
+      ],
+    );
+  }
+
   async function close() {
     if (closed) return;
     closed = true;
@@ -653,6 +751,10 @@ function createPostgresBackend(options = {}) {
     upsertQueueJob,
     deleteQueueJob,
     clearQueueJobs,
+    loadActivityDays,
+    upsertActivityDay,
+    loadStreakStats,
+    upsertStreakStat,
     close,
   };
 }

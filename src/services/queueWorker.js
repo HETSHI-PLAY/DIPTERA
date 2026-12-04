@@ -263,7 +263,13 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
     const classification = parsed?.classification || existingHist?.classification || null;
     const markdown = parsed?.markdown || existingHist?.markdown || null;
 
-    if (!parsed?.fromCallback || (markdown && !existingHist?.markdown)) {
+    const startRef = curJob.startedAt || existingHist?.startedAt || curJob.createdAt || nowIso;
+    const computedDurationMs = Number.isFinite(Date.parse(startRef))
+      ? Math.max(0, Date.parse(nowIso) - Date.parse(startRef))
+      : null;
+    const finalAlertCount = existingHist?.alertCount || curJob.payload?.alertCount || 1;
+
+    if (!parsed?.fromCallback || (markdown && !existingHist?.markdown) || existingHist?.durationMs == null) {
       await store.updateHistory(job.id, {
         workspace: ws,
         status: 'done',
@@ -273,6 +279,10 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
         classification: classification || undefined,
         markdown: markdown || undefined,
         execId: curJob.execId || undefined,
+        startedAt: curJob.startedAt || startRef,
+        finishedAt: nowIso,
+        durationMs: existingHist?.durationMs != null ? existingHist.durationMs : computedDurationMs,
+        alertCount: finalAlertCount,
       });
     }
 
@@ -317,11 +327,19 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
       detail: err?.detail || '',
     };
 
+    const failNowIso = new Date().toISOString();
+    const failStart = curJob.startedAt || curJob.createdAt || failNowIso;
+    const failDurMs = Number.isFinite(Date.parse(failStart))
+      ? Math.max(0, Date.parse(failNowIso) - Date.parse(failStart))
+      : null;
     if (curJob.historyId) {
       await store.updateHistory(curJob.historyId, {
         workspace: curJob.workspace,
         status: nextStatus === 'cancelled' ? 'cancelled' : 'error',
         errorMsg: message,
+        startedAt: failStart,
+        finishedAt: failNowIso,
+        durationMs: failDurMs,
       }).catch(() => {});
     }
 
@@ -456,6 +474,7 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
         const manualCid = String(values['field-2'] || '').trim() || null;
         const rawAlertText = String(values['field-3'] || '');
         const startedAt = new Date().toISOString();
+        const alertCount = Number(job.payload?.alertCount) > 0 ? Number(job.payload.alertCount) : 1;
 
         await store.createHistory({
           id: job.id,
@@ -466,6 +485,8 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
           ticketNumber: ticket || null,
           irisCaseId: manualCid,
           status: 'running',
+          startedAt,
+          alertCount,
           rawLog: rawAlertText || null,
           createdByUserId: job.createdByUserId || null,
           createdByName: job.createdByName || null,

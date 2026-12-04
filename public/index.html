@@ -11,9 +11,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261203b" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261203b" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261203b" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261204b" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261204b" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261204b" />
 </head>
 
 <body>
@@ -149,6 +149,16 @@
               <span>Approval</span>
             </span>
             <span class="tab-count" id="tab-approvals-count">0</span>
+          </button>
+          <button class="sidebar-item" id="tab-stats" type="button">
+            <span class="sidebar-item-main">
+              <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <line x1="18" y1="20" x2="18" y2="10" />
+                <line x1="12" y1="20" x2="12" y2="4" />
+                <line x1="6" y1="20" x2="6" y2="14" />
+              </svg>
+              <span>Statistik</span>
+            </span>
           </button>
         </nav>
       </div>
@@ -582,6 +592,17 @@
               <option value="reporting">Reporting</option>
               <option value="repeating">Repeating</option>
             </select>
+            <button class="btn ghost btn-sm hist-today-btn" id="hist-btn-today" type="button" aria-pressed="false" title="Tampilkan case yang dibuat hari ini (WIB)">Hari Ini</button>
+            <select id="hist-filter-date" aria-label="Filter rentang waktu">
+              <option value="all">Semua Waktu</option>
+              <option value="today">Hari Ini (WIB)</option>
+              <option value="7d">7 Hari Terakhir</option>
+              <option value="30d">30 Hari Terakhir</option>
+            </select>
+            <select id="hist-filter-creator" aria-label="Filter pembuat">
+              <option value="">Semua Pembuat</option>
+            </select>
+            <span class="hist-summary-pill" id="hist-summary-pill" hidden>0 case</span>
             <button class="btn ghost btn-sm" id="btn-hist-refresh" type="button">Segarkan</button>
             <button class="btn danger btn-sm" id="btn-hist-clear" type="button">Kosongkan Riwayat</button>
           </div>
@@ -742,6 +763,198 @@
             </div>
             <h2 id="approvals-empty-title">Tidak ada permintaan approval menunggu</h2>
             <p id="approvals-empty-desc">Permintaan approval dari workflow n8n akan terkumpul di sini.</p>
+          </div>
+        </section>
+
+        <!-- VIEW 4: Statistik Analis, Leaderboard & Streak -->
+        <section id="view-stats" class="stats-view" role="tabpanel" aria-labelledby="tab-stats" hidden>
+          <div class="stats-toolbar">
+            <div class="stats-seg" role="group" aria-label="Periode statistik">
+              <button type="button" class="stats-seg-btn active" data-stats-period="today" aria-pressed="true">Hari Ini</button>
+              <button type="button" class="stats-seg-btn" data-stats-period="week" aria-pressed="false">Minggu Ini</button>
+              <button type="button" class="stats-seg-btn" data-stats-period="month" aria-pressed="false">Bulan Ini</button>
+              <button type="button" class="stats-seg-btn" data-stats-period="year" aria-pressed="false">Tahun Ini</button>
+            </div>
+            <div class="stats-toolbar-right">
+              <div class="stats-seg" role="group" aria-label="Filter workspace statistik">
+                <button type="button" class="stats-seg-btn active" data-stats-ws="all" aria-pressed="true">Semua</button>
+                <button type="button" class="stats-seg-btn" data-stats-ws="asoc" aria-pressed="false">ASOC</button>
+                <button type="button" class="stats-seg-btn" data-stats-ws="soc" aria-pressed="false">SOC</button>
+              </div>
+              <button class="btn ghost btn-sm" id="btn-stats-refresh" type="button">Segarkan</button>
+            </div>
+          </div>
+
+          <div class="stats-hero-grid">
+            <div class="stats-personal-panel">
+              <div class="stats-panel-head">
+                <div class="stats-user-meta">
+                  <span class="stats-user-avatar" id="stats-personal-avatar" aria-hidden="true"></span>
+                  <div class="stats-user-info">
+                    <div class="stats-name-row">
+                      <h2 class="stats-panel-title" id="stats-personal-name">Statistik Pribadi</h2>
+                      <span class="stats-role-badge" id="stats-personal-role">
+                        <svg width="11" height="11" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z"/>
+                        </svg>
+                        <span>Analis</span>
+                      </span>
+                    </div>
+                    <p class="stats-panel-sub" id="stats-personal-range">Ringkasan aktivitas harian Anda (WIB)</p>
+                  </div>
+                </div>
+                <span class="stats-period-badge" id="stats-active-period-badge">Hari Ini</span>
+              </div>
+
+              <div class="stats-kpi-row">
+                <div class="stats-kpi-box">
+                  <div class="stats-kpi-head">
+                    <span class="stats-kpi-ico is-accent" aria-hidden="true">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/>
+                        <polyline points="14 2 14 8 20 8"/>
+                        <line x1="16" y1="13" x2="8" y2="13"/>
+                      </svg>
+                    </span>
+                    <span class="stats-kpi-label">Alert Dimasukkan</span>
+                  </div>
+                  <strong class="stats-kpi-val" id="stats-kpi-alerts">0</strong>
+                  <span class="stats-kpi-hint">Total event dari payload masuk</span>
+                </div>
+                <div class="stats-kpi-box">
+                  <div class="stats-kpi-head">
+                    <span class="stats-kpi-ico is-green" aria-hidden="true">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="9"/>
+                        <path d="m9 12 2 2 4-4"/>
+                      </svg>
+                    </span>
+                    <span class="stats-kpi-label">Case Dibuat</span>
+                  </div>
+                  <strong class="stats-kpi-val" id="stats-kpi-cases">0</strong>
+                  <span class="stats-kpi-hint">Laporan selesai diproses</span>
+                </div>
+                <div class="stats-kpi-box">
+                  <div class="stats-kpi-head">
+                    <span class="stats-kpi-ico is-accent" aria-hidden="true">
+                      <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                        <circle cx="12" cy="12" r="9"/>
+                        <polyline points="12 7 12 12 15 14"/>
+                      </svg>
+                    </span>
+                    <span class="stats-kpi-label">Rata-rata Review</span>
+                  </div>
+                  <strong class="stats-kpi-val" id="stats-kpi-review">—</strong>
+                  <span class="stats-kpi-hint" id="stats-kpi-review-sub">Belum ada review</span>
+                </div>
+              </div>
+
+              <div class="stats-mini-periods" id="stats-mini-periods" role="group" aria-label="Ringkasan pribadi per periode"></div>
+            </div>
+
+            <div class="stats-streak-panel" id="stats-streak-panel" data-streak-state="broken">
+              <div class="stats-streak-head">
+                <span class="stats-panel-ico is-amber" aria-hidden="true">
+                  <svg width="16" height="16" viewBox="0 0 24 24" fill="var(--streak-flame-outer)">
+                    <path d="M12 2c-2.8 4.2-6 6.4-6 11.4 0 4.5 2.7 7.6 6 8.6 3.3-1 6-4.1 6-8.6C18 8.4 14.8 6.2 12 2Z"/>
+                  </svg>
+                </span>
+                <h2 class="stats-panel-title">Mode Streak Kerja</h2>
+              </div>
+
+              <div class="stats-streak-top">
+                <div class="stats-shield-stage" id="stats-streak-shield" aria-hidden="true"></div>
+                <div class="stats-streak-readout">
+                  <div class="stats-streak-number-row">
+                    <strong class="stats-streak-num" id="stats-streak-current">0</strong>
+                    <span class="stats-streak-unit">Hari Berturut-turut</span>
+                  </div>
+                  <div class="stats-streak-pill-row">
+                    <span class="stats-streak-pill" id="stats-streak-status-pill">Siap Mulai Baru</span>
+                    <span class="stats-streak-inline-meta">Rekor: <strong id="stats-streak-best">0 hr</strong> · Total: <strong id="stats-streak-total-days">0 hr</strong></span>
+                  </div>
+                  <p class="stats-streak-desc" id="stats-streak-desc">Buat atau review minimal 1 case tiap hari kerja untuk menyalakan perisai.</p>
+                </div>
+              </div>
+
+              <div class="stats-streak-footer">
+                <div class="stats-week-strip" id="stats-week-strip" aria-label="Status streak minggu ini"></div>
+                <p class="stats-weekend-note">Sabtu &amp; Minggu libur kerja: tidak mereset streak bila tidak membuat/review case.</p>
+              </div>
+            </div>
+          </div>
+
+          <div class="stats-bottom-grid">
+            <div class="stats-leaderboard-panel">
+              <div class="stats-lb-head">
+                <div class="stats-panel-title-group">
+                  <span class="stats-panel-ico is-amber" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M6 9H4.5a2.5 2.5 0 0 1 0-5H6"/>
+                      <path d="M18 9h1.5a2.5 2.5 0 0 0 0-5H18"/>
+                      <path d="M4 22h16"/>
+                      <path d="M10 14.66V17c0 .55-.47.98-.97 1.21C7.85 18.75 7 20.24 7 22"/>
+                      <path d="M14 14.66V17c0 .55.47.98.97 1.21C16.15 18.75 17 20.24 17 22"/>
+                      <path d="M18 2H6v7a6 6 0 0 0 12 0V2Z"/>
+                    </svg>
+                  </span>
+                  <div>
+                    <h2 class="stats-panel-title">Leaderboard Tim</h2>
+                    <p class="stats-panel-sub">Perbandingan alert masuk, case selesai, kecepatan review, dan streak antar analis</p>
+                  </div>
+                </div>
+                <div class="stats-seg" role="group" aria-label="Urutan leaderboard">
+                  <button type="button" class="stats-seg-btn active" data-lb-sort="alerts" aria-pressed="true">Alert</button>
+                  <button type="button" class="stats-seg-btn" data-lb-sort="cases" aria-pressed="false">Case</button>
+                  <button type="button" class="stats-seg-btn" data-lb-sort="review" aria-pressed="false">Review</button>
+                  <button type="button" class="stats-seg-btn" data-lb-sort="streak" aria-pressed="false">Streak</button>
+                </div>
+              </div>
+
+              <div class="history-table-wrap">
+                <table class="history-table stats-lb-table">
+                  <thead>
+                    <tr>
+                      <th class="col-rank">#</th>
+                      <th>Analis</th>
+                      <th class="num-col">Alert</th>
+                      <th class="num-col">Case</th>
+                      <th class="num-col">Rata-rata Review</th>
+                      <th class="num-col">Streak</th>
+                      <th class="num-col">Rekor</th>
+                    </tr>
+                  </thead>
+                  <tbody id="stats-lb-tbody"></tbody>
+                </table>
+              </div>
+              <div id="stats-lb-empty" class="empty" hidden>
+                <h2>Belum ada data leaderboard pada periode ini</h2>
+                <p>Data akan terisi otomatis saat tim memproses alert dan melakukan review approval.</p>
+              </div>
+            </div>
+
+            <div class="stats-activity-panel">
+              <div class="stats-activity-head">
+                <div class="stats-panel-title-group">
+                  <span class="stats-panel-ico is-accent" aria-hidden="true">
+                    <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <rect x="3" y="4" width="18" height="16" rx="2"/>
+                      <path d="M8 10h8"/>
+                      <path d="M8 14h5"/>
+                    </svg>
+                  </span>
+                  <div>
+                    <h2 class="stats-panel-title">Detail Aktivitas</h2>
+                    <p class="stats-panel-sub">Riwayat aktivitas terbaru di sistem</p>
+                  </div>
+                </div>
+                <button type="button" class="btn ghost btn-sm" id="btn-stats-see-history">Lihat Semua →</button>
+              </div>
+              <div id="stats-activity-list" class="stats-activity-list"></div>
+              <div id="stats-activity-empty" class="empty stats-activity-empty" hidden>
+                <p>Belum ada aktivitas terbaru.</p>
+              </div>
+            </div>
           </div>
         </section>
       </div>
@@ -923,11 +1136,11 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script src="/config.js?v=20261203c"></script>
-  <script src="/js/numbering.js?v=20261203c"></script>
-  <script src="/js/extract.js?v=20261203c"></script>
-  <script src="/js/markdown.js?v=20261203c"></script>
-  <script src="/js/app.js?v=20261203c"></script>
+  <script src="/config.js?v=20261204b"></script>
+  <script src="/js/numbering.js?v=20261204b"></script>
+  <script src="/js/extract.js?v=20261204b"></script>
+  <script src="/js/markdown.js?v=20261204b"></script>
+  <script src="/js/app.js?v=20261204b"></script>
 </body>
 
 </html>

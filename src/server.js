@@ -396,10 +396,10 @@ function parseEnvConfig(env = process.env) {
 const CLASSIFICATION_ALIASES = {
   'true positive': 'True Positive',
   tp: 'True Positive',
-  'true positive with impact': 'True Positive with impact',
-  'tp with impact': 'True Positive with impact',
-  'true positive without impact': 'True Positive without impact',
-  'tp without impact': 'True Positive without impact',
+  'true positive with impact': 'True Positive',
+  'tp with impact': 'True Positive',
+  'true positive without impact': 'True Positive',
+  'tp without impact': 'True Positive',
   'false positive': 'False Positive',
   fp: 'False Positive',
 };
@@ -412,22 +412,269 @@ function normalizeClassificationValue(raw) {
 function classificationToIrisStatusId(cls) {
   const norm = normalizeClassificationValue(cls);
   if (norm === 'False Positive') return 1;
-  if (norm === 'True Positive with impact') return 2;
   return 3;
 }
 
 function rewriteMarkdownClassification(markdown, nextCls) {
   const md = String(markdown || '');
-  if (!md || !nextCls) return md;
+  const norm = normalizeClassificationValue(nextCls);
+  if (!md || !norm) return md;
+  const isFp = norm === 'False Positive';
+  const nextShort = isFp ? 'FP' : 'TP';
+
   let out = md.replace(
     /(\|\s*\*\*Klasifikasi\*\*\s*\|\s*)([^|\r\n]+?)(\s*(?:\||\r?\n|$))/gi,
-    (_, p1, _old, p3) => `${p1}${nextCls}${p3}`,
+    (_, p1, _old, p3) => `${p1}${norm}${p3}`,
   );
   out = out.replace(
     /(\|\s*Klasifikasi(?:\s+Final)?\s*\|\s*)([^|\r\n]+?)(\s*(?:\||\r?\n|$))/gi,
-    (_, p1, _old, p3) => `${p1}${nextCls}${p3}`,
+    (_, p1, _old, p3) => `${p1}${norm}${p3}`,
   );
+  out = out.replace(
+    /\b(?:True|False)\s+Positive(?:\s+(?:with|without)\s+impact)?\b/gi,
+    norm,
+  );
+  out = out.replace(/\(\s*(?:TP|FP)\s*\)/g, `(${nextShort})`);
+
+  if (isFp) {
+    out = out.replace(
+      /\|\s*Sumber aktivitas terdeteksi pada alert \(diverifikasi (?:True|False) Positive oleh analisis SOC\)\s*\|/gi,
+      '| Sumber request teramati (bukan IoC aktif pada klasifikasi False Positive) |',
+    );
+  } else {
+    out = out.replace(
+      /\|\s*(?:Bukan IoC pada klasifikasi False Positive; tetap dicatat sebagai sumber request|Sumber request teramati \(bukan IoC aktif pada klasifikasi (?:True|False) Positive\))\s*\|/gi,
+      '| Sumber aktivitas terdeteksi pada alert (diverifikasi True Positive oleh analisis SOC) |',
+    );
+  }
   return out;
+}
+
+function countAlertsInRawPayload(rawInput) {
+  if (rawInput == null) return 1;
+  if (Array.isArray(rawInput)) return rawInput.length > 0 ? rawInput.length : 1;
+  if (typeof rawInput === 'object') {
+    if (Array.isArray(rawInput.alerts)) return rawInput.alerts.length > 0 ? rawInput.alerts.length : 1;
+    if (Array.isArray(rawInput.hits?.hits)) return rawInput.hits.hits.length > 0 ? rawInput.hits.hits.length : 1;
+    if (Array.isArray(rawInput.items)) return rawInput.items.length > 0 ? rawInput.items.length : 1;
+    return 1;
+  }
+  const text = String(rawInput).trim();
+  if (!text) return 1;
+  try {
+    const parsed = JSON.parse(text);
+    return countAlertsInRawPayload(parsed);
+  } catch {
+    const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+    let objCount = 0;
+    for (const line of lines) {
+      if (line.startsWith('{')) {
+        try {
+          JSON.parse(line);
+          objCount += 1;
+        } catch {}
+      }
+    }
+    return objCount > 0 ? objCount : 1;
+  }
+}
+
+function inferAlertCountFromMarkdown(md) {
+  const text = String(md || '');
+  if (!text) return 1;
+  const rowMatch = text.match(/\|\s*(?:\*\*)?(?:Jumlah\s+(?:Alert|Event)|Total\s+(?:Alert|Event))\s*(?:\*\*)?\s*\|\s*(\d+)/i);
+  if (rowMatch) {
+    const n = Number(rowMatch[1]);
+    if (Number.isFinite(n) && n >= 1 && n <= 50000) return n;
+  }
+  const matches = Array.from(text.matchAll(/\b(\d+)\s+(?:event|alert)\b/gi))
+    .map((m) => Number(m[1]))
+    .filter((n) => Number.isFinite(n) && n >= 1 && n <= 50000);
+  if (matches.length) {
+    return Math.max(...matches);
+  }
+  return 1;
+}
+
+const WIB_OFFSET_MS = 7 * 3600 * 1000;
+const WIB_DAY_LABELS = ['Min', 'Sen', 'Sel', 'Rab', 'Kam', 'Jum', 'Sab'];
+
+function toWibDateKey(isoOrMs = Date.now()) {
+  const ms = typeof isoOrMs === 'number' ? isoOrMs : Date.parse(String(isoOrMs || ''));
+  const baseMs = Number.isFinite(ms) ? ms : Date.now();
+  const d = new Date(baseMs + WIB_OFFSET_MS);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function parseDateKeyUtcNoonMs(dateKey) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(dateKey || '').trim());
+  if (!m) return NaN;
+  return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), 12, 0, 0);
+}
+
+function shiftWibDateKey(dateKey, deltaDays) {
+  const noon = parseDateKeyUtcNoonMs(dateKey);
+  if (!Number.isFinite(noon)) return toWibDateKey();
+  const d = new Date(noon + deltaDays * 86400000);
+  const y = d.getUTCFullYear();
+  const m = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const day = String(d.getUTCDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+function wibDayOfWeek(dateKey) {
+  const noon = parseDateKeyUtcNoonMs(dateKey);
+  if (!Number.isFinite(noon)) return 1;
+  return new Date(noon).getUTCDay();
+}
+
+function isWibWeekend(dateKey) {
+  const d = wibDayOfWeek(dateKey);
+  return d === 0 || d === 6;
+}
+
+function wibPeriodRange(period = 'all', nowMs = Date.now()) {
+  const p = String(period || 'all').trim().toLowerCase();
+  const todayKey = toWibDateKey(nowMs);
+  if (p === 'today' || p === 'hari_ini') {
+    return { period: 'today', startKey: todayKey, endKey: todayKey };
+  }
+  if (p === '7d') {
+    return { period: '7d', startKey: shiftWibDateKey(todayKey, -6), endKey: todayKey };
+  }
+  if (p === '30d') {
+    return { period: '30d', startKey: shiftWibDateKey(todayKey, -29), endKey: todayKey };
+  }
+  if (p === 'week' || p === 'minggu') {
+    const dow = wibDayOfWeek(todayKey);
+    const diffToMon = dow === 0 ? -6 : 1 - dow;
+    return { period: 'week', startKey: shiftWibDateKey(todayKey, diffToMon), endKey: todayKey };
+  }
+  if (p === 'month' || p === 'bulan') {
+    return { period: 'month', startKey: `${todayKey.slice(0, 7)}-01`, endKey: todayKey };
+  }
+  if (p === 'year' || p === 'tahun') {
+    return { period: 'year', startKey: `${todayKey.slice(0, 4)}-01-01`, endKey: todayKey };
+  }
+  return { period: 'all', startKey: null, endKey: null };
+}
+
+function onlyWeekendBetween(prevKey, currKey) {
+  let cursor = shiftWibDateKey(prevKey, 1);
+  let steps = 0;
+  while (cursor < currKey && steps < 4000) {
+    if (!isWibWeekend(cursor)) return false;
+    cursor = shiftWibDateKey(cursor, 1);
+    steps += 1;
+  }
+  return cursor === currKey;
+}
+
+function computeWeekdayStreak(activeDateKeys, todayWibKey = toWibDateKey(), persistedBest = 0) {
+  const validKey = (k) => /^\d{4}-\d{2}-\d{2}$/.test(String(k || ''));
+  const todayKey = validKey(todayWibKey) ? String(todayWibKey) : toWibDateKey();
+  const activeSet = new Set(
+    Array.from(activeDateKeys || [])
+      .map((k) => String(k || '').trim())
+      .filter((k) => validKey(k) && k <= todayKey),
+  );
+  const sorted = Array.from(activeSet).sort();
+
+  let bestComputed = 0;
+  let bestStart = null;
+  let bestEnd = null;
+  let runLen = 0;
+  let runStart = null;
+  let prev = null;
+
+  for (const dk of sorted) {
+    if (!prev) {
+      runLen = 1;
+      runStart = dk;
+    } else if (onlyWeekendBetween(prev, dk)) {
+      runLen += 1;
+    } else {
+      runLen = 1;
+      runStart = dk;
+    }
+    if (runLen >= bestComputed) {
+      bestComputed = runLen;
+      bestStart = runStart;
+      bestEnd = dk;
+    }
+    prev = dk;
+  }
+
+  let currentStreak = 0;
+  const activeToday = activeSet.has(todayKey);
+  let cursor = todayKey;
+
+  if (!activeToday) {
+    cursor = shiftWibDateKey(todayKey, -1);
+    let skipGuard = 0;
+    while (skipGuard < 7 && isWibWeekend(cursor) && !activeSet.has(cursor)) {
+      cursor = shiftWibDateKey(cursor, -1);
+      skipGuard += 1;
+    }
+  }
+
+  let guard = 0;
+  while (guard < 4000) {
+    if (activeSet.has(cursor)) {
+      currentStreak += 1;
+      cursor = shiftWibDateKey(cursor, -1);
+    } else if (isWibWeekend(cursor)) {
+      const lookback = shiftWibDateKey(cursor, -1);
+      const lookback2 = isWibWeekend(lookback) ? shiftWibDateKey(lookback, -1) : lookback;
+      const hasEarlierInCluster = activeSet.has(lookback) || activeSet.has(lookback2);
+      if (!hasEarlierInCluster) break;
+      cursor = shiftWibDateKey(cursor, -1);
+    } else {
+      break;
+    }
+    guard += 1;
+  }
+
+  let streakStatus = 'broken';
+  if (activeToday) {
+    streakStatus = 'lit';
+  } else if (currentStreak > 0) {
+    streakStatus = isWibWeekend(todayKey) ? 'lit' : 'pending_today';
+  }
+
+  const dowToday = wibDayOfWeek(todayKey);
+  const diffToMon = dowToday === 0 ? -6 : 1 - dowToday;
+  const monKey = shiftWibDateKey(todayKey, diffToMon);
+  const weekStrip = [];
+  for (let i = 0; i < 7; i += 1) {
+    const dk = shiftWibDateKey(monKey, i);
+    const wd = wibDayOfWeek(dk);
+    weekStrip.push({
+      dateKey: dk,
+      label: WIB_DAY_LABELS[wd],
+      isWeekend: wd === 0 || wd === 6,
+      isToday: dk === todayKey,
+      isFuture: dk > todayKey,
+      active: activeSet.has(dk),
+    });
+  }
+
+  const bestStreak = Math.max(bestComputed, Math.max(0, Number(persistedBest) || 0));
+  return {
+    todayKey,
+    currentStreak,
+    bestStreak,
+    bestComputed,
+    bestStart,
+    bestEnd,
+    activeToday,
+    streakStatus,
+    activeDatesCount: sorted.length,
+    weekStrip,
+  };
 }
 
 function extractSummaryFromMarkdown(md) {
@@ -492,6 +739,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
   const rejectionsPath = path.join(dataDir, 'rejections.json');
   const settingsPath = path.join(dataDir, 'workspace-settings.json');
   const queueJobsPath = path.join(dataDir, 'queue-jobs.json');
+  const statsActivityPath = path.join(dataDir, 'stats-activity.json');
   const rawLogTtlMsRaw = Number(env.RAW_LOG_TTL_MS);
   const rawLogTtlHoursRaw = Number(env.RAW_LOG_TTL_HOURS);
   const rawLogTtlMs = (Number.isFinite(rawLogTtlMsRaw) && rawLogTtlMsRaw > 0)
@@ -798,6 +1046,77 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
   let rejections = pgBackend ? [] : loadRejections();
   let queueJobs = pgBackend ? [] : loadQueueJobsFromFile();
   let queueNotifier = null;
+  const activityDaysMap = new Map();
+  const streakStatsMap = new Map();
+
+  function activityMapKey(userId, dateKey, ws) {
+    return `${userId}|${dateKey}|${normalizeWorkspace(ws, 'asoc')}`;
+  }
+
+  function saveStatsActivityFile() {
+    if (pgBackend) return;
+    atomicWriteJson(statsActivityPath, {
+      version: 1,
+      activityDays: Array.from(activityDaysMap.values()),
+      streakStats: Array.from(streakStatsMap.values()),
+    });
+  }
+
+  function loadStatsActivityFile() {
+    if (pgBackend) return;
+    try {
+      const raw = fs.readFileSync(statsActivityPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed?.activityDays)) {
+        for (const r of parsed.activityDays) {
+          if (!r || !r.userId || !r.activityDate) continue;
+          const row = {
+            userId: String(r.userId),
+            activityDate: String(r.activityDate),
+            workspace: normalizeWorkspace(r.workspace, 'asoc'),
+            alertsSubmitted: Math.max(0, Number(r.alertsSubmitted) || 0),
+            casesCreated: Math.max(0, Number(r.casesCreated) || 0),
+            reviewsCompleted: Math.max(0, Number(r.reviewsCompleted) || 0),
+            reviewDurationMsTotal: Math.max(0, Number(r.reviewDurationMsTotal) || 0),
+            updatedAt: r.updatedAt || new Date().toISOString(),
+          };
+          activityDaysMap.set(activityMapKey(row.userId, row.activityDate, row.workspace), row);
+        }
+      }
+      if (Array.isArray(parsed?.streakStats)) {
+        for (const s of parsed.streakStats) {
+          if (!s || !s.userId) continue;
+          streakStatsMap.set(String(s.userId), {
+            userId: String(s.userId),
+            bestStreak: Math.max(0, Number(s.bestStreak) || 0),
+            bestStreakStart: s.bestStreakStart || null,
+            bestStreakEnd: s.bestStreakEnd || null,
+            updatedAt: s.updatedAt || new Date().toISOString(),
+          });
+        }
+      }
+    } catch {
+      // stats-activity.json opsional
+    }
+  }
+
+  function persistActivityRow(row) {
+    if (pgBackend && typeof pgBackend.upsertActivityDay === 'function') {
+      queuePg(() => pgBackend.upsertActivityDay(row));
+    } else {
+      saveStatsActivityFile();
+    }
+  }
+
+  function persistStreakRow(row) {
+    if (pgBackend && typeof pgBackend.upsertStreakStat === 'function') {
+      queuePg(() => pgBackend.upsertStreakStat(row));
+    } else {
+      saveStatsActivityFile();
+    }
+  }
+
+  if (!pgBackend) loadStatsActivityFile();
   const rawLogMeta = new Map();
   const rawLogBodies = new Map();
 
@@ -907,6 +1226,238 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     return meta;
   }
 
+  function resolveActivityActorId(userId, username, displayName) {
+    if (userId && String(userId).trim()) return String(userId).trim();
+    const u = String(username || '').trim().toLowerCase();
+    if (u) return 'name:' + u;
+    const d = String(displayName || '').trim().toLowerCase();
+    if (d) return 'name:' + d;
+    return null;
+  }
+
+  function resolveUserDirectoryMatch(idOrName, usersList = []) {
+    const raw = String(idOrName || '').trim();
+    if (!raw) return null;
+    const low = raw.toLowerCase();
+    const withoutPrefix = low.startsWith('name:') ? low.slice(5) : low;
+    for (const u of usersList) {
+      if (String(u.id) === raw) return u.id;
+      if (u.username && String(u.username).trim().toLowerCase() === withoutPrefix) return u.id;
+      if (u.displayName && String(u.displayName).trim().toLowerCase() === withoutPrefix) return u.id;
+    }
+    return raw;
+  }
+
+  function updateStreakForUser(userId, extraDateKeys = [], meta = {}) {
+    if (!userId) return;
+    const dateSet = new Set(extraDateKeys.filter(Boolean));
+    for (const row of activityDaysMap.values()) {
+      if (row.userId === userId && (row.casesCreated > 0 || row.reviewsCompleted > 0)) {
+        dateSet.add(row.activityDate);
+      }
+    }
+    const prev = streakStatsMap.get(userId);
+    const st = computeWeekdayStreak(dateSet, toWibDateKey(), prev?.bestStreak || 0);
+    if (!prev || st.bestStreak > prev.bestStreak || (!prev.displayName && meta.displayName)) {
+      const nextStat = {
+        userId,
+        username: meta.username || prev?.username || null,
+        displayName: meta.displayName || prev?.displayName || null,
+        bestStreak: Math.max(prev?.bestStreak || 0, st.bestStreak),
+        bestStreakStart: st.bestStart || prev?.bestStreakStart || null,
+        bestStreakEnd: st.bestEnd || prev?.bestStreakEnd || null,
+        updatedAt: new Date().toISOString(),
+      };
+      streakStatsMap.set(userId, nextStat);
+      persistStreakRow(nextStat);
+    }
+  }
+
+  function recordCaseActivityFromRecord(rec) {
+    if (!rec || (rec.status !== 'done' && rec.status !== 'awaiting_approval' && rec.status !== 'running')) return;
+    if (!rec.createdByUserId && !rec.createdByUsername && !rec.createdByName) return;
+    const actorId = resolveActivityActorId(rec.createdByUserId, rec.createdByUsername, rec.createdByName);
+    if (!actorId) return;
+    const ws = normalizeWorkspace(rec.workspace, 'asoc');
+    const dateKey = toWibDateKey(rec.createdAt || rec.updatedAt);
+
+    // Count exact totals from current history for this (actor, dateKey, ws) to stay idempotent
+    let casesCnt = 0;
+    let alertsCnt = 0;
+    for (const h of history) {
+      if (normalizeWorkspace(h.workspace, 'asoc') !== ws) continue;
+      if (toWibDateKey(h.createdAt || h.updatedAt) !== dateKey) continue;
+      const hActor = resolveActivityActorId(h.createdByUserId, h.createdByUsername, h.createdByName);
+      if (hActor !== actorId) continue;
+      if (h.status === 'done' || h.status === 'awaiting_approval') {
+        casesCnt += 1;
+        alertsCnt += Number(h.alertCount) > 0 ? Number(h.alertCount) : inferAlertCountFromMarkdown(h.markdown);
+      }
+    }
+    if (casesCnt === 0 && (rec.status === 'running' || rec.status === 'done')) {
+      casesCnt = rec.status === 'done' ? 1 : 0;
+      alertsCnt = Number(rec.alertCount) > 0 ? Number(rec.alertCount) : 1;
+    }
+
+    const k = activityMapKey(actorId, dateKey, ws);
+    const prev = activityDaysMap.get(k);
+    const nextRow = {
+      userId: actorId,
+      username: rec.createdByUsername || prev?.username || null,
+      displayName: rec.createdByName || rec.createdByUsername || prev?.displayName || null,
+      activityDate: dateKey,
+      workspace: ws,
+      alertsSubmitted: Math.max(prev?.alertsSubmitted || 0, alertsCnt),
+      casesCreated: Math.max(prev?.casesCreated || 0, casesCnt),
+      reviewsCompleted: prev?.reviewsCompleted || 0,
+      reviewDurationMsTotal: prev?.reviewDurationMsTotal || 0,
+      updatedAt: new Date().toISOString(),
+    };
+    activityDaysMap.set(k, nextRow);
+    persistActivityRow(nextRow);
+    if (nextRow.casesCreated > 0) updateStreakForUser(actorId, [dateKey], { username: nextRow.username, displayName: nextRow.displayName });
+  }
+
+  function recordReviewActivityFromApproval(appr) {
+    if (!appr || !appr.decidedAt || !['approved', 'denied', 'revised'].includes(appr.status)) return;
+    const actorId = resolveActivityActorId(appr.decidedByUserId, appr.decidedByUsername, appr.decidedBy);
+    if (!actorId) return;
+    const ws = normalizeWorkspace(appr.workspace, 'asoc');
+    const dateKey = toWibDateKey(appr.decidedAt);
+
+    let revCnt = 0;
+    let revDurTotal = 0;
+    for (const a of approvals) {
+      if (normalizeWorkspace(a.workspace, 'asoc') !== ws) continue;
+      if (!a.decidedAt || !['approved', 'denied', 'revised'].includes(a.status)) continue;
+      if (toWibDateKey(a.decidedAt) !== dateKey) continue;
+      const aActor = resolveActivityActorId(a.decidedByUserId, a.decidedByUsername, a.decidedBy);
+      if (aActor !== actorId) continue;
+      revCnt += 1;
+      const startMs = Date.parse(a.createdAt || '');
+      const endMs = Date.parse(a.decidedAt || '');
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+        revDurTotal += (endMs - startMs);
+      }
+    }
+
+    const k = activityMapKey(actorId, dateKey, ws);
+    const prev = activityDaysMap.get(k);
+    const nextRow = {
+      userId: actorId,
+      activityDate: dateKey,
+      workspace: ws,
+      alertsSubmitted: prev?.alertsSubmitted || 0,
+      casesCreated: prev?.casesCreated || 0,
+      reviewsCompleted: Math.max(prev?.reviewsCompleted || 0, revCnt),
+      reviewDurationMsTotal: Math.max(prev?.reviewDurationMsTotal || 0, revDurTotal),
+      updatedAt: new Date().toISOString(),
+    };
+    activityDaysMap.set(k, nextRow);
+    persistActivityRow(nextRow);
+    if (nextRow.reviewsCompleted > 0) updateStreakForUser(actorId, [dateKey]);
+  }
+
+  async function syncActivityBackfillInternal() {
+    const grouped = new Map();
+    const touch = (userId, dateKey, ws) => {
+      const k = activityMapKey(userId, dateKey, ws);
+      if (!grouped.has(k)) {
+        grouped.set(k, {
+          userId,
+          activityDate: dateKey,
+          workspace: normalizeWorkspace(ws, 'asoc'),
+          alertsSubmitted: 0,
+          casesCreated: 0,
+          reviewsCompleted: 0,
+          reviewDurationMsTotal: 0,
+        });
+      }
+      return grouped.get(k);
+    };
+
+    for (const h of history) {
+      if (h.status !== 'done' && h.status !== 'awaiting_approval') continue;
+      const uid = resolveActivityActorId(h.createdByUserId, h.createdByUsername, h.createdByName);
+      if (!uid) continue;
+      const dk = toWibDateKey(h.createdAt || h.updatedAt);
+      const cell = touch(uid, dk, h.workspace);
+      cell.casesCreated += 1;
+      cell.alertsSubmitted += Number(h.alertCount) > 0 ? Number(h.alertCount) : inferAlertCountFromMarkdown(h.markdown);
+    }
+
+    for (const a of approvals) {
+      if (!a.decidedAt || !['approved', 'denied', 'revised'].includes(a.status)) continue;
+      const uid = resolveActivityActorId(a.decidedByUserId, a.decidedByUsername, a.decidedBy);
+      if (!uid) continue;
+      const dk = toWibDateKey(a.decidedAt);
+      const cell = touch(uid, dk, a.workspace);
+      cell.reviewsCompleted += 1;
+      const startMs = Date.parse(a.createdAt || '');
+      const endMs = Date.parse(a.decidedAt || '');
+      if (Number.isFinite(startMs) && Number.isFinite(endMs) && endMs >= startMs) {
+        cell.reviewDurationMsTotal += (endMs - startMs);
+      }
+    }
+
+    const touchedUsers = new Set();
+    for (const [k, agg] of grouped.entries()) {
+      const prev = activityDaysMap.get(k);
+      const merged = {
+        userId: agg.userId,
+        activityDate: agg.activityDate,
+        workspace: agg.workspace,
+        alertsSubmitted: Math.max(prev?.alertsSubmitted || 0, agg.alertsSubmitted),
+        casesCreated: Math.max(prev?.casesCreated || 0, agg.casesCreated),
+        reviewsCompleted: Math.max(prev?.reviewsCompleted || 0, agg.reviewsCompleted),
+        reviewDurationMsTotal: Math.max(prev?.reviewDurationMsTotal || 0, agg.reviewDurationMsTotal),
+        updatedAt: new Date().toISOString(),
+      };
+      if (
+        !prev ||
+        merged.alertsSubmitted > prev.alertsSubmitted ||
+        merged.casesCreated > prev.casesCreated ||
+        merged.reviewsCompleted > prev.reviewsCompleted
+      ) {
+        activityDaysMap.set(k, merged);
+        if (pgBackend && typeof pgBackend.upsertActivityDay === 'function') {
+          await pgBackend.upsertActivityDay(merged);
+        }
+      }
+      touchedUsers.add(agg.userId);
+    }
+    if (!pgBackend && touchedUsers.size > 0) saveStatsActivityFile();
+
+    for (const uid of touchedUsers) {
+      const dateSet = new Set();
+      for (const row of activityDaysMap.values()) {
+        if (row.userId === uid && (row.casesCreated > 0 || row.reviewsCompleted > 0)) {
+          dateSet.add(row.activityDate);
+        }
+      }
+      const prevBest = streakStatsMap.get(uid)?.bestStreak || 0;
+      const st = computeWeekdayStreak(dateSet, toWibDateKey(), prevBest);
+      if (!streakStatsMap.has(uid) || st.bestStreak > prevBest) {
+        const sRow = {
+          userId: uid,
+          bestStreak: st.bestStreak,
+          bestStreakStart: st.bestStart || streakStatsMap.get(uid)?.bestStreakStart || null,
+          bestStreakEnd: st.bestEnd || streakStatsMap.get(uid)?.bestStreakEnd || null,
+          updatedAt: new Date().toISOString(),
+        };
+        streakStatsMap.set(uid, sRow);
+        if (pgBackend && typeof pgBackend.upsertStreakStat === 'function') {
+          await pgBackend.upsertStreakStat(sRow);
+        }
+      }
+    }
+    if (!pgBackend && touchedUsers.size > 0) saveStatsActivityFile();
+  }
+
+  if (!pgBackend) {
+    syncActivityBackfillInternal().catch(() => {});
+  }
+
   const inFlightDecisions = new Set();
   const inFlightRejectionResumes = new Set();
   const pendingDeleteWaiters = new Map();
@@ -1006,6 +1557,26 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         queueJobs = [];
       }
     }
+
+    if (typeof pgBackend.loadActivityDays === 'function') {
+      try {
+        const rows = await pgBackend.loadActivityDays();
+        for (const r of rows) {
+          activityDaysMap.set(activityMapKey(r.userId, r.activityDate, r.workspace), r);
+        }
+      } catch {}
+    }
+
+    if (typeof pgBackend.loadStreakStats === 'function') {
+      try {
+        const rows = await pgBackend.loadStreakStats();
+        for (const r of rows) {
+          streakStatsMap.set(r.userId, r);
+        }
+      } catch {}
+    }
+
+    await syncActivityBackfillInternal();
   })();
 
   const rawLogPruneTimer = setInterval(() => {
@@ -1091,6 +1662,16 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     if (input.reviewedByName !== undefined) out.reviewedByName = str(input.reviewedByName, 160);
     if (input.reviewedAt !== undefined) out.reviewedAt = str(input.reviewedAt, 64);
     if (input.reviewDecision !== undefined) out.reviewDecision = str(input.reviewDecision, 32);
+    if (input.startedAt !== undefined) out.startedAt = str(input.startedAt, 64);
+    if (input.finishedAt !== undefined) out.finishedAt = str(input.finishedAt, 64);
+    if (input.durationMs !== undefined && input.durationMs !== null && input.durationMs !== '') {
+      const dur = Number(input.durationMs);
+      if (Number.isFinite(dur) && dur >= 0) out.durationMs = Math.round(dur);
+    }
+    if (input.alertCount !== undefined && input.alertCount !== null && input.alertCount !== '') {
+      const ac = Number(input.alertCount);
+      if (Number.isFinite(ac) && ac >= 1) out.alertCount = Math.min(50000, Math.round(ac));
+    }
     return out;
   }
 
@@ -1883,7 +2464,23 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       const tenant = String(filters.tenant || '').trim().toLowerCase();
       const mode = String(filters.mode || '').trim().toLowerCase();
       const status = String(filters.status || '').trim().toLowerCase();
+      const datePresetRaw = String(filters.datePreset || filters.date || 'all').trim().toLowerCase();
+      const creatorFilter = String(filters.creator || '').trim().toLowerCase();
       const q = String(filters.q || '').trim().toLowerCase();
+
+      const range = wibPeriodRange(datePresetRaw);
+      const creatorMap = new Map();
+      for (const item of history) {
+        const itemWs = normalizeWorkspace(item.workspace, 'asoc');
+        if (wsFilter && itemWs !== wsFilter) continue;
+        const label = String(item.createdByName || item.createdByUsername || '').trim();
+        if (!label) continue;
+        const key = String(item.createdByUserId || item.createdByUsername || label).trim().toLowerCase();
+        if (!creatorMap.has(key)) {
+          creatorMap.set(key, { key, label });
+        }
+      }
+      const creators = Array.from(creatorMap.values()).sort((a, b) => a.label.localeCompare(b.label, 'id'));
 
       const filtered = history.filter((item) => {
         const itemWs = normalizeWorkspace(item.workspace, 'asoc');
@@ -1891,6 +2488,16 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         if (tenant && String(item.tenant || '').toLowerCase() !== tenant) return false;
         if (mode && String(item.mode || '').toLowerCase() !== mode) return false;
         if (status && String(item.status || '').toLowerCase() !== status) return false;
+        if (range.startKey && range.endKey) {
+          const itemDay = toWibDateKey(item.createdAt || item.updatedAt);
+          if (itemDay < range.startKey || itemDay > range.endKey) return false;
+        }
+        if (creatorFilter) {
+          const cands = [item.createdByUserId, item.createdByUsername, item.createdByName]
+            .filter(Boolean)
+            .map((v) => String(v).trim().toLowerCase());
+          if (!cands.includes(creatorFilter)) return false;
+        }
         if (q) {
           const hay = [
             item.caseName,
@@ -1912,11 +2519,21 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         return true;
       });
 
+      const filteredAlerts = filtered.reduce((sum, item) => {
+        const ac = Number(item.alertCount) > 0 ? Number(item.alertCount) : inferAlertCountFromMarkdown(item.markdown);
+        return sum + ac;
+      }, 0);
+
       const activeWs = wsFilter || 'asoc';
       return {
         workspace: activeWs,
         items: filtered.slice(0, limit).map(attachRawLogMeta),
         total: filtered.length,
+        creators,
+        filteredSummary: {
+          totalCases: filtered.length,
+          totalAlerts: filteredAlerts,
+        },
         counts: {
           asoc: countHistoryByWs('asoc'),
           soc: countHistoryByWs('soc'),
@@ -2011,11 +2628,17 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const actorUsername = actorUser?.username || clean.createdByUsername || null;
         const actorName = (actorUser ? (actorUser.displayName || actorUser.username) : null) || clean.createdByName || null;
 
+        const derivedAlertCount = clean.alertCount || (typeof payload.rawLog === 'string' && payload.rawLog.trim() ? countAlertsInRawPayload(payload.rawLog) : null) || (clean.markdown ? inferAlertCountFromMarkdown(clean.markdown) : 1);
+        const startRef = clean.startedAt || now;
         const entry = {
           id,
           workspace: ws,
           createdAt: now,
           updatedAt: now,
+          startedAt: startRef,
+          finishedAt: clean.finishedAt || (clean.status === 'done' ? now : null),
+          durationMs: clean.durationMs !== undefined ? clean.durationMs : null,
+          alertCount: derivedAlertCount,
           mode: clean.mode || 'reporting',
           repeatOptions: clean.repeatOptions || null,
           tenant: clean.tenant || null,
@@ -2043,10 +2666,21 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         let savedRecord;
         if (existingIdx >= 0) {
           const prev = history[existingIdx];
+          const mergedStart = clean.startedAt || prev.startedAt || prev.createdAt || now;
+          const isTerminal = clean.status === 'done' || clean.status === 'error' || clean.status === 'cancelled';
+          const mergedFin = clean.finishedAt || prev.finishedAt || (isTerminal ? now : null);
+          let mergedDur = clean.durationMs !== undefined ? clean.durationMs : prev.durationMs;
+          if (mergedDur == null && isTerminal && mergedFin && Number.isFinite(Date.parse(mergedStart))) {
+            mergedDur = Math.max(0, Date.parse(mergedFin) - Date.parse(mergedStart));
+          }
           savedRecord = {
             ...prev,
             ...clean,
             workspace: ws,
+            startedAt: mergedStart,
+            finishedAt: mergedFin,
+            durationMs: mergedDur,
+            alertCount: clean.alertCount || prev.alertCount || derivedAlertCount,
             createdByUserId: prev.createdByUserId || actorId,
             createdByUsername: prev.createdByUsername || actorUsername,
             createdByName: prev.createdByName || actorName,
@@ -2074,6 +2708,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         if (hasIncomingRawLog) savedRecord.hadRawLog = true;
         if (countersChanged) saveCounters(ws, 'history-create');
         saveHistory(savedRecord);
+        if (savedRecord.status === 'done' || savedRecord.status === 'awaiting_approval' || savedRecord.status === 'running') {
+          recordCaseActivityFromRecord(savedRecord);
+        }
         if (hasIncomingRawLog) {
           stageSaveRawLog(savedRecord.id, payload.rawLog, ws);
         }
@@ -2089,14 +2726,27 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const bucket = counters[ws];
         const clean = sanitizeHistoryPatch(payload);
         const prev = history[idx];
+        const updNow = new Date().toISOString();
+        const updStart = clean.startedAt || prev.startedAt || prev.createdAt || updNow;
+        const isTerminal = (clean.status || prev.status) === 'done' || (clean.status || prev.status) === 'error' || (clean.status || prev.status) === 'cancelled';
+        const updFin = clean.finishedAt || prev.finishedAt || (isTerminal && !prev.finishedAt ? updNow : null);
+        let updDur = clean.durationMs !== undefined ? clean.durationMs : prev.durationMs;
+        if (updDur == null && isTerminal && updFin && Number.isFinite(Date.parse(updStart))) {
+          updDur = Math.max(0, Date.parse(updFin) - Date.parse(updStart));
+        }
+        const updAlertCount = clean.alertCount || prev.alertCount || (typeof payload.rawLog === 'string' && payload.rawLog.trim() ? countAlertsInRawPayload(payload.rawLog) : null) || (clean.markdown ? inferAlertCountFromMarkdown(clean.markdown) : null);
         const updated = {
           ...prev,
           ...clean,
           workspace: ws,
+          startedAt: updStart,
+          finishedAt: updFin,
+          durationMs: updDur ?? null,
+          alertCount: updAlertCount || prev.alertCount || 1,
           createdByUserId: prev.createdByUserId || clean.createdByUserId || null,
           createdByUsername: prev.createdByUsername || clean.createdByUsername || null,
           createdByName: prev.createdByName || clean.createdByName || null,
-          updatedAt: new Date().toISOString(),
+          updatedAt: updNow,
         };
         history[idx] = updated;
 
@@ -2117,6 +2767,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         if (hasIncomingRawLog) updated.hadRawLog = true;
         if (countersChanged) saveCounters(ws, 'history-update');
         saveHistory(updated);
+        if (updated.status === 'done' || updated.status === 'awaiting_approval') {
+          recordCaseActivityFromRecord(updated);
+        }
         if (hasIncomingRawLog) {
           stageSaveRawLog(updated.id, payload.rawLog, ws);
         }
@@ -2228,6 +2881,10 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const runMode = payload.runMode === 'repeating' ? 'repeating' : 'reporting';
         const now = new Date().toISOString();
 
+        const cbStatus = event === 'case_created' ? 'running' : (payload.status || 'done');
+        const cbAlertCount = Number(payload.alertCount) > 0
+          ? Number(payload.alertCount)
+          : (payload.markdown ? inferAlertCountFromMarkdown(payload.markdown) : undefined);
         const patch = sanitizeHistoryPatch({
           workspace: ws,
           mode: runMode,
@@ -2239,7 +2896,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           severity: payload.severity || undefined,
           classification: payload.classification || undefined,
           markdown: payload.markdown || undefined,
-          status: event === 'case_created' ? 'running' : (payload.status || 'done'),
+          alertCount: cbAlertCount,
+          finishedAt: cbStatus === 'done' ? now : undefined,
+          status: cbStatus,
           source: 'n8n-callback',
           createdByUserId: payload.createdByUserId || undefined,
           createdByName: payload.createdBy || payload.createdByName || undefined,
@@ -2248,10 +2907,20 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         let record = null;
         if (existingIdx >= 0) {
           const prev = history[existingIdx];
+          const cbStart = prev.startedAt || prev.createdAt || now;
+          const cbFin = patch.finishedAt || prev.finishedAt || (cbStatus === 'done' ? now : null);
+          let cbDur = prev.durationMs;
+          if (cbDur == null && cbStatus === 'done' && cbFin && Number.isFinite(Date.parse(cbStart))) {
+            cbDur = Math.max(0, Date.parse(cbFin) - Date.parse(cbStart));
+          }
           record = {
             ...prev,
             ...patch,
             workspace: ws,
+            startedAt: cbStart,
+            finishedAt: cbFin,
+            durationMs: cbDur ?? null,
+            alertCount: patch.alertCount || prev.alertCount || 1,
             createdByUserId: prev.createdByUserId || patch.createdByUserId || null,
             createdByUsername: prev.createdByUsername || patch.createdByUsername || null,
             createdByName: prev.createdByName || patch.createdByName || null,
@@ -2308,6 +2977,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
 
         if (countersChanged) saveCounters(ws, 'n8n-callback:' + event);
         saveHistory(record);
+        if (record.status === 'done' || event === 'case_created') {
+          recordCaseActivityFromRecord(record);
+        }
         if (queueNotifier && record.id) {
           setImmediate(() => { try { queueNotifier(record.id); } catch {} });
         }
@@ -2413,6 +3085,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             historyId: id,
             payload: {
               values,
+              alertCount: countAlertsInRawPayload(rawAlert),
               repeatOptions: rep,
               forceManualCaseId: Boolean(rawItem.forceManualCaseId),
               ollamaBaseUrl,
@@ -3368,6 +4041,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           target.updatedAt = decidedAt;
           saveApprovals(target);
           syncHistoryApprovalStatus(target);
+          recordReviewActivityFromApproval(target);
           if (decision === 'approve' || decision === 'cancel') {
             resolveOpenRejectionsFor({
               execId: target.execId,
@@ -3577,7 +4251,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       const nextClass = normalizeClassificationValue(payload.classification ?? payload.value);
       if (!nextClass) {
         throw Object.assign(
-          new Error('Klasifikasi harus salah satu dari: True Positive, True Positive with impact, True Positive without impact, atau False Positive'),
+          new Error('Klasifikasi harus salah satu dari: True Positive atau False Positive'),
           { status: 400 },
         );
       }
@@ -3646,6 +4320,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
                 irisCaseId: rec.irisCaseId,
                 classification: nextClass,
                 statusId,
+                markdown: rec.markdown || '',
                 updatedBy: actorName || '',
                 workspace: rec.workspace,
                 approvalId: rec.id,
@@ -3981,6 +4656,289 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         };
       });
     },
+
+    getStats({ period = 'today', workspace = 'all', usersList = [], currentUser = null, nowMs = Date.now() } = {}) {
+      const wsRaw = String(workspace || 'all').trim().toLowerCase();
+      const wsFilter = wsRaw === 'all' ? null : normalizeWorkspace(wsRaw, 'asoc');
+      const todayKey = toWibDateKey(nowMs);
+      const validPeriods = ['today', 'week', 'month', 'year'];
+      const activePeriod = validPeriods.includes(String(period).toLowerCase()) ? String(period).toLowerCase() : 'today';
+
+      // Build user directory index
+      const userMap = new Map();
+      for (const u of (usersList || [])) {
+        if (!u || u.isActive === false) continue;
+        userMap.set(String(u.id), {
+          userId: String(u.id),
+          username: u.username || String(u.id),
+          displayName: u.displayName || u.username || String(u.id),
+          role: u.role || 'analyst',
+          avatarUrl: u.avatarUrl || null,
+        });
+      }
+
+      const ensureEntry = (uid, fallbackName) => {
+        if (!userMap.has(uid)) {
+          userMap.set(uid, {
+            userId: uid,
+            username: fallbackName || uid,
+            displayName: fallbackName || uid.replace(/^name:/, ''),
+            role: 'analyst',
+            avatarUrl: null,
+          });
+        }
+        return userMap.get(uid);
+      };
+
+      const resolveCanonicalId = (rawId, rawUsername, rawName) => {
+        const direct = resolveUserDirectoryMatch(rawId, usersList);
+        if (direct && userMap.has(direct)) return direct;
+        const byUsername = resolveUserDirectoryMatch(rawUsername, usersList);
+        if (byUsername && userMap.has(byUsername)) return byUsername;
+        const byName = resolveUserDirectoryMatch(rawName, usersList);
+        if (byName && userMap.has(byName)) return byName;
+        const fallback = resolveActivityActorId(rawId, rawUsername, rawName);
+        if (fallback) {
+          ensureEntry(fallback, rawName || rawUsername || rawId);
+        }
+        return fallback;
+      };
+
+      const computeRangeMetrics = (startKey, endKey) => {
+        // Per canonical user per day per ws: merge live records and persisted activityDays floor via Math.max
+        const liveCells = new Map();
+        const getCell = (uid, dk, ws) => {
+          const k = `${uid}|${dk}|${ws}`;
+          if (!liveCells.has(k)) {
+            liveCells.set(k, { alertsSubmitted: 0, casesCreated: 0, reviewsCompleted: 0, reviewDurationMsTotal: 0 });
+          }
+          return liveCells.get(k);
+        };
+
+        for (const h of history) {
+          const hWs = normalizeWorkspace(h.workspace, 'asoc');
+          if (wsFilter && hWs !== wsFilter) continue;
+          if (h.status !== 'done' && h.status !== 'awaiting_approval') continue;
+          const dk = toWibDateKey(h.createdAt || h.updatedAt);
+          if (startKey && (dk < startKey || dk > endKey)) continue;
+          const uid = resolveCanonicalId(h.createdByUserId, h.createdByUsername, h.createdByName);
+          if (!uid) continue;
+          const c = getCell(uid, dk, hWs);
+          c.casesCreated += 1;
+          c.alertsSubmitted += Number(h.alertCount) > 0 ? Number(h.alertCount) : inferAlertCountFromMarkdown(h.markdown);
+        }
+
+        for (const a of approvals) {
+          const aWs = normalizeWorkspace(a.workspace, 'asoc');
+          if (wsFilter && aWs !== wsFilter) continue;
+          if (!a.decidedAt || !['approved', 'denied', 'revised'].includes(a.status)) continue;
+          const dk = toWibDateKey(a.decidedAt);
+          if (startKey && (dk < startKey || dk > endKey)) continue;
+          const uid = resolveCanonicalId(a.decidedByUserId, a.decidedByUsername, a.decidedBy);
+          if (!uid) continue;
+          const c = getCell(uid, dk, aWs);
+          c.reviewsCompleted += 1;
+          const sMs = Date.parse(a.createdAt || '');
+          const eMs = Date.parse(a.decidedAt || '');
+          if (Number.isFinite(sMs) && Number.isFinite(eMs) && eMs >= sMs) {
+            c.reviewDurationMsTotal += (eMs - sMs);
+          }
+        }
+
+        const mergedCells = new Map(liveCells);
+        for (const row of activityDaysMap.values()) {
+          if (wsFilter && row.workspace !== wsFilter) continue;
+          if (startKey && (row.activityDate < startKey || row.activityDate > endKey)) continue;
+          const uid = resolveCanonicalId(row.userId, row.username || row.userId, row.displayName || null);
+          if (!uid) continue;
+          const k = `${uid}|${row.activityDate}|${row.workspace}`;
+          const cur = mergedCells.get(k) || { alertsSubmitted: 0, casesCreated: 0, reviewsCompleted: 0, reviewDurationMsTotal: 0 };
+          mergedCells.set(k, {
+            alertsSubmitted: Math.max(cur.alertsSubmitted, row.alertsSubmitted),
+            casesCreated: Math.max(cur.casesCreated, row.casesCreated),
+            reviewsCompleted: Math.max(cur.reviewsCompleted, row.reviewsCompleted),
+            reviewDurationMsTotal: Math.max(cur.reviewDurationMsTotal, row.reviewDurationMsTotal),
+          });
+        }
+
+        const totalsByUser = new Map();
+        for (const [k, val] of mergedCells.entries()) {
+          const uid = k.split('|')[0];
+          if (!totalsByUser.has(uid)) {
+            totalsByUser.set(uid, { alertsSubmitted: 0, casesCreated: 0, reviewsCompleted: 0, reviewDurationMsTotal: 0 });
+          }
+          const t = totalsByUser.get(uid);
+          t.alertsSubmitted += val.alertsSubmitted;
+          t.casesCreated += val.casesCreated;
+          t.reviewsCompleted += val.reviewsCompleted;
+          t.reviewDurationMsTotal += val.reviewDurationMsTotal;
+        }
+        return totalsByUser;
+      };
+
+      // Streak per user across all workspaces (streak reflects overall analyst workdays)
+      const activeDatesByUser = new Map();
+      const addActiveDate = (uid, dk) => {
+        if (!uid || !dk) return;
+        if (!activeDatesByUser.has(uid)) activeDatesByUser.set(uid, new Set());
+        activeDatesByUser.get(uid).add(dk);
+      };
+      for (const h of history) {
+        if (h.status !== 'done' && h.status !== 'awaiting_approval') continue;
+        const uid = resolveCanonicalId(h.createdByUserId, h.createdByUsername, h.createdByName);
+        if (uid) addActiveDate(uid, toWibDateKey(h.createdAt || h.updatedAt));
+      }
+      for (const a of approvals) {
+        if (!a.decidedAt || !['approved', 'denied', 'revised'].includes(a.status)) continue;
+        const uid = resolveCanonicalId(a.decidedByUserId, a.decidedByUsername, a.decidedBy);
+        if (uid) addActiveDate(uid, toWibDateKey(a.decidedAt));
+      }
+      for (const row of activityDaysMap.values()) {
+        if (row.casesCreated > 0 || row.reviewsCompleted > 0) {
+          const uid = resolveCanonicalId(row.userId, row.username || row.userId, row.displayName || null);
+          if (uid) addActiveDate(uid, row.activityDate);
+        }
+      }
+      for (const sRow of streakStatsMap.values()) {
+        if (sRow.bestStreak > 0) {
+          resolveCanonicalId(sRow.userId, sRow.username || sRow.userId, sRow.displayName || null);
+        }
+      }
+
+      const streakByUser = new Map();
+      for (const uid of userMap.keys()) {
+        let persistedBest = streakStatsMap.get(uid)?.bestStreak || 0;
+        for (const [sUid, sRow] of streakStatsMap.entries()) {
+          if (resolveUserDirectoryMatch(sUid, usersList) === uid) {
+            persistedBest = Math.max(persistedBest, sRow.bestStreak || 0);
+          }
+        }
+        const st = computeWeekdayStreak(activeDatesByUser.get(uid) || [], todayKey, persistedBest);
+        streakByUser.set(uid, st);
+      }
+
+      const activeRange = wibPeriodRange(activePeriod, nowMs);
+      const selectedMetrics = computeRangeMetrics(activeRange.startKey, activeRange.endKey);
+
+      const leaderboard = [];
+      for (const [uid, info] of userMap.entries()) {
+        const m = selectedMetrics.get(uid) || { alertsSubmitted: 0, casesCreated: 0, reviewsCompleted: 0, reviewDurationMsTotal: 0 };
+        const st = streakByUser.get(uid) || computeWeekdayStreak([], todayKey, 0);
+        const avgReviewMs = m.reviewsCompleted > 0 ? Math.round(m.reviewDurationMsTotal / m.reviewsCompleted) : null;
+        leaderboard.push({
+          ...info,
+          alertsSubmitted: m.alertsSubmitted,
+          casesCreated: m.casesCreated,
+          casesReviewed: m.reviewsCompleted,
+          avgReviewMs,
+          currentStreak: st.currentStreak,
+          bestStreak: st.bestStreak,
+          streakStatus: st.streakStatus,
+          activeToday: st.activeToday,
+        });
+      }
+
+      const meId = currentUser
+        ? resolveCanonicalId(currentUser.id, currentUser.username, currentUser.displayName)
+        : (leaderboard[0]?.userId || null);
+
+      const personalPeriods = {};
+      for (const pKey of validPeriods) {
+        const rng = wibPeriodRange(pKey, nowMs);
+        const pMetrics = computeRangeMetrics(rng.startKey, rng.endKey);
+        const my = (meId && pMetrics.get(meId)) || { alertsSubmitted: 0, casesCreated: 0, reviewsCompleted: 0, reviewDurationMsTotal: 0 };
+        personalPeriods[pKey] = {
+          period: pKey,
+          startDate: rng.startKey,
+          endDate: rng.endKey,
+          alertsSubmitted: my.alertsSubmitted,
+          casesCreated: my.casesCreated,
+          casesReviewed: my.reviewsCompleted,
+          avgReviewMs: my.reviewsCompleted > 0 ? Math.round(my.reviewDurationMsTotal / my.reviewsCompleted) : null,
+        };
+      }
+
+      const meInfo = (meId && userMap.get(meId)) || (currentUser ? {
+        userId: currentUser.id,
+        username: currentUser.username,
+        displayName: currentUser.displayName || currentUser.username,
+        role: currentUser.role || 'analyst',
+        avatarUrl: currentUser.avatarUrl || null,
+      } : null);
+      const meStreak = (meId && streakByUser.get(meId)) || computeWeekdayStreak([], todayKey, 0);
+
+      const recentActivitiesRaw = [];
+      for (const a of approvals) {
+        const aWs = normalizeWorkspace(a.workspace, 'asoc');
+        if (wsFilter && aWs !== wsFilter) continue;
+        const subtitle = [a.irisCaseId ? `IRIS #${a.irisCaseId}` : (a.ticketNumber || a.tenant || 'Case'), a.ruleTitle || a.tenant]
+          .filter(Boolean)
+          .join(' — ');
+        if (a.decidedAt && ['approved', 'denied', 'revised'].includes(a.status)) {
+          const title = a.status === 'approved'
+            ? 'Laporan disetujui'
+            : (a.status === 'denied' ? 'Laporan ditolak' : 'Revisi selesai');
+          recentActivitiesRaw.push({
+            type: a.status,
+            title,
+            subtitle,
+            timestamp: a.decidedAt,
+            actorName: a.decidedBy || a.decidedByUsername || null,
+            workspace: aWs,
+            irisCaseId: a.irisCaseId || null,
+          });
+        }
+        if (a.classificationUpdatedAt && a.classification) {
+          recentActivitiesRaw.push({
+            type: 'classification',
+            title: `Klasifikasi diubah ke ${a.classification}`,
+            subtitle,
+            timestamp: a.classificationUpdatedAt,
+            actorName: a.classificationUpdatedBy || a.decidedBy || null,
+            workspace: aWs,
+            irisCaseId: a.irisCaseId || null,
+          });
+        }
+      }
+      for (const h of history) {
+        const hWs = normalizeWorkspace(h.workspace, 'asoc');
+        if (wsFilter && hWs !== wsFilter) continue;
+        if (h.status !== 'done' && h.status !== 'awaiting_approval') continue;
+        const ts = h.finishedAt || h.updatedAt || h.createdAt;
+        if (!ts) continue;
+        const alerts = Number(h.alertCount) > 0 ? Number(h.alertCount) : inferAlertCountFromMarkdown(h.markdown);
+        recentActivitiesRaw.push({
+          type: 'case',
+          title: h.status === 'done' ? 'Case selesai diproses' : 'Case menunggu approval',
+          subtitle: `${h.irisCaseId ? `IRIS #${h.irisCaseId}` : (h.ticketNumber || h.tenant || 'Case')} · ${alerts} alert`,
+          timestamp: ts,
+          actorName: h.createdByName || h.createdByUsername || null,
+          workspace: hWs,
+          irisCaseId: h.irisCaseId || null,
+        });
+      }
+      recentActivitiesRaw.sort((a, b) => (Date.parse(b.timestamp || '') || 0) - (Date.parse(a.timestamp || '') || 0));
+      const recentActivities = recentActivitiesRaw.slice(0, 6);
+
+      return {
+        ok: true,
+        period: activePeriod,
+        workspace: wsFilter || 'all',
+        todayWib: todayKey,
+        personal: {
+          user: meInfo,
+          current: personalPeriods[activePeriod],
+          periods: personalPeriods,
+          streak: meStreak,
+        },
+        leaderboard,
+        recentActivities,
+      };
+    },
+
+    recordCaseActivityFromRecord,
+    recordReviewActivityFromApproval,
+    syncActivityBackfillInternal,
   };
 }
 
@@ -4346,9 +5304,23 @@ function createServer(options = {}) {
             tenant: urlObj.searchParams.get('tenant'),
             mode: urlObj.searchParams.get('mode'),
             status: urlObj.searchParams.get('status'),
+            datePreset: urlObj.searchParams.get('datePreset') || urlObj.searchParams.get('date'),
+            creator: urlObj.searchParams.get('creator'),
             q: urlObj.searchParams.get('q'),
           });
           return sendJson(res, method, 200, data);
+        }
+        if (method === 'GET' && pathname === '/api/stats') {
+          const usersList = authStore && typeof authStore.listUsers === 'function'
+            ? await authStore.listUsers().catch(() => [])
+            : [];
+          const stats = store.getStats({
+            period: urlObj.searchParams.get('period') || 'today',
+            workspace: urlObj.searchParams.get('workspace') || 'all',
+            usersList,
+            currentUser: reqUser,
+          });
+          return sendJson(res, method, 200, stats);
         }
         if (method === 'DELETE' && pathname === '/api/history') {
           const ws = urlObj.searchParams.get('workspace') || 'all';
@@ -4688,4 +5660,4 @@ if (require.main === module) {
   process.on('SIGTERM', stop);
 }
 
-module.exports = { createServer, createStore, parseEnvConfig, normalizeWorkspace, resolveResumeUrl, lanUrls, isLocalHostname, isVirtualInterface, inContainer };
+module.exports = { createServer, createStore, parseEnvConfig, normalizeWorkspace, resolveResumeUrl, lanUrls, isLocalHostname, isVirtualInterface, inContainer, normalizeClassificationValue, classificationToIrisStatusId, rewriteMarkdownClassification, countAlertsInRawPayload, toWibDateKey, wibPeriodRange, computeWeekdayStreak };
