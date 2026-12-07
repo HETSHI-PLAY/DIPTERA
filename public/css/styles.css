@@ -5041,3 +5041,321 @@ textarea {
     align-items: flex-start;
   }
 }
+
+/* ---------------- Modular Settings Workbench (Impeccable Operate) ---------------- */
+
+.settings-panel[hidden],
+.wazuh-source-panel[hidden],
+.wazuh-group-editor[hidden],
+.settings-dirty-dot[hidden] {
+  display: none;
+}
+
+.settings-workbench {
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-panel);
+  overflow: hidden;
+  min-height: 540px;
+}
+
+.settings-nav-rail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: 16px 12px;
+  background: var(--surface-2);
+  border-right: 1px solid var(--line);
+}
+
+.settings-nav-item {
+  appearance: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 9px 12px;
+  border: 1px solid transparent;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--sans);
+  font-size: 13px;
+  font-weight: 550;
+  text-align: left;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, border-color 140ms ease;
+}
+
+.settings-nav-item:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.settings-nav-item.active {
+  background: var(--surface);
+  border-color: var(--line-strong);
+  color: var(--accent-text);
+  font-weight: 650;
+}
+
+.settings-nav-ico {
+  width: 16px;
+  height: 16px;
+  flex-shrink: 0;
+}
+
+.settings-pane {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+  justify-content: space-between;
+}
+
+.settings-pane-body {
+  padding: 22px 26px 26px;
+  max-width: 900px;
+  width: 100%;
+}
+
+.settings-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 22px;
+}
+
+.settings-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.settings-section {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.settings-section + .settings-section {
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.settings-section-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.settings-section-head-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.settings-danger-zone {
+  background: var(--rose-bg);
+  border: 1px solid rgba(225, 29, 72, 0.25);
+  border-radius: var(--radius-control);
+  padding: 16px 18px;
+}
+
+.settings-sticky-bar {
+  position: sticky;
+  bottom: 0;
+  z-index: 5;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 13px 26px;
+  background: var(--surface);
+  border-top: 1px solid var(--line);
+}
+
+.settings-dirty-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.settings-dirty-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #f59e0b;
+  flex-shrink: 0;
+}
+
+.settings-sticky-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+/* Wazuh Indexer Rows & Groups */
+.wazuh-indexer-row {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) minmax(220px, 1.8fr) 36px;
+  gap: 8px;
+  align-items: center;
+}
+
+.wazuh-groups-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.wazuh-group-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+
+.wazuh-group-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.wazuh-group-row-name {
+  font-size: 13px;
+  font-weight: 650;
+  color: var(--text);
+}
+
+.wazuh-group-row-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.wazuh-mini-tag {
+  font-size: 11.5px;
+  color: var(--text-2);
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  padding: 2px 9px;
+}
+
+.wazuh-group-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 14px 16px;
+  border: 1px solid var(--accent-line);
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
+}
+
+.wazuh-group-editor-head {
+  font-size: 13px;
+  color: var(--text);
+}
+
+/* Wazuh Hit Multi-Tenant Source & 2x2 Grid */
+.wazuh-source-head-right {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.wazuh-source-note {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.wazuh-source-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-control);
+}
+
+.wazuh-source-subbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.wazuh-group-preview {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.wazuh-hero-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--accent-text);
+}
+
+.wazuh-breakdown-grid-2x2,
+.wazuh-breakdown-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.wazuh-dist-fill.is-tenant {
+  background: var(--primary-bg);
+}
+
+@media (max-width: 900px) {
+  .settings-workbench {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .settings-nav-rail {
+    flex-direction: row;
+    overflow-x: auto;
+    border-right: none;
+    border-bottom: 1px solid var(--line);
+    padding: 10px 12px;
+  }
+  .settings-nav-item {
+    width: auto;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .settings-pane-body {
+    padding: 18px 16px 22px;
+  }
+  .settings-sticky-bar {
+    padding: 12px 16px;
+  }
+  .wazuh-breakdown-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .wazuh-indexer-row {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

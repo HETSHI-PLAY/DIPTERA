@@ -251,225 +251,405 @@
           <div class="rejection-banner-list" id="rejection-banner-list"></div>
         </section>
 
-        <!-- VIEW 4: Pengaturan Workspace & Integrasi -->
+        <!-- VIEW 4: Pengaturan Workspace & Integrasi (Modular Workbench) -->
         <section id="view-settings" class="settings-view" role="tabpanel" aria-labelledby="tab-settings" hidden>
-          <div class="settings" id="settings-workspace-panel">
-            <div class="settings-head">
-              <div>
-                <h2 class="settings-title" id="settings-title">Pengaturan Workspace ASOC</h2>
-                <p class="field-hint" id="settings-subtitle">Konfigurasi URL, webhook, dan acuan nomor tersimpan di server serta disinkronkan untuk seluruh tim.</p>
-              </div>
-              <div class="settings-head-actions">
-                <button class="btn ghost btn-xs" id="btn-open-user-modal-from-settings" type="button" hidden>Kelola Akun &amp; User</button>
-                <div class="settings-ws-tabs" role="group" aria-label="Pilih pengaturan workspace">
-                  <button class="ws-tab-btn active" id="set-ws-asoc" type="button" data-set-ws="asoc" data-ws="asoc" aria-pressed="true">Pengaturan ASOC</button>
-                  <button class="ws-tab-btn" id="set-ws-soc" type="button" data-set-ws="soc" data-ws="soc" aria-pressed="false">Pengaturan SOC</button>
-                </div>
-              </div>
-            </div>
+          <div class="settings-workbench" id="settings-workspace-panel">
+            <nav class="settings-nav-rail" aria-label="Kategori pengaturan">
+              <button type="button" class="settings-nav-item active" data-settings-tab="workspace" aria-selected="true">
+                <svg class="settings-nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <rect x="3" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="3" width="7" height="7" rx="1.5" />
+                  <rect x="3" y="14" width="7" height="7" rx="1.5" />
+                  <rect x="14" y="14" width="7" height="7" rx="1.5" />
+                </svg>
+                <span>Workspace</span>
+              </button>
+              <button type="button" class="settings-nav-item" data-settings-tab="tenants" aria-selected="false">
+                <svg class="settings-nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 21h18" />
+                  <path d="M5 21V7l8-4v18" />
+                  <path d="M19 21V11l-6-4" />
+                  <path d="M9 9v.01" />
+                  <path d="M9 12v.01" />
+                  <path d="M9 15v.01" />
+                </svg>
+                <span>Tenant &amp; Counter</span>
+              </button>
+              <button type="button" class="settings-nav-item" data-settings-tab="wazuh" aria-selected="false">
+                <svg class="settings-nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+                </svg>
+                <span>Wazuh &amp; Indexer</span>
+              </button>
+              <button type="button" class="settings-nav-item" data-settings-tab="integrations" aria-selected="false">
+                <svg class="settings-nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71" />
+                  <path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71" />
+                </svg>
+                <span>Integrasi &amp; AI</span>
+              </button>
+              <button type="button" class="settings-nav-item" data-settings-tab="system" aria-selected="false">
+                <svg class="settings-nav-ico" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
+                </svg>
+                <span>Sistem &amp; Akses</span>
+              </button>
+            </nav>
 
-            <div class="settings-grid">
-              <div class="field">
-                <label class="field-label" for="set-base-url">n8n Base URL</label>
-                <input type="text" id="set-base-url" placeholder="Contoh: http://10.20.100.65:5678" spellcheck="false" />
-                <div class="settings-inline">
-                  <button class="btn ghost btn-xs" id="btn-base-from-page" type="button">Pakai IP halaman ini</button>
-                  <span class="field-hint" id="base-url-page-hint"></span>
-                </div>
-              </div>
-
-              <label class="field">
-                <span class="field-label">n8n Webhook Resume Base URL (Opsional)</span>
-                <input type="text" id="set-webhook-base-url" placeholder="Kosongkan untuk mengikuti n8n Base URL" spellcheck="false" />
-                <span class="field-hint">Isi bila alamat webhook resume approval n8n berbeda dari Base URL (mis. IP/port internal).</span>
-              </label>
-
-              <label class="field">
-                <span class="field-label" id="set-form-path-label">Form path Alpha Reporter</span>
-                <input type="text" id="set-form-path" placeholder="alpha-form" spellcheck="false" />
-              </label>
-
-              <label class="field" id="set-iris-url-wrap">
-                <span class="field-label">IRIS Base URL</span>
-                <input type="text" id="set-iris-url" placeholder="Contoh: https://10.20.100.66" spellcheck="false" />
-              </label>
-
-              <label class="field" id="set-case-id-mode-wrap">
-                <span class="field-label">Mode Nomor Case IRIS</span>
-                <select id="set-case-id-mode">
-                  <option value="auto_iris">Otomatis dari IRIS (Direkomendasikan)</option>
-                  <option value="manual">Manual (isi di form)</option>
-                </select>
-                <span class="field-hint">Otomatis: Case ID dibuat di IRIS lalu dipakai ke GDoc, Sheets, dan riwayat.</span>
-              </label>
-
-              <label class="field">
-                <span class="field-label">Diptera Callback URL (Opsional)</span>
-                <input type="text" id="set-callback-url" placeholder="Otomatis dari Diptera Public URL / origin" spellcheck="false" />
-                <span class="field-hint">URL callback hasil n8n ke Diptera (biasanya &lt;Diptera URL&gt;/api/n8n-callback).</span>
-              </label>
-
-              <label class="field">
-                <span class="field-label">Mode pengiriman batch</span>
-                <select id="set-submit-mode">
-                  <option value="sequential">Berurutan (1 per 1 — aman untuk AI lokal)</option>
-                  <option value="parallel">Paralel (semua sekaligus)</option>
-                </select>
-              </label>
-
-              <label class="field">
-                <span class="field-label">Batas tunggu hasil (menit)</span>
-                <input type="number" id="set-timeout" min="1" max="240" step="1" />
-              </label>
-
-              <div class="field">
-                <span class="field-label">Perilaku antrian</span>
-                <div class="checks">
-                  <label class="check"><input type="checkbox" id="set-auto-number" /> <span>Isi nomor tiket &amp; antrean otomatis per tenant</span></label>
-                  <label class="check"><input type="checkbox" id="set-auto-collapse" /> <span>Tutup kartu otomatis saat dikirim</span></label>
-                  <label class="check"><input type="checkbox" id="set-auto-resume" /> <span>Tandai selesai di n8n setelah Form Ending diambil <small class="check-hint">(hentikan eksekusi Waiting)</small></span></label>
-                  <label class="check"><input type="checkbox" id="set-rewrite-host" /> <span>Sesuaikan host URL hasil dengan Base URL <small class="check-hint">(ganti localhost/IP internal)</small></span></label>
-                  <label class="check"><input type="checkbox" id="set-desktop-notify" /> <span>Notifikasi desktop saat laporan siap</span></label>
-                </div>
-              </div>
-
-              <div class="field">
-                <span class="field-label" id="set-shared-label">Acuan Nomor Bersama</span>
-                <span class="field-hint">Dipakai seluruh tim pada workspace ini.</span>
-
-                <div class="tenant-table">
-                  <div class="tenant-row tenant-head" aria-hidden="true">
-                    <span class="tenant-col-name">Tenant</span>
-                    <span class="tenant-col-num">Nomor Tiket Terakhir</span>
-                    <span class="tenant-col-act"></span>
+            <div class="settings-pane">
+              <div class="settings-pane-body">
+                <!-- TAB 1: WORKSPACE -->
+                <div class="settings-panel" data-settings-panel="workspace">
+                  <div class="settings-panel-head">
+                    <div>
+                      <h2 class="settings-title" id="settings-title">Pengaturan Workspace ASOC</h2>
+                      <p class="field-hint" id="settings-subtitle">Konfigurasi URL, webhook, dan perilaku antrian tersimpan di server untuk seluruh tim.</p>
+                    </div>
+                    <div class="settings-ws-tabs" role="group" aria-label="Pilih pengaturan workspace">
+                      <button class="ws-tab-btn active" id="set-ws-asoc" type="button" data-set-ws="asoc" data-ws="asoc" aria-pressed="true">ASOC</button>
+                      <button class="ws-tab-btn" id="set-ws-soc" type="button" data-set-ws="soc" data-ws="soc" aria-pressed="false">SOC</button>
+                    </div>
                   </div>
-                  <div id="tenants-list" class="tenants-list"></div>
+
+                  <div class="settings-section">
+                    <h3 class="settings-section-title">Koneksi n8n &amp; DFIR-IRIS</h3>
+                    <div class="settings-grid">
+                      <div class="field">
+                        <label class="field-label" for="set-base-url">n8n Base URL</label>
+                        <input type="text" id="set-base-url" placeholder="Contoh: http://10.20.100.65:5678" spellcheck="false" />
+                        <div class="settings-inline">
+                          <button class="btn ghost btn-xs" id="btn-base-from-page" type="button">Pakai IP halaman ini</button>
+                          <span class="field-hint" id="base-url-page-hint"></span>
+                        </div>
+                      </div>
+
+                      <label class="field">
+                        <span class="field-label">n8n Webhook Resume Base URL (Opsional)</span>
+                        <input type="text" id="set-webhook-base-url" placeholder="Kosongkan untuk mengikuti n8n Base URL" spellcheck="false" />
+                        <span class="field-hint">Isi bila alamat webhook resume approval berbeda dari Base URL.</span>
+                      </label>
+
+                      <label class="field">
+                        <span class="field-label" id="set-form-path-label">Form path Alpha Reporter</span>
+                        <input type="text" id="set-form-path" placeholder="alpha-form" spellcheck="false" />
+                      </label>
+
+                      <label class="field" id="set-iris-url-wrap">
+                        <span class="field-label">IRIS Base URL</span>
+                        <input type="text" id="set-iris-url" placeholder="Contoh: https://10.20.100.66" spellcheck="false" />
+                      </label>
+
+                      <label class="field" id="set-case-id-mode-wrap">
+                        <span class="field-label">Mode Nomor Case IRIS</span>
+                        <select id="set-case-id-mode">
+                          <option value="auto_iris">Otomatis dari IRIS (Direkomendasikan)</option>
+                          <option value="manual">Manual (isi di form)</option>
+                        </select>
+                        <span class="field-hint">Otomatis: Case ID dibuat di IRIS lalu dipakai ke GDoc, Sheets, dan riwayat.</span>
+                      </label>
+
+                      <label class="field">
+                        <span class="field-label">Diptera Callback URL (Opsional)</span>
+                        <input type="text" id="set-callback-url" placeholder="Otomatis dari Diptera Public URL / origin" spellcheck="false" />
+                        <span class="field-hint">URL callback hasil n8n ke Diptera (biasanya &lt;Diptera URL&gt;/api/n8n-callback).</span>
+                      </label>
+                    </div>
+                  </div>
+
+                  <div class="settings-section">
+                    <h3 class="settings-section-title">Perilaku Antrian &amp; Pengiriman</h3>
+                    <div class="settings-grid">
+                      <label class="field">
+                        <span class="field-label">Mode pengiriman batch</span>
+                        <select id="set-submit-mode">
+                          <option value="sequential">Berurutan (1 per 1 — aman untuk AI lokal)</option>
+                          <option value="parallel">Paralel (semua sekaligus)</option>
+                        </select>
+                      </label>
+
+                      <label class="field">
+                        <span class="field-label">Batas tunggu hasil (menit)</span>
+                        <input type="number" id="set-timeout" min="1" max="240" step="1" />
+                      </label>
+
+                      <div class="field field-full">
+                        <span class="field-label">Otomasi &amp; Notifikasi</span>
+                        <div class="checks">
+                          <label class="check"><input type="checkbox" id="set-auto-number" /> <span>Isi nomor tiket &amp; antrean otomatis per tenant</span></label>
+                          <label class="check"><input type="checkbox" id="set-auto-collapse" /> <span>Tutup kartu otomatis saat dikirim</span></label>
+                          <label class="check"><input type="checkbox" id="set-auto-resume" /> <span>Tandai selesai di n8n setelah Form Ending diambil <small class="check-hint">(hentikan eksekusi Waiting)</small></span></label>
+                          <label class="check"><input type="checkbox" id="set-rewrite-host" /> <span>Sesuaikan host URL hasil dengan Base URL <small class="check-hint">(ganti localhost/IP internal)</small></span></label>
+                          <label class="check"><input type="checkbox" id="set-desktop-notify" /> <span>Notifikasi desktop saat laporan siap</span></label>
+                        </div>
+                      </div>
+                    </div>
+
+                    <details class="advanced-details">
+                      <summary class="advanced-summary">
+                        <span>Field form dasar</span>
+                        <span class="field-tag">JSON</span>
+                      </summary>
+                      <div class="field advanced-field-body">
+                        <label class="sr-only" for="set-fields-json">Definisi field form dasar (JSON)</label>
+                        <textarea id="set-fields-json" rows="8" spellcheck="false"></textarea>
+                      </div>
+                    </details>
+                  </div>
                 </div>
 
-                <div class="settings-inline">
-                  <button class="btn ghost btn-xs" id="btn-add-tenant" type="button">+ Tambah Tenant</button>
+                <!-- TAB 2: TENANT & COUNTER -->
+                <div class="settings-panel" data-settings-panel="tenants" hidden>
+                  <div class="settings-panel-head">
+                    <div>
+                      <h2 class="settings-title" id="settings-tenants-title">Tenant Form &amp; Acuan Nomor</h2>
+                      <p class="field-hint">Daftar tenant form dan nomor tiket terakhir dipakai seluruh tim pada workspace aktif (<strong id="settings-tenants-ws-badge">ASOC</strong>).</p>
+                    </div>
+                    <div class="settings-ws-tabs" role="group" aria-label="Pilih workspace untuk tenant">
+                      <button class="ws-tab-btn" type="button" data-mirror-ws="asoc">ASOC</button>
+                      <button class="ws-tab-btn" type="button" data-mirror-ws="soc">SOC</button>
+                    </div>
+                  </div>
+
+                  <div class="settings-section">
+                    <div class="settings-section-head-row">
+                      <div>
+                        <h3 class="settings-section-title" id="set-shared-label">Acuan Nomor Bersama</h3>
+                        <p class="field-hint">Ubah nama tenant atau nomor tiket terakhir; urutan tiket berikutnya otomatis meneruskan.</p>
+                      </div>
+                      <button class="btn ghost btn-xs" id="btn-add-tenant" type="button">+ Tambah Tenant</button>
+                    </div>
+
+                    <div class="tenant-table">
+                      <div class="tenant-row tenant-head" aria-hidden="true">
+                        <span class="tenant-col-name">Tenant</span>
+                        <span class="tenant-col-num">Nomor Tiket Terakhir</span>
+                        <span class="tenant-col-act"></span>
+                      </div>
+                      <div id="tenants-list" class="tenants-list"></div>
+                    </div>
+
+                    <label class="case-id-line">
+                      <span class="field-label" id="set-last-case-label">IRIS Case ID Terakhir (Acuan Server)</span>
+                      <input type="text" id="set-last-case-id" placeholder="Mis. #412" spellcheck="false" />
+                    </label>
+                  </div>
                 </div>
 
-                <label class="case-id-line">
-                  <span class="field-label" id="set-last-case-label">IRIS Case ID Terakhir (Acuan Server)</span>
-                  <input type="text" id="set-last-case-id" placeholder="Mis. #412" spellcheck="false" />
-                </label>
-              </div>
+                <!-- TAB 3: WAZUH & INDEXER -->
+                <div class="settings-panel" data-settings-panel="wazuh" hidden>
+                  <div class="settings-panel-head">
+                    <div>
+                      <h2 class="settings-title">Wazuh &amp; Multi-Tenant Indexer</h2>
+                      <p class="field-hint">Atur koneksi Wazuh Indexer, pola indeks per tenant, dan grup tenant untuk penarikan di menu Wazuh Hit.</p>
+                    </div>
+                    <button class="btn ghost btn-xs" id="btn-settings-open-wazuh" type="button">Buka Wazuh Hit</button>
+                  </div>
 
-              <details class="advanced-details field-full">
-                <summary class="advanced-summary">
-                  <span>Field form dasar</span>
-                  <span class="field-tag">JSON</span>
-                </summary>
-                <div class="field advanced-field-body">
-                  <label class="sr-only" for="set-fields-json">Definisi field form dasar (JSON)</label>
-                  <textarea id="set-fields-json" rows="8" spellcheck="false"></textarea>
+                  <div class="settings-section">
+                    <h3 class="settings-section-title">Koneksi Wazuh Indexer</h3>
+                    <div class="settings-grid">
+                      <label class="field">
+                        <span class="field-label">Wazuh Indexer URL</span>
+                        <input type="text" id="set-wazuh-url" placeholder="https://10.20.100.x:9200" spellcheck="false" />
+                        <span class="field-hint">Endpoint OpenSearch/Wazuh Indexer yang diakses backend Diptera.</span>
+                      </label>
+
+                      <label class="field">
+                        <span class="field-label">Pola Indeks Fallback</span>
+                        <input type="text" id="set-wazuh-index-pattern" placeholder="wazuh-alerts-*" spellcheck="false" />
+                        <span class="field-hint">Dipakai untuk tes koneksi &amp; fallback default.</span>
+                      </label>
+
+                      <label class="field">
+                        <span class="field-label">Username</span>
+                        <input type="text" id="set-wazuh-username" placeholder="admin" autocomplete="off" spellcheck="false" />
+                      </label>
+
+                      <label class="field">
+                        <span class="field-label">Password</span>
+                        <input type="password" id="set-wazuh-password" placeholder="Masukkan password Wazuh Indexer" autocomplete="new-password" />
+                        <span class="field-hint" id="set-wazuh-password-hint">Tersimpan di server; tidak pernah dikirim kembali ke browser.</span>
+                      </label>
+
+                      <label class="toggle field-full">
+                        <input type="checkbox" id="set-wazuh-verify-tls" />
+                        <span class="toggle-text">
+                          <strong>Verifikasi Sertifikat TLS (HTTPS)</strong>
+                          <small>Matikan untuk sertifikat self-signed di jaringan lab internal</small>
+                        </span>
+                      </label>
+                    </div>
+                    <div class="wazuh-settings-test-row">
+                      <button class="btn ghost btn-sm" id="btn-test-wazuh" type="button">Tes Koneksi Wazuh</button>
+                      <span class="field-hint" id="wazuh-test-status"></span>
+                    </div>
+                  </div>
+
+                  <div class="settings-section">
+                    <div class="settings-section-head-row">
+                      <div>
+                        <h3 class="settings-section-title">Daftar Indexer Tenant</h3>
+                        <p class="field-hint">Tambahkan atau sesuaikan pola indeks tiap tenant (contoh: <code>wazuh-alerts-*4.x-sgu-*</code>).</p>
+                      </div>
+                      <div class="settings-inline">
+                        <button class="btn ghost btn-xs" id="btn-reset-wazuh-indexers" type="button">Reset 6 Default</button>
+                        <button class="btn ghost btn-xs" id="btn-add-wazuh-indexer" type="button">+ Tambah Indexer</button>
+                      </div>
+                    </div>
+
+                    <div class="tenant-table">
+                      <div class="wazuh-indexer-row tenant-head" aria-hidden="true">
+                        <span>Nama Tenant</span>
+                        <span>Pola Indeks OpenSearch</span>
+                        <span></span>
+                      </div>
+                      <div id="wazuh-tenant-indexers-list" class="tenants-list"></div>
+                    </div>
+                  </div>
+
+                  <div class="settings-section">
+                    <div class="settings-section-head-row">
+                      <div>
+                        <h3 class="settings-section-title">Grup Tenant Wazuh</h3>
+                        <p class="field-hint">Kelompokkan beberapa tenant agar bisa ditarik sekaligus dengan 1 klik di Wazuh Hit.</p>
+                      </div>
+                      <button class="btn ghost btn-xs" id="btn-add-wazuh-group-settings" type="button">+ Buat Grup</button>
+                    </div>
+
+                    <div id="wazuh-settings-group-editor" class="wazuh-group-editor" hidden>
+                      <div class="wazuh-group-editor-head">
+                        <strong id="wazuh-settings-group-editor-title">Buat Grup Baru</strong>
+                      </div>
+                      <label class="field">
+                        <span class="field-label">Nama Grup</span>
+                        <input type="text" id="wazuh-settings-group-name" placeholder="Mis. Klaster Kampus A" spellcheck="false" />
+                      </label>
+                      <div class="field">
+                        <span class="field-label">Pilih Anggota Tenant</span>
+                        <div id="wazuh-settings-group-member-chips" class="wazuh-chip-row"></div>
+                      </div>
+                      <div class="settings-inline">
+                        <button class="btn primary btn-xs" id="btn-wazuh-settings-group-save" type="button">Simpan Grup</button>
+                        <button class="btn ghost btn-xs" id="btn-wazuh-settings-group-cancel" type="button">Batal</button>
+                      </div>
+                    </div>
+
+                    <div id="wazuh-groups-settings-list" class="wazuh-groups-list"></div>
+                  </div>
                 </div>
-              </details>
-            </div>
 
-            <section class="integration-block" aria-labelledby="integration-title">
-              <h3 class="integration-title" id="integration-title">Integrasi n8n &amp; Webhook Global</h3>
-              <div class="settings-grid">
-                <label class="field">
-                  <span class="field-label">Diptera Public URL (Opsional)</span>
-                  <input type="text" id="set-public-url" placeholder="Contoh: http://10.20.100.50:8787" spellcheck="false" />
-                  <span class="field-hint">Alamat Diptera yang dapat diakses server n8n untuk <code>/api/approvals</code> &amp; callback.</span>
-                </label>
+                <!-- TAB 4: INTEGRASI & AI -->
+                <div class="settings-panel" data-settings-panel="integrations" hidden>
+                  <div class="settings-panel-head">
+                    <div>
+                      <h2 class="settings-title" id="integration-title">Integrasi Global &amp; AI</h2>
+                      <p class="field-hint">Konfigurasi URL publik Diptera, approval webhook, node GPU Ollama, dan sinkronisasi IRIS.</p>
+                    </div>
+                  </div>
 
-                <label class="field">
-                  <span class="field-label">Mode Penyesuaian Host/Port Webhook Approval</span>
-                  <select id="set-approval-rewrite-mode">
-                    <option value="auto">Otomatis — ganti localhost/IP internal &amp; port mismatch (Direkomendasikan)</option>
-                    <option value="always">Selalu pakai n8n Base / Webhook URL workspace</option>
-                    <option value="port">Hanya samakan port pada host yang sama</option>
-                    <option value="false">Nonaktif — pakai resumeUrl asli dari n8n</option>
-                  </select>
-                </label>
+                  <div class="settings-section">
+                    <h3 class="settings-section-title">Approval Webhook &amp; URL Publik</h3>
+                    <div class="settings-grid">
+                      <label class="field">
+                        <span class="field-label">Diptera Public URL (Opsional)</span>
+                        <input type="text" id="set-public-url" placeholder="Contoh: http://10.20.100.50:8787" spellcheck="false" />
+                        <span class="field-hint">Alamat Diptera yang diakses server n8n untuk <code>/api/approvals</code> &amp; callback.</span>
+                      </label>
 
-                <label class="field">
-                  <span class="field-label">Ollama GPU A30 URL</span>
-                  <input type="text" id="set-gpu-a30-url" placeholder="http://10.20.100.10:11434" spellcheck="false" />
-                  <span class="field-hint">Model A30: Qwen3.5-9B + Qwen3.8-27B + Gemma-4-12B (Think ON).</span>
-                </label>
+                      <label class="field">
+                        <span class="field-label">Mode Penyesuaian Host/Port Approval</span>
+                        <select id="set-approval-rewrite-mode">
+                          <option value="auto">Otomatis — ganti localhost/IP internal &amp; port mismatch (Direkomendasikan)</option>
+                          <option value="always">Selalu pakai n8n Base / Webhook URL workspace</option>
+                          <option value="port">Hanya samakan port pada host yang sama</option>
+                          <option value="false">Nonaktif — pakai resumeUrl asli dari n8n</option>
+                        </select>
+                      </label>
 
-                <label class="field">
-                  <span class="field-label">Ollama GPU GTX URL</span>
-                  <input type="text" id="set-gpu-gtx-url" placeholder="http://192.168.30.178:11434" spellcheck="false" />
-                  <span class="field-hint">Model GTX: RedSage-8B + Foundation-Sec-8B + Qwen3.5-9B (Model lama).</span>
-                </label>
+                      <label class="field field-full">
+                        <span class="field-label">Webhook Sinkronisasi Klasifikasi TP ↔ FP IRIS (Opsional)</span>
+                        <input type="text" id="set-iris-classification-webhook" placeholder="Otomatis: <ASOC Base URL>/webhook/diptera-iris-classification" spellcheck="false" />
+                        <span class="field-hint">Dipanggil saat analis mengubah klasifikasi TP/FP dari Diptera agar DFIR-IRIS ikut ter-update.</span>
+                      </label>
+                    </div>
 
-                <label class="field field-full">
-                  <span class="field-label">Webhook Sinkronisasi Klasifikasi TP ↔ FP IRIS (Opsional)</span>
-                  <input type="text" id="set-iris-classification-webhook" placeholder="Otomatis: <ASOC Base URL>/webhook/diptera-iris-classification" spellcheck="false" />
-                  <span class="field-hint">Dipanggil saat analis mengubah klasifikasi TP/FP dari Diptera agar DFIR-IRIS ikut ter-update.</span>
-                </label>
-              </div>
-              <p class="field-hint" id="settings-sync-meta" hidden></p>
-              <div class="approval-endpoint-row">
-                <code class="approval-endpoint-code" id="appr-endpoint-url">POST /api/approvals</code>
-                <button class="btn ghost btn-xs" id="btn-copy-appr-url" type="button">Salin Endpoint</button>
-              </div>
-              <details class="approval-guide">
-                <summary>Panduan approval webhook</summary>
-                <div class="approval-guide-body">
-                  <ol>
-                    <li><strong>HTTP Request (POST):</strong> kirim metadata case + <code>{{ $execution.resumeUrl }}</code> ke <code>/api/approvals</code>.</li>
-                    <li><strong>Node Wait (On Webhook Call):</strong> tunggu webhook resume dari Diptera.</li>
-                    <li><strong>Approve / Deny di Diptera:</strong> server memanggil <code>resumeUrl</code> dengan <code>decision</code>, <code>approved</code>, <code>reason</code>, dan <code>decidedBy</code>.</li>
-                    <li><strong>Node IF / Switch:</strong> cek <code>{{ $json.body.decision === 'approve' }}</code> untuk melanjutkan aksi.</li>
-                  </ol>
-                  <p>Notifikasi penolakan dari <code>POST /api/rejections</code> muncul sebagai banner dan di filter <strong>Ditolak</strong>.</p>
+                    <div class="approval-endpoint-row">
+                      <code class="approval-endpoint-code" id="appr-endpoint-url">POST /api/approvals</code>
+                      <button class="btn ghost btn-xs" id="btn-copy-appr-url" type="button">Salin Endpoint</button>
+                    </div>
+                    <details class="approval-guide">
+                      <summary>Panduan approval webhook</summary>
+                      <div class="approval-guide-body">
+                        <ol>
+                          <li><strong>HTTP Request (POST):</strong> kirim metadata case + <code>{{ $execution.resumeUrl }}</code> ke <code>/api/approvals</code>.</li>
+                          <li><strong>Node Wait (On Webhook Call):</strong> tunggu webhook resume dari Diptera.</li>
+                          <li><strong>Approve / Deny di Diptera:</strong> server memanggil <code>resumeUrl</code> dengan <code>decision</code>, <code>approved</code>, <code>reason</code>, dan <code>decidedBy</code>.</li>
+                          <li><strong>Node IF / Switch:</strong> cek <code>{{ $json.body.decision === approve }}</code> untuk melanjutkan aksi.</li>
+                        </ol>
+                        <p>Notifikasi penolakan dari <code>POST /api/rejections</code> muncul sebagai banner dan di filter <strong>Ditolak</strong>.</p>
+                      </div>
+                    </details>
+                  </div>
+
+                  <div class="settings-section">
+                    <h3 class="settings-section-title">Node GPU Ollama</h3>
+                    <div class="settings-grid">
+                      <label class="field">
+                        <span class="field-label">Ollama GPU A30 URL</span>
+                        <input type="text" id="set-gpu-a30-url" placeholder="http://10.20.100.10:11434" spellcheck="false" />
+                        <span class="field-hint">Model A30: Qwen3.5-9B + Qwen3.8-27B + Gemma-4-12B (Think ON).</span>
+                      </label>
+
+                      <label class="field">
+                        <span class="field-label">Ollama GPU GTX URL</span>
+                        <input type="text" id="set-gpu-gtx-url" placeholder="http://192.168.30.178:11434" spellcheck="false" />
+                        <span class="field-hint">Model GTX: RedSage-8B + Foundation-Sec-8B + Qwen3.5-9B (Model lama).</span>
+                      </label>
+                    </div>
+                  </div>
                 </div>
-              </details>
-            </section>
 
-            <section class="integration-block" aria-labelledby="wazuh-integration-title">
-              <h3 class="integration-title" id="wazuh-integration-title">Integrasi Wazuh Indexer (Alert Hit Counter)</h3>
-              <div class="settings-grid">
-                <label class="field">
-                  <span class="field-label">Wazuh Indexer URL</span>
-                  <input type="text" id="set-wazuh-url" placeholder="https://10.20.100.x:9200" spellcheck="false" />
-                  <span class="field-hint">Endpoint OpenSearch/Wazuh Indexer yang diakses backend Diptera.</span>
-                </label>
+                <!-- TAB 5: SISTEM & AKSES -->
+                <div class="settings-panel" data-settings-panel="system" hidden>
+                  <div class="settings-panel-head">
+                    <div>
+                      <h2 class="settings-title">Sistem, Akun &amp; Pemeliharaan</h2>
+                      <p class="field-hint">Kelola pengguna tim, pantau status sinkronisasi, atau bersihkan state lokal workspace.</p>
+                    </div>
+                  </div>
 
-                <label class="field">
-                  <span class="field-label">Pola Indeks</span>
-                  <input type="text" id="set-wazuh-index-pattern" placeholder="wazuh-alerts-*" spellcheck="false" />
-                  <span class="field-hint">Default: <code>wazuh-alerts-*</code></span>
-                </label>
+                  <div class="settings-section">
+                    <div class="settings-section-head-row">
+                      <div>
+                        <h3 class="settings-section-title">Akun &amp; Manajemen User</h3>
+                        <p class="field-hint">Buat akun analis, atur peran admin/operator, atau ganti password.</p>
+                      </div>
+                      <button class="btn ghost btn-sm" id="btn-open-user-modal-from-settings" type="button" hidden>Kelola Akun &amp; User</button>
+                    </div>
+                    <p class="field-hint" id="settings-sync-meta" hidden></p>
+                  </div>
 
-                <label class="field">
-                  <span class="field-label">Username</span>
-                  <input type="text" id="set-wazuh-username" placeholder="admin" autocomplete="off" spellcheck="false" />
-                </label>
-
-                <label class="field">
-                  <span class="field-label">Password</span>
-                  <input type="password" id="set-wazuh-password" placeholder="Masukkan password Wazuh Indexer" autocomplete="new-password" />
-                  <span class="field-hint" id="set-wazuh-password-hint">Tersimpan di server; tidak pernah dikirim kembali ke browser.</span>
-                </label>
-
-                <label class="toggle field-full">
-                  <input type="checkbox" id="set-wazuh-verify-tls" />
-                  <span class="toggle-text">
-                    <strong>Verifikasi Sertifikat TLS (HTTPS)</strong>
-                    <small>Matikan untuk sertifikat self-signed di jaringan lab internal</small>
-                  </span>
-                </label>
+                  <div class="settings-section settings-danger-zone">
+                    <h3 class="settings-section-title">Zona Pemeliharaan Workspace</h3>
+                    <p class="field-hint">Tindakan di bawah memengaruhi pengaturan atau daftar antrean lokal pada workspace aktif.</p>
+                    <div class="settings-inline">
+                      <button class="btn ghost" id="btn-reset-settings" type="button">Reset default workspace ini</button>
+                      <button class="btn ghost danger" id="btn-clear-all" type="button">Hapus semua kartu ASOC</button>
+                    </div>
+                  </div>
+                </div>
               </div>
-              <div class="wazuh-settings-test-row">
-                <button class="btn ghost btn-sm" id="btn-test-wazuh" type="button">Tes Koneksi Wazuh</button>
-                <span class="field-hint" id="wazuh-test-status"></span>
-              </div>
-            </section>
 
-            <div class="settings-actions">
-              <button class="btn primary" id="btn-save-settings" type="button">Simpan &amp; Sinkronkan Server</button>
-              <button class="btn ghost" id="btn-close-settings" type="button">Tutup</button>
-              <button class="btn ghost" id="btn-reset-settings" type="button">Reset default workspace ini</button>
-              <span class="spacer"></span>
-              <button class="btn ghost danger" id="btn-clear-all" type="button">Hapus semua kartu ASOC</button>
+              <div class="settings-sticky-bar">
+                <div class="settings-dirty-wrap">
+                  <span class="settings-dirty-dot" id="settings-dirty-dot" hidden aria-hidden="true"></span>
+                  <span class="field-hint" id="settings-dirty-status">Siap disimpan ke server</span>
+                </div>
+                <div class="settings-sticky-actions">
+                  <button class="btn ghost" id="btn-close-settings" type="button">Tutup</button>
+                  <button class="btn primary" id="btn-save-settings" type="button">Simpan &amp; Sinkronkan Server</button>
+                </div>
+              </div>
             </div>
           </div>
         </section>
@@ -1011,11 +1191,70 @@
             <div class="wazuh-controls-head">
               <div>
                 <h2 class="wazuh-title">Hitung Alert Wazuh</h2>
-                <p class="wazuh-sub">Agregasi jumlah hit langsung dari Wazuh Indexer berdasarkan rentang waktu WIB dan severity.</p>
+                <p class="wazuh-sub">Agregasi jumlah hit langsung dari Wazuh Indexer berdasarkan tenant, grup, rentang waktu WIB, dan severity.</p>
               </div>
               <div class="wazuh-head-actions">
                 <button class="btn ghost btn-sm" id="btn-wazuh-copy" type="button" disabled>Salin Ringkasan</button>
                 <button class="btn primary btn-sm" id="btn-wazuh-query" type="button">Hitung Alert</button>
+              </div>
+            </div>
+
+            <div class="wazuh-control-group">
+              <div class="wazuh-control-label-row">
+                <span class="field-label">Sumber Indexer Tenant</span>
+                <div class="wazuh-source-head-right">
+                  <div class="stats-seg" role="group" aria-label="Mode pemilihan tenant Wazuh">
+                    <button type="button" class="stats-seg-btn active" data-wazuh-sel-mode="all" aria-pressed="true">Semua Tenant</button>
+                    <button type="button" class="stats-seg-btn" data-wazuh-sel-mode="tenants" aria-pressed="false">Pilih Tenant</button>
+                    <button type="button" class="stats-seg-btn" data-wazuh-sel-mode="group" aria-pressed="false">Berdasarkan Grup</button>
+                  </div>
+                  <button type="button" class="btn ghost btn-xs" id="btn-wazuh-manage-indexers">Kelola Indexer</button>
+                </div>
+              </div>
+
+              <div id="wazuh-source-all-note" class="wazuh-source-note">
+                Menarik gabungan seluruh tenant terdaftar (<strong id="wazuh-all-count">6</strong> indexer).
+              </div>
+
+              <div id="wazuh-source-tenants-wrap" class="wazuh-source-panel" hidden>
+                <div class="wazuh-source-subbar">
+                  <span class="field-hint">Klik untuk memilih satu atau lebih tenant:</span>
+                  <div class="settings-inline">
+                    <button type="button" class="btn ghost btn-xs" id="btn-wazuh-tenants-all">Pilih Semua</button>
+                    <button type="button" class="btn ghost btn-xs" id="btn-wazuh-tenants-clear">Reset Pilihan</button>
+                  </div>
+                </div>
+                <div id="wazuh-tenant-chips" class="wazuh-chip-row" role="group" aria-label="Daftar tenant Wazuh"></div>
+              </div>
+
+              <div id="wazuh-source-group-wrap" class="wazuh-source-panel" hidden>
+                <div class="wazuh-source-subbar">
+                  <div id="wazuh-group-chips" class="wazuh-chip-row" role="group" aria-label="Pilih grup tenant Wazuh"></div>
+                  <div class="settings-inline">
+                    <button type="button" class="btn ghost btn-xs" id="btn-wazuh-new-group">+ Buat Grup</button>
+                    <button type="button" class="btn ghost btn-xs" id="btn-wazuh-edit-group" hidden>Edit Grup</button>
+                  </div>
+                </div>
+                <div id="wazuh-group-members-preview" class="wazuh-group-preview"></div>
+
+                <div id="wazuh-inline-group-composer" class="wazuh-group-editor" hidden>
+                  <div class="wazuh-group-editor-head">
+                    <strong id="wazuh-inline-group-title">Buat Grup Tenant</strong>
+                  </div>
+                  <label class="field">
+                    <span class="field-label">Nama Grup</span>
+                    <input type="text" id="wazuh-inline-group-name" placeholder="Mis. Shift Pagi / Cluster A" spellcheck="false" />
+                  </label>
+                  <div class="field">
+                    <span class="field-label">Anggota Tenant</span>
+                    <div id="wazuh-inline-group-member-chips" class="wazuh-chip-row"></div>
+                  </div>
+                  <div class="settings-inline">
+                    <button type="button" class="btn primary btn-xs" id="btn-wazuh-inline-group-save">Simpan Grup</button>
+                    <button type="button" class="btn ghost danger btn-xs" id="btn-wazuh-inline-group-delete" hidden>Hapus Grup</button>
+                    <button type="button" class="btn ghost btn-xs" id="btn-wazuh-inline-group-cancel">Batal</button>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -1086,7 +1325,7 @@
           <div id="wazuh-unconfigured" class="wazuh-notice-card" hidden>
             <div>
               <strong>Wazuh Indexer belum dikonfigurasi</strong>
-              <p>Atur URL, username, password, dan pola indeks Wazuh Indexer di halaman Pengaturan untuk mulai menghitung hit alert.</p>
+              <p>Atur URL, username, dan password Wazuh Indexer di halaman Pengaturan untuk mulai menghitung hit alert.</p>
             </div>
             <button class="btn primary btn-sm" id="btn-wazuh-open-settings" type="button">Buka Pengaturan Wazuh</button>
           </div>
@@ -1094,13 +1333,13 @@
           <div id="wazuh-error" class="wazuh-error-card" role="alert" hidden></div>
 
           <div id="wazuh-empty-state" class="wazuh-empty-card">
-            <p>Pilih rentang waktu &amp; severity lalu klik <strong>Hitung Alert</strong> untuk melihat jumlah hit dari Wazuh.</p>
+            <p>Pilih sumber tenant, rentang waktu &amp; severity lalu klik <strong>Hitung Alert</strong> untuk melihat jumlah hit dari Wazuh.</p>
           </div>
 
           <div id="wazuh-results" class="wazuh-results" hidden>
             <div class="wazuh-hero-card">
               <div class="wazuh-hero-main">
-                <span class="wazuh-hero-eyebrow" id="wazuh-res-severity">Medium (7–11)</span>
+                <h3 class="wazuh-hero-title" id="wazuh-res-severity">Medium (7–11)</h3>
                 <div class="wazuh-hero-number-row">
                   <strong class="wazuh-hero-count" id="wazuh-res-total">0</strong>
                   <span class="wazuh-hero-compact" id="wazuh-res-short">0</span>
@@ -1108,12 +1347,16 @@
                 <p class="wazuh-hero-meta" id="wazuh-res-meta">—</p>
               </div>
               <div class="wazuh-hero-right">
-                <div class="wazuh-meta-pill" id="wazuh-res-index">wazuh-alerts-*</div>
+                <div class="wazuh-meta-pill" id="wazuh-res-scope">Semua Tenant</div>
                 <span class="wazuh-queried-at" id="wazuh-res-queried-at">—</span>
               </div>
             </div>
 
             <div class="wazuh-breakdown-grid">
+              <div class="wazuh-panel">
+                <h3 class="wazuh-panel-title">Hit per Tenant</h3>
+                <div id="wazuh-tenant-breakdown" class="wazuh-dist-list"></div>
+              </div>
               <div class="wazuh-panel">
                 <h3 class="wazuh-panel-title">Distribusi Severity</h3>
                 <div id="wazuh-dist-list" class="wazuh-dist-list"></div>

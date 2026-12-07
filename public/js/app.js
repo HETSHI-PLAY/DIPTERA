@@ -481,6 +481,8 @@
         verifyTls: Boolean(CONFIG.wazuh?.verifyTls),
         passwordSet: Boolean(CONFIG.wazuh?.passwordSet),
         configured: Boolean(CONFIG.wazuh?.configured),
+        tenantIndexers: Array.isArray(CONFIG.wazuh?.tenantIndexers) ? CONFIG.wazuh.tenantIndexers : [],
+        tenantGroups: Array.isArray(CONFIG.wazuh?.tenantGroups) ? CONFIG.wazuh.tenantGroups : [],
       },
       updatedAt: CONFIG.settingsUpdatedAt || null,
       updatedBy: null,
@@ -497,7 +499,14 @@
     statsWorkspace: 'all',
     statsLeaderboardSort: 'alerts',
     statsData: null,
+    settingsTab: 'workspace',
+    settingsDirty: false,
     wazuh: {
+      selectionMode: 'all',
+      selectedTenantIds: [],
+      selectedGroupId: '',
+      inlineGroupEditor: { open: false, editingId: null, name: '', memberIds: [] },
+      settingsGroupEditor: { open: false, editingId: null, name: '', memberIds: [] },
       preset: 'shift',
       from: '',
       to: '',
@@ -1451,6 +1460,12 @@
             verifyTls: Boolean(settingsPayload.wazuh.verifyTls),
             passwordSet: Boolean(settingsPayload.wazuh.passwordSet),
             configured: Boolean(settingsPayload.wazuh.configured),
+            tenantIndexers: Array.isArray(settingsPayload.wazuh.tenantIndexers)
+              ? settingsPayload.wazuh.tenantIndexers
+              : (state.globalSettings.wazuh?.tenantIndexers || []),
+            tenantGroups: Array.isArray(settingsPayload.wazuh.tenantGroups)
+              ? settingsPayload.wazuh.tenantGroups
+              : (state.globalSettings.wazuh?.tenantGroups || []),
           }
         : state.globalSettings.wazuh,
       updatedAt: nextUpdatedAt,
@@ -1499,6 +1514,12 @@
               verifyTls: Boolean(gs.wazuh.verifyTls),
               passwordSet: Boolean(gs.wazuh.passwordSet),
               configured: Boolean(gs.wazuh.configured),
+              tenantIndexers: Array.isArray(gs.wazuh.tenantIndexers)
+                ? gs.wazuh.tenantIndexers
+                : (state.globalSettings.wazuh?.tenantIndexers || []),
+              tenantGroups: Array.isArray(gs.wazuh.tenantGroups)
+                ? gs.wazuh.tenantGroups
+                : (state.globalSettings.wazuh?.tenantGroups || []),
             }
           : state.globalSettings.wazuh,
         updatedAt: gs.updatedAt || null,
@@ -4915,6 +4936,35 @@
 
   /* ---------------- Settings (Per-Workspace) ---------------- */
 
+  function setSettingsDirty(dirty) {
+    state.settingsDirty = Boolean(dirty);
+    const dot = $('#settings-dirty-dot');
+    const label = $('#settings-dirty-status');
+    if (dot) dot.hidden = !state.settingsDirty;
+    if (label) {
+      if (state.settingsDirty) {
+        label.textContent = 'Perubahan belum disimpan ke server';
+      } else if (state.globalSettings.updatedAt) {
+        label.textContent = `Tersinkron (${fmtWib(state.globalSettings.updatedAt)}${state.globalSettings.updatedBy ? ' · ' + state.globalSettings.updatedBy : ''})`;
+      } else {
+        label.textContent = 'Siap disimpan ke server';
+      }
+    }
+  }
+
+  function switchSettingsTab(tab) {
+    const valid = ['workspace', 'tenants', 'wazuh', 'integrations', 'system'];
+    state.settingsTab = valid.includes(tab) ? tab : 'workspace';
+    document.querySelectorAll('.settings-nav-item[data-settings-tab]').forEach((btn) => {
+      const active = btn.dataset.settingsTab === state.settingsTab;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-selected', String(active));
+    });
+    document.querySelectorAll('.settings-panel[data-settings-panel]').forEach((panel) => {
+      panel.hidden = panel.dataset.settingsPanel !== state.settingsTab;
+    });
+  }
+
   function fillSettingsForm(ws = state.settingsWorkspace) {
     state.settingsWorkspace = ws === 'soc' ? 'soc' : 'asoc';
     const w = wsState(state.settingsWorkspace);
@@ -4924,6 +4974,12 @@
     $('#set-ws-asoc').setAttribute('aria-pressed', String(state.settingsWorkspace === 'asoc'));
     $('#set-ws-soc').classList.toggle('active', state.settingsWorkspace === 'soc');
     $('#set-ws-soc').setAttribute('aria-pressed', String(state.settingsWorkspace === 'soc'));
+    document.querySelectorAll('[data-mirror-ws]').forEach((btn) => {
+      const active = btn.dataset.mirrorWs === state.settingsWorkspace;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    if ($('#settings-tenants-ws-badge')) $('#settings-tenants-ws-badge').textContent = meta.code;
     $('#settings-title').textContent = `Pengaturan Workspace ${meta.code} (${meta.subtitle})`;
     const clearBtn = $('#btn-clear-all');
     if (clearBtn) {
@@ -4984,6 +5040,188 @@
       }
     }
     renderTenantsSettingsList(state.settingsWorkspace);
+    renderWazuhTenantIndexersList();
+    renderWazuhSettingsGroupsList();
+    switchSettingsTab(state.settingsTab || 'workspace');
+    setSettingsDirty(false);
+  }
+
+  const WAZUH_DEFAULT_INDEXERS_CLIENT = [
+    { id: 'ikmicirebon', name: 'IKMI Cirebon', pattern: 'wazuh-alerts-*4.x-ikmicirebon-*' },
+    { id: 'instikibali', name: 'INSTIKI Bali', pattern: 'wazuh-alerts-*4.x-instikibali-*' },
+    { id: 'petra', name: 'Petra', pattern: 'wazuh-alerts-*4.x-petra-*' },
+    { id: 'praditauniversity', name: 'Pradita University', pattern: 'wazuh-alerts-*4.x-praditauniversity-*' },
+    { id: 'sgu', name: 'SGU', pattern: 'wazuh-alerts-*4.x-sgu-*' },
+    { id: 'wicida', name: 'WICIDA', pattern: 'wazuh-alerts-*4.x-wicida-*' },
+  ];
+
+  function getWazuhTenantIndexers() {
+    const list = state.globalSettings.wazuh?.tenantIndexers;
+    return Array.isArray(list) ? list : WAZUH_DEFAULT_INDEXERS_CLIENT;
+  }
+
+  function getWazuhTenantGroups() {
+    const list = state.globalSettings.wazuh?.tenantGroups;
+    return Array.isArray(list) ? list : [];
+  }
+
+  function addWazuhIndexerRow(item = { id: '', name: '', pattern: '' }) {
+    const list = $('#wazuh-tenant-indexers-list');
+    if (!list) return;
+    const row = document.createElement('div');
+    row.className = 'wazuh-indexer-row';
+    row.dataset.indexerId = item.id || '';
+    row.innerHTML = `
+      <input type="text" class="wi-name" aria-label="Nama tenant Wazuh" placeholder="Mis. Kampus Baru" value="${esc(item.name || '')}" spellcheck="false" />
+      <input type="text" class="wi-pattern mono" aria-label="Pola indeks Wazuh" placeholder="wazuh-alerts-*4.x-tenant-*" value="${esc(item.pattern || '')}" spellcheck="false" />
+      <button class="tenant-del" type="button" title="Hapus indexer">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M18 6L6 18M6 6l12 12" />
+        </svg>
+        <span class="sr-only">Hapus</span>
+      </button>
+    `;
+    $('.tenant-del', row).addEventListener('click', () => {
+      row.remove();
+      setSettingsDirty(true);
+    });
+    list.appendChild(row);
+  }
+
+  function renderWazuhTenantIndexersList(overrideList = null) {
+    const list = $('#wazuh-tenant-indexers-list');
+    if (!list) return;
+    list.innerHTML = '';
+    const items = Array.isArray(overrideList) ? overrideList : getWazuhTenantIndexers();
+    for (const item of items) {
+      addWazuhIndexerRow(item);
+    }
+  }
+
+  function readWazuhTenantIndexersFromDom() {
+    const rows = Array.from(document.querySelectorAll('#wazuh-tenant-indexers-list .wazuh-indexer-row'));
+    const list = [];
+    for (const row of rows) {
+      const name = $('.wi-name', row)?.value.trim() || '';
+      const pattern = $('.wi-pattern', row)?.value.trim() || '';
+      if (!name && !pattern) continue;
+      const id = row.dataset.indexerId || name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '');
+      list.push({ id, name, pattern });
+    }
+    return list;
+  }
+
+  async function saveWazuhGroupChanges(nextGroups, { syncIndexersFromDom = false } = {}) {
+    const actorName = (state.currentUser && (state.currentUser.displayName || state.currentUser.username))
+      || state.analystName.trim()
+      || 'settings';
+    const wazuhPatch = { tenantGroups: nextGroups };
+    if (syncIndexersFromDom && $('#wazuh-tenant-indexers-list')) {
+      wazuhPatch.tenantIndexers = readWazuhTenantIndexersFromDom();
+    }
+    const resp = await apiFetch('/api/settings', {
+      method: 'POST',
+      body: JSON.stringify({ wazuh: wazuhPatch, updatedBy: actorName }),
+    });
+    if (resp?.settings) {
+      applyServerSettingsPayload(resp.settings);
+    }
+    renderWazuhSettingsGroupsList();
+    syncWazuhControls();
+    return resp;
+  }
+
+  function renderWazuhSettingsGroupEditor() {
+    const ed = state.wazuh.settingsGroupEditor;
+    const box = $('#wazuh-settings-group-editor');
+    if (!box) return;
+    box.hidden = !ed.open;
+    if (!ed.open) return;
+
+    if ($('#wazuh-settings-group-editor-title')) {
+      $('#wazuh-settings-group-editor-title').textContent = ed.editingId ? 'Edit Grup Tenant' : 'Buat Grup Tenant Baru';
+    }
+    if ($('#wazuh-settings-group-name')) {
+      $('#wazuh-settings-group-name').value = ed.name || '';
+    }
+    const chipsEl = $('#wazuh-settings-group-member-chips');
+    if (chipsEl) {
+      const indexers = readWazuhTenantIndexersFromDom();
+      const activeIndexers = indexers.length ? indexers : getWazuhTenantIndexers();
+      const memberSet = new Set(ed.memberIds || []);
+      chipsEl.innerHTML = activeIndexers.map((t) => {
+        const active = memberSet.has(t.id);
+        return `<button type="button" class="wazuh-sev-chip ${active ? 'active' : ''}" data-sg-member="${esc(t.id)}" aria-pressed="${active}">${esc(t.name)}</button>`;
+      }).join('');
+      chipsEl.querySelectorAll('[data-sg-member]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.sgMember;
+          const set = new Set(state.wazuh.settingsGroupEditor.memberIds || []);
+          if (set.has(id)) set.delete(id);
+          else set.add(id);
+          state.wazuh.settingsGroupEditor.memberIds = Array.from(set);
+          state.wazuh.settingsGroupEditor.name = $('#wazuh-settings-group-name')?.value || '';
+          renderWazuhSettingsGroupEditor();
+        });
+      });
+    }
+  }
+
+  function renderWazuhSettingsGroupsList() {
+    const listEl = $('#wazuh-groups-settings-list');
+    if (!listEl) return;
+    renderWazuhSettingsGroupEditor();
+    const groups = getWazuhTenantGroups();
+    const indexersById = new Map(getWazuhTenantIndexers().map((t) => [t.id, t]));
+    if (!groups.length) {
+      listEl.innerHTML = '<p class="field-hint">Belum ada grup tenant. Klik <strong>+ Buat Grup</strong> untuk mengelompokkan beberapa tenant.</p>';
+      return;
+    }
+    listEl.innerHTML = groups.map((g) => {
+      const tags = (g.tenantIds || [])
+        .map((id) => indexersById.get(id)?.name || id)
+        .map((name) => `<span class="wazuh-mini-tag">${esc(name)}</span>`)
+        .join('');
+      return `<div class="wazuh-group-row" data-group-id="${esc(g.id)}">
+        <div class="wazuh-group-row-main">
+          <span class="wazuh-group-row-name">${esc(g.name)}</span>
+          <div class="wazuh-group-row-tags">${tags || '<span class="field-hint">Belum ada anggota</span>'}</div>
+        </div>
+        <div class="settings-inline">
+          <button type="button" class="btn ghost btn-xs" data-sg-edit="${esc(g.id)}">Edit</button>
+          <button type="button" class="btn ghost danger btn-xs" data-sg-del="${esc(g.id)}">Hapus</button>
+        </div>
+      </div>`;
+    }).join('');
+
+    listEl.querySelectorAll('[data-sg-edit]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const g = getWazuhTenantGroups().find((x) => x.id === btn.dataset.sgEdit);
+        if (!g) return;
+        state.wazuh.settingsGroupEditor = {
+          open: true,
+          editingId: g.id,
+          name: g.name,
+          memberIds: [...(g.tenantIds || [])],
+        };
+        renderWazuhSettingsGroupEditor();
+        $('#wazuh-settings-group-name')?.focus();
+      });
+    });
+
+    listEl.querySelectorAll('[data-sg-del]').forEach((btn) => {
+      btn.addEventListener('click', async () => {
+        const id = btn.dataset.sgDel;
+        const next = getWazuhTenantGroups().filter((x) => x.id !== id);
+        try {
+          await saveWazuhGroupChanges(next);
+          if (state.wazuh.selectedGroupId === id) state.wazuh.selectedGroupId = '';
+          toast({ type: 'info', title: 'Grup Wazuh dihapus' });
+        } catch (e) {
+          toast({ type: 'error', title: 'Gagal menghapus grup', body: e.message });
+        }
+      });
+    });
   }
 
   function renderTenantsSettingsList(ws = state.settingsWorkspace) {
@@ -5058,6 +5296,9 @@
     const wazuhUserVal = ($('#set-wazuh-username')?.value || '').trim();
     const wazuhPassVal = $('#set-wazuh-password')?.value || '';
     const wazuhVerifyTlsVal = Boolean($('#set-wazuh-verify-tls')?.checked);
+    const wazuhTenantIndexersVal = $('#wazuh-tenant-indexers-list')
+      ? readWazuhTenantIndexersFromDom()
+      : getWazuhTenantIndexers();
 
     if (!baseUrlVal) {
       toast({ type: 'error', title: 'n8n Base URL wajib diisi', body: 'Masukkan URL dasar n8n yang valid.' });
@@ -5093,6 +5334,7 @@
             indexPattern: wazuhPatternVal,
             username: wazuhUserVal,
             verifyTls: wazuhVerifyTlsVal,
+            tenantIndexers: wazuhTenantIndexersVal,
             ...(wazuhPassVal ? { password: wazuhPassVal } : {}),
           },
           updatedBy: actorName,
@@ -5134,6 +5376,8 @@
         verifyTls: wazuhVerifyTlsVal,
         passwordSet: Boolean(wazuhPassVal || state.globalSettings.wazuh?.passwordSet),
         configured: Boolean(wazuhUrlVal),
+        tenantIndexers: wazuhTenantIndexersVal,
+        tenantGroups: getWazuhTenantGroups(),
       },
       updatedAt: settingsResp?.settings?.updatedAt || state.globalSettings.updatedAt,
       updatedBy: settingsResp?.settings?.updatedBy || state.globalSettings.updatedBy,
@@ -5597,7 +5841,136 @@
     });
   }
 
+  function renderWazuhInlineGroupComposer() {
+    const ed = state.wazuh.inlineGroupEditor;
+    const box = $('#wazuh-inline-group-composer');
+    if (!box) return;
+    box.hidden = !ed.open;
+    if (!ed.open) return;
+
+    if ($('#wazuh-inline-group-title')) {
+      $('#wazuh-inline-group-title').textContent = ed.editingId ? 'Edit Grup Tenant' : 'Buat Grup Tenant Baru';
+    }
+    if ($('#wazuh-inline-group-name')) {
+      $('#wazuh-inline-group-name').value = ed.name || '';
+    }
+    const delBtn = $('#btn-wazuh-inline-group-delete');
+    if (delBtn) delBtn.hidden = !ed.editingId;
+
+    const chipsEl = $('#wazuh-inline-group-member-chips');
+    if (chipsEl) {
+      const indexers = getWazuhTenantIndexers();
+      const memberSet = new Set(ed.memberIds || []);
+      chipsEl.innerHTML = indexers.map((t) => {
+        const active = memberSet.has(t.id);
+        return `<button type="button" class="wazuh-sev-chip ${active ? 'active' : ''}" data-ig-member="${esc(t.id)}" aria-pressed="${active}">${esc(t.name)}</button>`;
+      }).join('');
+      chipsEl.querySelectorAll('[data-ig-member]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.igMember;
+          const set = new Set(state.wazuh.inlineGroupEditor.memberIds || []);
+          if (set.has(id)) set.delete(id);
+          else set.add(id);
+          state.wazuh.inlineGroupEditor.memberIds = Array.from(set);
+          state.wazuh.inlineGroupEditor.name = $('#wazuh-inline-group-name')?.value || '';
+          renderWazuhInlineGroupComposer();
+        });
+      });
+    }
+  }
+
   function syncWazuhControls() {
+    const indexers = getWazuhTenantIndexers();
+    const groups = getWazuhTenantGroups();
+    const validIds = new Set(indexers.map((t) => t.id));
+    state.wazuh.selectedTenantIds = (state.wazuh.selectedTenantIds || []).filter((id) => validIds.has(id));
+    if (!state.wazuh.selectedTenantIds.length && indexers.length) {
+      state.wazuh.selectedTenantIds = indexers.map((t) => t.id);
+    }
+    if (state.wazuh.selectedGroupId && !groups.some((g) => g.id === state.wazuh.selectedGroupId)) {
+      state.wazuh.selectedGroupId = '';
+    }
+    if (!state.wazuh.selectedGroupId && groups.length) {
+      state.wazuh.selectedGroupId = groups[0].id;
+    }
+
+    const selMode = state.wazuh.selectionMode || 'all';
+    document.querySelectorAll('[data-wazuh-sel-mode]').forEach((btn) => {
+      const active = btn.dataset.wazuhSelMode === selMode;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    if ($('#wazuh-all-count')) $('#wazuh-all-count').textContent = String(indexers.length);
+    if ($('#wazuh-source-all-note')) $('#wazuh-source-all-note').hidden = selMode !== 'all';
+    if ($('#wazuh-source-tenants-wrap')) $('#wazuh-source-tenants-wrap').hidden = selMode !== 'tenants';
+    if ($('#wazuh-source-group-wrap')) $('#wazuh-source-group-wrap').hidden = selMode !== 'group';
+
+    // Tenant multi-select chips
+    const tenantChipsEl = $('#wazuh-tenant-chips');
+    if (tenantChipsEl) {
+      const selSet = new Set(state.wazuh.selectedTenantIds || []);
+      tenantChipsEl.innerHTML = indexers.length
+        ? indexers.map((t) => {
+            const active = selSet.has(t.id);
+            return `<button type="button" class="wazuh-sev-chip ${active ? 'active' : ''}" data-wz-tenant="${esc(t.id)}" title="${esc(t.pattern)}" aria-pressed="${active}">${esc(t.name)}</button>`;
+          }).join('')
+        : '<span class="field-hint">Belum ada indexer tenant dikonfigurasi.</span>';
+
+      tenantChipsEl.querySelectorAll('[data-wz-tenant]').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          const id = btn.dataset.wzTenant;
+          const cur = new Set(state.wazuh.selectedTenantIds || []);
+          if (cur.has(id)) {
+            if (cur.size > 1) cur.delete(id);
+          } else {
+            cur.add(id);
+          }
+          state.wazuh.selectedTenantIds = Array.from(cur);
+          syncWazuhControls();
+        });
+      });
+    }
+
+    // Group chips & preview
+    const groupChipsEl = $('#wazuh-group-chips');
+    const editGroupBtn = $('#btn-wazuh-edit-group');
+    const previewEl = $('#wazuh-group-members-preview');
+    if (groupChipsEl) {
+      if (!groups.length) {
+        groupChipsEl.innerHTML = '<span class="field-hint">Belum ada grup — klik <strong>+ Buat Grup</strong> di kanan.</span>';
+        if (editGroupBtn) editGroupBtn.hidden = true;
+        if (previewEl) previewEl.innerHTML = '';
+      } else {
+        groupChipsEl.innerHTML = groups.map((g) => {
+          const active = g.id === state.wazuh.selectedGroupId;
+          const cnt = (g.tenantIds || []).length;
+          return `<button type="button" class="wazuh-sev-chip ${active ? 'active' : ''}" data-wz-group="${esc(g.id)}" aria-pressed="${active}">${esc(g.name)} (${cnt})</button>`;
+        }).join('');
+        groupChipsEl.querySelectorAll('[data-wz-group]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            state.wazuh.selectedGroupId = btn.dataset.wzGroup;
+            syncWazuhControls();
+          });
+        });
+
+        const activeGroup = groups.find((g) => g.id === state.wazuh.selectedGroupId) || null;
+        if (editGroupBtn) editGroupBtn.hidden = !activeGroup;
+        if (previewEl) {
+          if (!activeGroup) {
+            previewEl.innerHTML = '';
+          } else {
+            const byId = new Map(indexers.map((t) => [t.id, t]));
+            const tags = (activeGroup.tenantIds || [])
+              .map((id) => byId.get(id)?.name || id)
+              .map((name) => `<span class="wazuh-mini-tag">${esc(name)}</span>`)
+              .join('');
+            previewEl.innerHTML = `<span>Anggota grup:</span> ${tags || '<span>Kosong</span>'}`;
+          }
+        }
+      }
+    }
+    renderWazuhInlineGroupComposer();
+
     if (!state.wazuh.from || !state.wazuh.to) {
       applyWazuhTimePreset(state.wazuh.preset || 'shift');
     } else {
@@ -5681,8 +6054,29 @@
     if (r.agentFilter) metaParts.push(`Agent: ${r.agentFilter}`);
     if (r.ruleId) metaParts.push(`Rule: ${r.ruleId}`);
     if ($('#wazuh-res-meta')) $('#wazuh-res-meta').textContent = metaParts.join(' · ') || 'Semua waktu';
-    if ($('#wazuh-res-index')) $('#wazuh-res-index').textContent = r.indexPattern || 'wazuh-alerts-*';
+    if ($('#wazuh-res-scope')) $('#wazuh-res-scope').textContent = r.selectionSummary || r.indexPattern || 'Semua Tenant';
     if ($('#wazuh-res-queried-at')) $('#wazuh-res-queried-at').textContent = r.queriedAt ? `Diperbarui ${fmtWib(r.queriedAt)}` : '';
+
+    const tenantEl = $('#wazuh-tenant-breakdown');
+    if (tenantEl) {
+      const list = Array.isArray(r.byTenant) ? r.byTenant : [];
+      if (!list.length) {
+        tenantEl.innerHTML = '<span class="field-hint">Tidak ada breakdown tenant.</span>';
+      } else {
+        const maxT = Math.max(1, ...list.map((x) => Number(x.count) || 0));
+        tenantEl.innerHTML = list.map((item) => {
+          const c = Number(item.count) || 0;
+          const pct = c > 0 ? Math.max(3, Math.round((c / maxT) * 100)) : 0;
+          return `<div class="wazuh-dist-row">
+            <div class="wazuh-dist-head">
+              <span class="wazuh-rank-key" title="${esc(item.pattern || '')}">${esc(item.name || item.id)}</span>
+              <span class="wazuh-rank-val">${esc(item.formattedFull || String(c))} <small class="field-hint">(${esc(item.formattedShort || String(c))})</small></span>
+            </div>
+            <div class="wazuh-dist-bar"><div class="wazuh-dist-fill is-tenant" style="width:${pct}%"></div></div>
+          </div>`;
+        }).join('');
+      }
+    }
 
     const distEl = $('#wazuh-dist-list');
     if (distEl) {
@@ -5735,9 +6129,15 @@
     const payload = {
       from: state.wazuh.from,
       to: state.wazuh.to,
+      selectionMode: state.wazuh.selectionMode || 'all',
       agentFilter: state.wazuh.agentFilter,
       ruleId: state.wazuh.ruleId,
     };
+    if (payload.selectionMode === 'tenants') {
+      payload.tenantIds = state.wazuh.selectedTenantIds || [];
+    } else if (payload.selectionMode === 'group') {
+      payload.groupId = state.wazuh.selectedGroupId || '';
+    }
     if (state.wazuh.severityMode === 'custom') {
       payload.minLevel = state.wazuh.minLevel;
       payload.maxLevel = state.wazuh.maxLevel;
@@ -5946,14 +6346,153 @@
     });
     $('#btn-wazuh-query')?.addEventListener('click', () => fetchWazuhHits());
     $('#btn-wazuh-open-settings')?.addEventListener('click', () => {
+      state.settingsTab = 'wazuh';
       switchView('settings');
       setTimeout(() => $('#set-wazuh-url')?.focus(), 60);
     });
+    $('#btn-wazuh-manage-indexers')?.addEventListener('click', () => {
+      state.settingsTab = 'wazuh';
+      switchView('settings');
+    });
+    $('#btn-settings-open-wazuh')?.addEventListener('click', () => switchView('wazuh'));
+
+    document.querySelectorAll('.settings-nav-item[data-settings-tab]').forEach((btn) => {
+      btn.addEventListener('click', () => switchSettingsTab(btn.dataset.settingsTab));
+    });
+    document.querySelectorAll('[data-mirror-ws]').forEach((btn) => {
+      btn.addEventListener('click', () => fillSettingsForm(btn.dataset.mirrorWs));
+    });
+    $('#view-settings')?.addEventListener('input', () => setSettingsDirty(true));
+    $('#view-settings')?.addEventListener('change', () => setSettingsDirty(true));
+
+    $('#btn-add-wazuh-indexer')?.addEventListener('click', () => {
+      addWazuhIndexerRow({ id: '', name: '', pattern: '' });
+      setSettingsDirty(true);
+    });
+    $('#btn-reset-wazuh-indexers')?.addEventListener('click', () => {
+      renderWazuhTenantIndexersList(WAZUH_DEFAULT_INDEXERS_CLIENT);
+      setSettingsDirty(true);
+      toast({ type: 'info', title: 'Daftar indexer di-reset ke 6 default', body: 'Klik Simpan & Sinkronkan Server untuk menyimpan.' });
+    });
+
+    $('#btn-add-wazuh-group-settings')?.addEventListener('click', () => {
+      state.wazuh.settingsGroupEditor = { open: true, editingId: null, name: '', memberIds: [] };
+      renderWazuhSettingsGroupEditor();
+      $('#wazuh-settings-group-name')?.focus();
+    });
+    $('#btn-wazuh-settings-group-cancel')?.addEventListener('click', () => {
+      state.wazuh.settingsGroupEditor.open = false;
+      renderWazuhSettingsGroupEditor();
+    });
+    $('#btn-wazuh-settings-group-save')?.addEventListener('click', async () => {
+      const name = ($('#wazuh-settings-group-name')?.value || '').trim();
+      const memberIds = state.wazuh.settingsGroupEditor.memberIds || [];
+      if (!name) {
+        toast({ type: 'error', title: 'Nama grup wajib diisi' });
+        return;
+      }
+      if (!memberIds.length) {
+        toast({ type: 'error', title: 'Pilih minimal 1 tenant anggota grup' });
+        return;
+      }
+      const curGroups = getWazuhTenantGroups().map((g) => ({ ...g }));
+      const edId = state.wazuh.settingsGroupEditor.editingId;
+      const next = edId
+        ? curGroups.map((g) => (g.id === edId ? { ...g, name, tenantIds: memberIds } : g))
+        : [...curGroups, { name, tenantIds: memberIds }];
+      try {
+        await saveWazuhGroupChanges(next, { syncIndexersFromDom: true });
+        state.wazuh.settingsGroupEditor.open = false;
+        renderWazuhSettingsGroupEditor();
+        toast({ type: 'success', title: edId ? 'Grup Wazuh diperbarui' : 'Grup Wazuh dibuat' });
+      } catch (e) {
+        toast({ type: 'error', title: 'Gagal menyimpan grup', body: e.message });
+      }
+    });
+
+    document.querySelectorAll('[data-wazuh-sel-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        state.wazuh.selectionMode = btn.dataset.wazuhSelMode || 'all';
+        syncWazuhControls();
+      });
+    });
+    $('#btn-wazuh-tenants-all')?.addEventListener('click', () => {
+      state.wazuh.selectedTenantIds = getWazuhTenantIndexers().map((t) => t.id);
+      syncWazuhControls();
+    });
+    $('#btn-wazuh-tenants-clear')?.addEventListener('click', () => {
+      const first = getWazuhTenantIndexers()[0];
+      state.wazuh.selectedTenantIds = first ? [first.id] : [];
+      syncWazuhControls();
+    });
+
+    $('#btn-wazuh-new-group')?.addEventListener('click', () => {
+      state.wazuh.inlineGroupEditor = { open: true, editingId: null, name: '', memberIds: [] };
+      renderWazuhInlineGroupComposer();
+      $('#wazuh-inline-group-name')?.focus();
+    });
+    $('#btn-wazuh-edit-group')?.addEventListener('click', () => {
+      const g = getWazuhTenantGroups().find((x) => x.id === state.wazuh.selectedGroupId);
+      if (!g) return;
+      state.wazuh.inlineGroupEditor = { open: true, editingId: g.id, name: g.name, memberIds: [...(g.tenantIds || [])] };
+      renderWazuhInlineGroupComposer();
+      $('#wazuh-inline-group-name')?.focus();
+    });
+    $('#btn-wazuh-inline-group-cancel')?.addEventListener('click', () => {
+      state.wazuh.inlineGroupEditor.open = false;
+      renderWazuhInlineGroupComposer();
+    });
+    $('#btn-wazuh-inline-group-save')?.addEventListener('click', async () => {
+      const name = ($('#wazuh-inline-group-name')?.value || '').trim();
+      const memberIds = state.wazuh.inlineGroupEditor.memberIds || [];
+      if (!name) {
+        toast({ type: 'error', title: 'Nama grup wajib diisi' });
+        return;
+      }
+      if (!memberIds.length) {
+        toast({ type: 'error', title: 'Pilih minimal 1 tenant anggota grup' });
+        return;
+      }
+      const curGroups = getWazuhTenantGroups().map((g) => ({ ...g }));
+      const edId = state.wazuh.inlineGroupEditor.editingId;
+      const next = edId
+        ? curGroups.map((g) => (g.id === edId ? { ...g, name, tenantIds: memberIds } : g))
+        : [...curGroups, { name, tenantIds: memberIds }];
+      try {
+        const resp = await saveWazuhGroupChanges(next);
+        const savedGroups = resp?.settings?.wazuh?.tenantGroups || getWazuhTenantGroups();
+        const savedTarget = savedGroups.find((g) => (edId ? g.id === edId : g.name.toLowerCase() === name.toLowerCase()));
+        if (savedTarget) state.wazuh.selectedGroupId = savedTarget.id;
+        state.wazuh.inlineGroupEditor.open = false;
+        syncWazuhControls();
+        toast({ type: 'success', title: edId ? 'Grup diperbarui' : 'Grup dibuat' });
+      } catch (e) {
+        toast({ type: 'error', title: 'Gagal menyimpan grup', body: e.message });
+      }
+    });
+    $('#btn-wazuh-inline-group-delete')?.addEventListener('click', async () => {
+      const edId = state.wazuh.inlineGroupEditor.editingId;
+      if (!edId) return;
+      const next = getWazuhTenantGroups().filter((g) => g.id !== edId);
+      try {
+        await saveWazuhGroupChanges(next);
+        if (state.wazuh.selectedGroupId === edId) state.wazuh.selectedGroupId = '';
+        state.wazuh.inlineGroupEditor.open = false;
+        syncWazuhControls();
+        toast({ type: 'info', title: 'Grup dihapus' });
+      } catch (e) {
+        toast({ type: 'error', title: 'Gagal menghapus grup', body: e.message });
+      }
+    });
+
     $('#btn-wazuh-copy')?.addEventListener('click', async () => {
       const r = state.wazuh.lastResult;
       if (!r) return;
       const rangeStr = `${r.range?.from ? fmtWib(r.range.from) : '-'} s/d ${r.range?.to ? fmtWib(r.range.to) : '-'}`;
-      const text = `Wazuh Alert Hit: ${r.formattedFull} (${r.formattedShort}) | Severity: ${r.severitySummary} | Periode: ${rangeStr}${r.agentFilter ? ' | Agent: ' + r.agentFilter : ''}${r.ruleId ? ' | Rule: ' + r.ruleId : ''}`;
+      const perTenant = Array.isArray(r.byTenant) && r.byTenant.length > 1
+        ? ` | Rincian: ${r.byTenant.map((t) => `${t.name} ${t.formattedFull}`).join(', ')}`
+        : '';
+      const text = `Wazuh Alert Hit (${r.selectionSummary || 'Semua Tenant'}): ${r.formattedFull} (${r.formattedShort}) | Severity: ${r.severitySummary} | Periode: ${rangeStr}${perTenant}${r.agentFilter ? ' | Agent: ' + r.agentFilter : ''}${r.ruleId ? ' | Rule: ' + r.ruleId : ''}`;
       try {
         await navigator.clipboard.writeText(text);
         toast({ type: 'success', title: 'Ringkasan disalin', body: text });

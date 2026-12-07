@@ -1013,6 +1013,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     const effWazuhPass = wOv.password !== undefined ? wOv.password : (wEnv.password || '');
     const effWazuhPattern = wOv.indexPattern !== undefined ? wOv.indexPattern : (wEnv.indexPattern || 'wazuh-alerts-*');
     const effWazuhTls = wOv.verifyTls !== undefined ? Boolean(wOv.verifyTls) : Boolean(wEnv.verifyTls);
+    const effTenantIndexers = wazuhService.normalizeTenantIndexers(wOv.tenantIndexers, { fallbackToDefault: true });
+    const effTenantGroups = wazuhService.normalizeTenantGroups(wOv.tenantGroups, effTenantIndexers);
     return {
       publicUrl: savedSettings.publicUrl !== undefined ? savedSettings.publicUrl : liveEnv.publicUrl,
       approvalRewriteMode: savedSettings.approvalRewriteMode !== undefined
@@ -1032,6 +1034,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         verifyTls: effWazuhTls,
         passwordSet: Boolean(effWazuhPass),
         configured: Boolean(effWazuhUrl),
+        tenantIndexers: effTenantIndexers,
+        tenantGroups: effTenantGroups,
       },
       updatedAt: savedSettings.updatedAt || null,
       updatedBy: savedSettings.updatedBy || null,
@@ -1046,12 +1050,16 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     const liveEnv = parseEnvConfig(env);
     const wOv = savedSettings.wazuh || {};
     const wEnv = liveEnv.wazuh || {};
+    const effTenantIndexers = wazuhService.normalizeTenantIndexers(wOv.tenantIndexers, { fallbackToDefault: true });
+    const effTenantGroups = wazuhService.normalizeTenantGroups(wOv.tenantGroups, effTenantIndexers);
     return {
       indexerUrl: wOv.indexerUrl !== undefined ? wOv.indexerUrl : (wEnv.indexerUrl || ''),
       username: wOv.username !== undefined ? wOv.username : (wEnv.username || ''),
       password: wOv.password !== undefined ? wOv.password : (wEnv.password || ''),
       indexPattern: (wOv.indexPattern !== undefined ? wOv.indexPattern : (wEnv.indexPattern || 'wazuh-alerts-*')) || 'wazuh-alerts-*',
       verifyTls: wOv.verifyTls !== undefined ? Boolean(wOv.verifyTls) : Boolean(wEnv.verifyTls),
+      tenantIndexers: effTenantIndexers,
+      tenantGroups: effTenantGroups,
     };
   }
 
@@ -2413,6 +2421,17 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             next.wazuh.password = '';
           } else if (typeof wSrc.password === 'string' && wSrc.password !== '') {
             next.wazuh.password = wSrc.password;
+          }
+          if (wSrc.resetTenantIndexers === true) {
+            next.wazuh.tenantIndexers = wazuhService.normalizeTenantIndexers(undefined, { fallbackToDefault: true });
+          } else if (wSrc.tenantIndexers !== undefined) {
+            next.wazuh.tenantIndexers = wazuhService.normalizeTenantIndexers(wSrc.tenantIndexers, { fallbackToDefault: false });
+          }
+          const validIndexers = wazuhService.normalizeTenantIndexers(next.wazuh.tenantIndexers, { fallbackToDefault: true });
+          if (wSrc.tenantGroups !== undefined) {
+            next.wazuh.tenantGroups = wazuhService.normalizeTenantGroups(wSrc.tenantGroups, validIndexers);
+          } else if (wSrc.tenantIndexers !== undefined || wSrc.resetTenantIndexers === true) {
+            next.wazuh.tenantGroups = wazuhService.normalizeTenantGroups(next.wazuh.tenantGroups, validIndexers);
           }
         }
 
@@ -5040,6 +5059,8 @@ function configScript(store, env = process.env) {
       verifyTls: cfg.wazuh.verifyTls,
       passwordSet: Boolean(cfg.wazuh.password),
       configured: Boolean(cfg.wazuh.indexerUrl),
+      tenantIndexers: wazuhService.normalizeTenantIndexers(undefined, { fallbackToDefault: true }),
+      tenantGroups: [],
     },
     settingsUpdatedAt: eff?.updatedAt || undefined,
     authEnabled: cfg.authEnabled,
