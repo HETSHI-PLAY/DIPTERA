@@ -16,6 +16,7 @@ const os = require('node:os');
 const crypto = require('node:crypto');
 const numbering = require('./services/numbering.js');
 const extract = require('./services/extract.js');
+const wazuhService = require('./services/wazuh.js');
 const { createQueueWorker } = require('./services/queueWorker.js');
 const db = require('./config/db.js');
 const auth = require('./middleware/auth.js');
@@ -389,6 +390,13 @@ function parseEnvConfig(env = process.env) {
     },
     irisClassificationWebhookPath: String(env.IRIS_CLASSIFICATION_WEBHOOK_PATH || 'diptera-iris-classification').trim().replace(/^\/+|\/+$/g, '') || 'diptera-iris-classification',
     irisClassificationWebhookUrl: String(env.IRIS_CLASSIFICATION_WEBHOOK_URL || '').trim().replace(/\/+$/, ''),
+    wazuh: {
+      indexerUrl: String(env.WAZUH_INDEXER_URL || '').trim().replace(/\/+$/, ''),
+      username: String(env.WAZUH_USERNAME || '').trim(),
+      password: String(env.WAZUH_PASSWORD || ''),
+      indexPattern: String(env.WAZUH_INDEX_PATTERN || 'wazuh-alerts-*').trim() || 'wazuh-alerts-*',
+      verifyTls: parseBoolEnv(env.WAZUH_VERIFY_TLS),
+    },
     workspaces: { asoc, soc },
   };
 }
@@ -940,6 +948,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       approvalRewriteMode: undefined,
       gpuUrls: {},
       irisClassificationWebhookUrl: undefined,
+      wazuh: {},
       workspaces: { asoc: {}, soc: {} },
       updatedAt: null,
       updatedBy: null,
@@ -953,6 +962,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         approvalRewriteMode: typeof parsed.approvalRewriteMode === 'string' ? parsed.approvalRewriteMode : undefined,
         gpuUrls: parsed.gpuUrls && typeof parsed.gpuUrls === 'object' ? { ...parsed.gpuUrls } : {},
         irisClassificationWebhookUrl: typeof parsed.irisClassificationWebhookUrl === 'string' ? parsed.irisClassificationWebhookUrl : undefined,
+        wazuh: parsed.wazuh && typeof parsed.wazuh === 'object' ? { ...parsed.wazuh } : {},
         workspaces: {
           asoc: parsed.workspaces?.asoc && typeof parsed.workspaces.asoc === 'object' ? { ...parsed.workspaces.asoc } : {},
           soc: parsed.workspaces?.soc && typeof parsed.workspaces.soc === 'object' ? { ...parsed.workspaces.soc } : {},
@@ -996,6 +1006,13 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       };
     };
     const gpuOv = savedSettings.gpuUrls || {};
+    const wOv = savedSettings.wazuh || {};
+    const wEnv = liveEnv.wazuh || {};
+    const effWazuhUrl = wOv.indexerUrl !== undefined ? wOv.indexerUrl : (wEnv.indexerUrl || '');
+    const effWazuhUser = wOv.username !== undefined ? wOv.username : (wEnv.username || '');
+    const effWazuhPass = wOv.password !== undefined ? wOv.password : (wEnv.password || '');
+    const effWazuhPattern = wOv.indexPattern !== undefined ? wOv.indexPattern : (wEnv.indexPattern || 'wazuh-alerts-*');
+    const effWazuhTls = wOv.verifyTls !== undefined ? Boolean(wOv.verifyTls) : Boolean(wEnv.verifyTls);
     return {
       publicUrl: savedSettings.publicUrl !== undefined ? savedSettings.publicUrl : liveEnv.publicUrl,
       approvalRewriteMode: savedSettings.approvalRewriteMode !== undefined
@@ -1008,12 +1025,33 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       irisClassificationWebhookUrl: savedSettings.irisClassificationWebhookUrl !== undefined
         ? savedSettings.irisClassificationWebhookUrl
         : liveEnv.irisClassificationWebhookUrl,
+      wazuh: {
+        indexerUrl: effWazuhUrl,
+        username: effWazuhUser,
+        indexPattern: effWazuhPattern || 'wazuh-alerts-*',
+        verifyTls: effWazuhTls,
+        passwordSet: Boolean(effWazuhPass),
+        configured: Boolean(effWazuhUrl),
+      },
       updatedAt: savedSettings.updatedAt || null,
       updatedBy: savedSettings.updatedBy || null,
       workspaces: {
         asoc: buildWs('asoc'),
         soc: buildWs('soc'),
       },
+    };
+  }
+
+  function getWazuhRuntimeConfig() {
+    const liveEnv = parseEnvConfig(env);
+    const wOv = savedSettings.wazuh || {};
+    const wEnv = liveEnv.wazuh || {};
+    return {
+      indexerUrl: wOv.indexerUrl !== undefined ? wOv.indexerUrl : (wEnv.indexerUrl || ''),
+      username: wOv.username !== undefined ? wOv.username : (wEnv.username || ''),
+      password: wOv.password !== undefined ? wOv.password : (wEnv.password || ''),
+      indexPattern: (wOv.indexPattern !== undefined ? wOv.indexPattern : (wEnv.indexPattern || 'wazuh-alerts-*')) || 'wazuh-alerts-*',
+      verifyTls: wOv.verifyTls !== undefined ? Boolean(wOv.verifyTls) : Boolean(wEnv.verifyTls),
     };
   }
 
@@ -2272,6 +2310,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     },
 
     getWorkspaceSettings,
+    getWazuhRuntimeConfig,
 
     updateWorkspaceSettings(payload = {}, actorName = null) {
       return withLock(() => {
@@ -2280,6 +2319,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           approvalRewriteMode: savedSettings.approvalRewriteMode,
           gpuUrls: { ...(savedSettings.gpuUrls || {}) },
           irisClassificationWebhookUrl: savedSettings.irisClassificationWebhookUrl,
+          wazuh: { ...(savedSettings.wazuh || {}) },
           workspaces: {
             asoc: { ...(savedSettings.workspaces?.asoc || {}) },
             soc: { ...(savedSettings.workspaces?.soc || {}) },
@@ -2353,6 +2393,27 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             'Webhook Klasifikasi IRIS URL',
             { allowEmpty: true },
           );
+        }
+        if (payload.wazuh && typeof payload.wazuh === 'object') {
+          const wSrc = payload.wazuh;
+          if (wSrc.indexerUrl !== undefined) {
+            next.wazuh.indexerUrl = validateOptionalHttpUrl(wSrc.indexerUrl, 'Wazuh Indexer URL', { allowEmpty: true });
+          }
+          if (wSrc.username !== undefined) {
+            next.wazuh.username = String(wSrc.username ?? '').trim().slice(0, 200);
+          }
+          if (wSrc.indexPattern !== undefined) {
+            const pat = String(wSrc.indexPattern ?? '').trim() || 'wazuh-alerts-*';
+            next.wazuh.indexPattern = wazuhService.validateWazuhConfig({ indexPattern: pat }, { requireUrl: false }).indexPattern;
+          }
+          if (wSrc.verifyTls !== undefined) {
+            next.wazuh.verifyTls = Boolean(wSrc.verifyTls);
+          }
+          if (wSrc.clearPassword === true) {
+            next.wazuh.password = '';
+          } else if (typeof wSrc.password === 'string' && wSrc.password !== '') {
+            next.wazuh.password = wSrc.password;
+          }
         }
 
         next.updatedAt = new Date().toISOString();
@@ -4972,6 +5033,14 @@ function configScript(store, env = process.env) {
     approvalRewriteMode: eff ? eff.approvalRewriteMode : cfg.approvalRewriteResumeHost,
     gpuUrls: eff?.gpuUrls || cfg.gpuUrls,
     irisClassificationWebhookUrl: eff?.irisClassificationWebhookUrl || undefined,
+    wazuh: eff?.wazuh || {
+      indexerUrl: cfg.wazuh.indexerUrl,
+      username: cfg.wazuh.username,
+      indexPattern: cfg.wazuh.indexPattern,
+      verifyTls: cfg.wazuh.verifyTls,
+      passwordSet: Boolean(cfg.wazuh.password),
+      configured: Boolean(cfg.wazuh.indexerUrl),
+    },
     settingsUpdatedAt: eff?.updatedAt || undefined,
     authEnabled: cfg.authEnabled,
     workspaces: {
@@ -5311,6 +5380,24 @@ function createServer(options = {}) {
             q: urlObj.searchParams.get('q'),
           });
           return sendJson(res, method, 200, data);
+        }
+        if (method === 'POST' && pathname === '/api/wazuh/hits') {
+          const body = await readJsonBody(req);
+          const result = await wazuhService.queryWazuhHits(store.getWazuhRuntimeConfig(), body);
+          return sendJson(res, method, 200, result);
+        }
+        if (method === 'POST' && pathname === '/api/wazuh/test') {
+          const body = await readJsonBody(req);
+          const saved = store.getWazuhRuntimeConfig();
+          const testCfg = {
+            indexerUrl: body.indexerUrl !== undefined ? body.indexerUrl : saved.indexerUrl,
+            username: body.username !== undefined ? body.username : saved.username,
+            password: (typeof body.password === 'string' && body.password !== '') ? body.password : saved.password,
+            indexPattern: body.indexPattern !== undefined ? body.indexPattern : saved.indexPattern,
+            verifyTls: body.verifyTls !== undefined ? body.verifyTls : saved.verifyTls,
+          };
+          const result = await wazuhService.testWazuhConnection(testCfg);
+          return sendJson(res, method, 200, result);
         }
         if (method === 'GET' && pathname === '/api/stats') {
           const usersList = authStore && typeof authStore.listUsers === 'function'

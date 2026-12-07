@@ -160,6 +160,14 @@
               <span>Statistik</span>
             </span>
           </button>
+          <button class="sidebar-item" id="tab-wazuh" type="button">
+            <span class="sidebar-item-main">
+              <svg class="sidebar-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M22 12h-4l-3 9L9 3l-3 9H2" />
+              </svg>
+              <span>Wazuh Hit</span>
+            </span>
+          </button>
         </nav>
       </div>
 
@@ -414,6 +422,46 @@
                   <p>Notifikasi penolakan dari <code>POST /api/rejections</code> muncul sebagai banner dan di filter <strong>Ditolak</strong>.</p>
                 </div>
               </details>
+            </section>
+
+            <section class="integration-block" aria-labelledby="wazuh-integration-title">
+              <h3 class="integration-title" id="wazuh-integration-title">Integrasi Wazuh Indexer (Alert Hit Counter)</h3>
+              <div class="settings-grid">
+                <label class="field">
+                  <span class="field-label">Wazuh Indexer URL</span>
+                  <input type="text" id="set-wazuh-url" placeholder="https://10.20.100.x:9200" spellcheck="false" />
+                  <span class="field-hint">Endpoint OpenSearch/Wazuh Indexer yang diakses backend Diptera.</span>
+                </label>
+
+                <label class="field">
+                  <span class="field-label">Pola Indeks</span>
+                  <input type="text" id="set-wazuh-index-pattern" placeholder="wazuh-alerts-*" spellcheck="false" />
+                  <span class="field-hint">Default: <code>wazuh-alerts-*</code></span>
+                </label>
+
+                <label class="field">
+                  <span class="field-label">Username</span>
+                  <input type="text" id="set-wazuh-username" placeholder="admin" autocomplete="off" spellcheck="false" />
+                </label>
+
+                <label class="field">
+                  <span class="field-label">Password</span>
+                  <input type="password" id="set-wazuh-password" placeholder="Masukkan password Wazuh Indexer" autocomplete="new-password" />
+                  <span class="field-hint" id="set-wazuh-password-hint">Tersimpan di server; tidak pernah dikirim kembali ke browser.</span>
+                </label>
+
+                <label class="toggle field-full">
+                  <input type="checkbox" id="set-wazuh-verify-tls" />
+                  <span class="toggle-text">
+                    <strong>Verifikasi Sertifikat TLS (HTTPS)</strong>
+                    <small>Matikan untuk sertifikat self-signed di jaringan lab internal</small>
+                  </span>
+                </label>
+              </div>
+              <div class="wazuh-settings-test-row">
+                <button class="btn ghost btn-sm" id="btn-test-wazuh" type="button">Tes Koneksi Wazuh</button>
+                <span class="field-hint" id="wazuh-test-status"></span>
+              </div>
             </section>
 
             <div class="settings-actions">
@@ -953,6 +1001,130 @@
               <div id="stats-activity-list" class="stats-activity-list"></div>
               <div id="stats-activity-empty" class="empty stats-activity-empty" hidden>
                 <p>Belum ada aktivitas terbaru.</p>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="view-wazuh" class="wazuh-view" role="tabpanel" aria-labelledby="tab-wazuh" hidden>
+          <div class="wazuh-controls-card">
+            <div class="wazuh-controls-head">
+              <div>
+                <h2 class="wazuh-title">Hitung Alert Wazuh</h2>
+                <p class="wazuh-sub">Agregasi jumlah hit langsung dari Wazuh Indexer berdasarkan rentang waktu WIB dan severity.</p>
+              </div>
+              <div class="wazuh-head-actions">
+                <button class="btn ghost btn-sm" id="btn-wazuh-copy" type="button" disabled>Salin Ringkasan</button>
+                <button class="btn primary btn-sm" id="btn-wazuh-query" type="button">Hitung Alert</button>
+              </div>
+            </div>
+
+            <div class="wazuh-control-group">
+              <div class="wazuh-control-label-row">
+                <span class="field-label">Rentang Waktu (WIB)</span>
+                <div class="stats-seg" role="group" aria-label="Preset rentang waktu Wazuh">
+                  <button type="button" class="stats-seg-btn active" data-wazuh-preset="shift" aria-pressed="true">Shift (17:00 → 17:00)</button>
+                  <button type="button" class="stats-seg-btn" data-wazuh-preset="24h" aria-pressed="false">24 Jam</button>
+                  <button type="button" class="stats-seg-btn" data-wazuh-preset="today" aria-pressed="false">Hari Ini</button>
+                  <button type="button" class="stats-seg-btn" data-wazuh-preset="yesterday" aria-pressed="false">Kemarin</button>
+                  <button type="button" class="stats-seg-btn" data-wazuh-preset="7d" aria-pressed="false">7 Hari</button>
+                </div>
+              </div>
+              <div class="wazuh-time-grid">
+                <label class="field">
+                  <span class="field-label">Dari (WIB)</span>
+                  <input type="datetime-local" id="wazuh-from" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Sampai (WIB)</span>
+                  <input type="datetime-local" id="wazuh-to" />
+                </label>
+              </div>
+            </div>
+
+            <div class="wazuh-control-group">
+              <div class="wazuh-control-label-row">
+                <span class="field-label">Severity (<code>rule.level</code>)</span>
+                <div class="stats-seg" role="group" aria-label="Mode filter severity">
+                  <button type="button" class="stats-seg-btn active" id="btn-wazuh-mode-preset" aria-pressed="true">Preset Severity</button>
+                  <button type="button" class="stats-seg-btn" id="btn-wazuh-mode-custom" aria-pressed="false">Custom Level (0–16)</button>
+                </div>
+              </div>
+
+              <div id="wazuh-severity-presets" class="wazuh-chip-row" role="group" aria-label="Pilih severity alert">
+                <button type="button" class="wazuh-sev-chip" data-sev="low" aria-pressed="false">Low (0–6)</button>
+                <button type="button" class="wazuh-sev-chip active" data-sev="medium" aria-pressed="true">Medium (7–11)</button>
+                <button type="button" class="wazuh-sev-chip" data-sev="high" aria-pressed="false">High (12–14)</button>
+                <button type="button" class="wazuh-sev-chip" data-sev="critical" aria-pressed="false">Critical (15+)</button>
+                <button type="button" class="wazuh-sev-chip wazuh-sev-all" id="btn-wazuh-sev-all" aria-pressed="false">Semua</button>
+              </div>
+
+              <div id="wazuh-severity-custom" class="wazuh-custom-level-grid" hidden>
+                <label class="field">
+                  <span class="field-label">Min Level (0–16)</span>
+                  <input type="number" id="wazuh-min-level" min="0" max="16" step="1" value="7" />
+                </label>
+                <label class="field">
+                  <span class="field-label">Max Level (0–16, opsional)</span>
+                  <input type="number" id="wazuh-max-level" min="0" max="16" step="1" placeholder="Kosongkan untuk tanpa batas atas" />
+                </label>
+              </div>
+            </div>
+
+            <div class="wazuh-optional-grid">
+              <label class="field">
+                <span class="field-label">Filter Agent / Host (Opsional)</span>
+                <input type="text" id="wazuh-agent" placeholder="Mis. sgu, petra, web-01" spellcheck="false" />
+              </label>
+              <label class="field">
+                <span class="field-label">Filter Rule ID (Opsional)</span>
+                <input type="text" id="wazuh-rule-id" placeholder="Mis. 5710" spellcheck="false" />
+              </label>
+            </div>
+          </div>
+
+          <div id="wazuh-unconfigured" class="wazuh-notice-card" hidden>
+            <div>
+              <strong>Wazuh Indexer belum dikonfigurasi</strong>
+              <p>Atur URL, username, password, dan pola indeks Wazuh Indexer di halaman Pengaturan untuk mulai menghitung hit alert.</p>
+            </div>
+            <button class="btn primary btn-sm" id="btn-wazuh-open-settings" type="button">Buka Pengaturan Wazuh</button>
+          </div>
+
+          <div id="wazuh-error" class="wazuh-error-card" role="alert" hidden></div>
+
+          <div id="wazuh-empty-state" class="wazuh-empty-card">
+            <p>Pilih rentang waktu &amp; severity lalu klik <strong>Hitung Alert</strong> untuk melihat jumlah hit dari Wazuh.</p>
+          </div>
+
+          <div id="wazuh-results" class="wazuh-results" hidden>
+            <div class="wazuh-hero-card">
+              <div class="wazuh-hero-main">
+                <span class="wazuh-hero-eyebrow" id="wazuh-res-severity">Medium (7–11)</span>
+                <div class="wazuh-hero-number-row">
+                  <strong class="wazuh-hero-count" id="wazuh-res-total">0</strong>
+                  <span class="wazuh-hero-compact" id="wazuh-res-short">0</span>
+                </div>
+                <p class="wazuh-hero-meta" id="wazuh-res-meta">—</p>
+              </div>
+              <div class="wazuh-hero-right">
+                <div class="wazuh-meta-pill" id="wazuh-res-index">wazuh-alerts-*</div>
+                <span class="wazuh-queried-at" id="wazuh-res-queried-at">—</span>
+              </div>
+            </div>
+
+            <div class="wazuh-breakdown-grid">
+              <div class="wazuh-panel">
+                <h3 class="wazuh-panel-title">Distribusi Severity</h3>
+                <div id="wazuh-dist-list" class="wazuh-dist-list"></div>
+              </div>
+              <div class="wazuh-panel">
+                <h3 class="wazuh-panel-title">Top 5 Agent / Host</h3>
+                <div id="wazuh-top-agents" class="wazuh-rank-list"></div>
+              </div>
+              <div class="wazuh-panel">
+                <h3 class="wazuh-panel-title">Top 5 Rule</h3>
+                <div id="wazuh-top-rules" class="wazuh-rank-list"></div>
               </div>
             </div>
           </div>

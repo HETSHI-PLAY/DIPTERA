@@ -474,6 +474,14 @@
         gtx: CONFIG.gpuUrls?.gtx || 'http://192.168.30.178:11434',
       },
       irisClassificationWebhookUrl: CONFIG.irisClassificationWebhookUrl || '',
+      wazuh: {
+        indexerUrl: CONFIG.wazuh?.indexerUrl || '',
+        username: CONFIG.wazuh?.username || '',
+        indexPattern: CONFIG.wazuh?.indexPattern || 'wazuh-alerts-*',
+        verifyTls: Boolean(CONFIG.wazuh?.verifyTls),
+        passwordSet: Boolean(CONFIG.wazuh?.passwordSet),
+        configured: Boolean(CONFIG.wazuh?.configured),
+      },
       updatedAt: CONFIG.settingsUpdatedAt || null,
       updatedBy: null,
     },
@@ -489,6 +497,20 @@
     statsWorkspace: 'all',
     statsLeaderboardSort: 'alerts',
     statsData: null,
+    wazuh: {
+      preset: 'shift',
+      from: '',
+      to: '',
+      severityMode: 'preset',
+      severities: ['medium'],
+      minLevel: '7',
+      maxLevel: '',
+      agentFilter: '',
+      ruleId: '',
+      loading: false,
+      lastResult: null,
+      lastError: '',
+    },
     approvals: [],
     approvalCounts: {
       pending: 0,
@@ -1421,6 +1443,16 @@
       irisClassificationWebhookUrl: typeof settingsPayload.irisClassificationWebhookUrl === 'string'
         ? settingsPayload.irisClassificationWebhookUrl.trim()
         : (state.globalSettings.irisClassificationWebhookUrl || ''),
+      wazuh: settingsPayload.wazuh && typeof settingsPayload.wazuh === 'object'
+        ? {
+            indexerUrl: String(settingsPayload.wazuh.indexerUrl || '').trim(),
+            username: String(settingsPayload.wazuh.username || '').trim(),
+            indexPattern: String(settingsPayload.wazuh.indexPattern || 'wazuh-alerts-*').trim() || 'wazuh-alerts-*',
+            verifyTls: Boolean(settingsPayload.wazuh.verifyTls),
+            passwordSet: Boolean(settingsPayload.wazuh.passwordSet),
+            configured: Boolean(settingsPayload.wazuh.configured),
+          }
+        : state.globalSettings.wazuh,
       updatedAt: nextUpdatedAt,
       updatedBy: settingsPayload.updatedBy || null,
     };
@@ -1459,6 +1491,16 @@
         irisClassificationWebhookUrl: typeof gs.irisClassificationWebhookUrl === 'string'
           ? gs.irisClassificationWebhookUrl.trim()
           : (state.globalSettings.irisClassificationWebhookUrl || ''),
+        wazuh: gs.wazuh && typeof gs.wazuh === 'object'
+          ? {
+              indexerUrl: String(gs.wazuh.indexerUrl || '').trim(),
+              username: String(gs.wazuh.username || '').trim(),
+              indexPattern: String(gs.wazuh.indexPattern || 'wazuh-alerts-*').trim() || 'wazuh-alerts-*',
+              verifyTls: Boolean(gs.wazuh.verifyTls),
+              passwordSet: Boolean(gs.wazuh.passwordSet),
+              configured: Boolean(gs.wazuh.configured),
+            }
+          : state.globalSettings.wazuh,
         updatedAt: gs.updatedAt || null,
         updatedBy: gs.updatedBy || null,
       };
@@ -4907,6 +4949,18 @@
     if ($('#set-gpu-a30-url')) $('#set-gpu-a30-url').value = state.globalSettings.gpuUrls?.a30 || 'http://10.20.100.10:11434';
     if ($('#set-gpu-gtx-url')) $('#set-gpu-gtx-url').value = state.globalSettings.gpuUrls?.gtx || 'http://192.168.30.178:11434';
     if ($('#set-iris-classification-webhook')) $('#set-iris-classification-webhook').value = state.globalSettings.irisClassificationWebhookUrl || '';
+    const wzCfg = state.globalSettings.wazuh || {};
+    if ($('#set-wazuh-url')) $('#set-wazuh-url').value = wzCfg.indexerUrl || '';
+    if ($('#set-wazuh-index-pattern')) $('#set-wazuh-index-pattern').value = wzCfg.indexPattern || 'wazuh-alerts-*';
+    if ($('#set-wazuh-username')) $('#set-wazuh-username').value = wzCfg.username || '';
+    if ($('#set-wazuh-password')) {
+      $('#set-wazuh-password').value = '';
+      $('#set-wazuh-password').placeholder = wzCfg.passwordSet
+        ? 'Tersimpan — kosongkan jika tidak diubah'
+        : 'Masukkan password Wazuh Indexer';
+    }
+    if ($('#set-wazuh-verify-tls')) $('#set-wazuh-verify-tls').checked = Boolean(wzCfg.verifyTls);
+    if ($('#wazuh-test-status')) $('#wazuh-test-status').textContent = '';
     $('#set-submit-mode').value = w.settings.submitMode;
     $('#set-timeout').value = w.settings.timeoutMin;
     $('#set-auto-number').checked = w.settings.autoNumber !== false;
@@ -4999,6 +5053,11 @@
     const gpuA30UrlVal = ($('#set-gpu-a30-url')?.value || '').trim().replace(/\/+$/, '') || 'http://10.20.100.10:11434';
     const gpuGtxUrlVal = ($('#set-gpu-gtx-url')?.value || '').trim().replace(/\/+$/, '') || 'http://192.168.30.178:11434';
     const irisClassWebhookVal = ($('#set-iris-classification-webhook')?.value || '').trim();
+    const wazuhUrlVal = ($('#set-wazuh-url')?.value || '').trim().replace(/\/+$/, '');
+    const wazuhPatternVal = ($('#set-wazuh-index-pattern')?.value || '').trim() || 'wazuh-alerts-*';
+    const wazuhUserVal = ($('#set-wazuh-username')?.value || '').trim();
+    const wazuhPassVal = $('#set-wazuh-password')?.value || '';
+    const wazuhVerifyTlsVal = Boolean($('#set-wazuh-verify-tls')?.checked);
 
     if (!baseUrlVal) {
       toast({ type: 'error', title: 'n8n Base URL wajib diisi', body: 'Masukkan URL dasar n8n yang valid.' });
@@ -5029,6 +5088,13 @@
           approvalRewriteMode: approvalRewriteModeVal,
           gpuUrls: { a30: gpuA30UrlVal, gtx: gpuGtxUrlVal },
           irisClassificationWebhookUrl: irisClassWebhookVal,
+          wazuh: {
+            indexerUrl: wazuhUrlVal,
+            indexPattern: wazuhPatternVal,
+            username: wazuhUserVal,
+            verifyTls: wazuhVerifyTlsVal,
+            ...(wazuhPassVal ? { password: wazuhPassVal } : {}),
+          },
           updatedBy: actorName,
         }),
       });
@@ -5061,6 +5127,14 @@
       approvalRewriteMode: approvalRewriteModeVal,
       gpuUrls: { a30: gpuA30UrlVal, gtx: gpuGtxUrlVal },
       irisClassificationWebhookUrl: irisClassWebhookVal,
+      wazuh: settingsResp?.settings?.wazuh || {
+        indexerUrl: wazuhUrlVal,
+        username: wazuhUserVal,
+        indexPattern: wazuhPatternVal,
+        verifyTls: wazuhVerifyTlsVal,
+        passwordSet: Boolean(wazuhPassVal || state.globalSettings.wazuh?.passwordSet),
+        configured: Boolean(wazuhUrlVal),
+      },
       updatedAt: settingsResp?.settings?.updatedAt || state.globalSettings.updatedAt,
       updatedBy: settingsResp?.settings?.updatedBy || state.globalSettings.updatedBy,
     };
@@ -5150,6 +5224,7 @@
     if (state.view === 'history') heading.textContent = 'Riwayat';
     else if (state.view === 'approvals') heading.textContent = 'Approval';
     else if (state.view === 'stats') heading.textContent = 'Statistik';
+    else if (state.view === 'wazuh') heading.textContent = 'Wazuh Hit';
     else if (state.view === 'settings') heading.textContent = 'Pengaturan';
     else heading.textContent = (ws === 'asoc' && w.activeMode === 'repeating') ? 'Antrian (Repeating)' : 'Antrian';
   }
@@ -5481,25 +5556,236 @@
     }
   }
 
+  function toWibDatetimeLocal(utcMs) {
+    return new Date(utcMs + 7 * 3600000).toISOString().slice(0, 16);
+  }
+
+  function applyWazuhTimePreset(preset) {
+    const nowMs = Date.now();
+    const wibNow = new Date(nowMs + 7 * 3600000);
+    const y = wibNow.getUTCFullYear();
+    const m = wibNow.getUTCMonth();
+    const d = wibNow.getUTCDate();
+    const today00Utc = Date.UTC(y, m, d, 0, 0, 0) - 7 * 3600000;
+    const today17Utc = Date.UTC(y, m, d, 17, 0, 0) - 7 * 3600000;
+    let fromMs = today17Utc - 24 * 3600000;
+    let toMs = today17Utc;
+
+    if (preset === '24h') {
+      fromMs = nowMs - 24 * 3600000;
+      toMs = nowMs;
+    } else if (preset === 'today') {
+      fromMs = today00Utc;
+      toMs = nowMs;
+    } else if (preset === 'yesterday') {
+      fromMs = today00Utc - 24 * 3600000;
+      toMs = today00Utc;
+    } else if (preset === '7d') {
+      fromMs = nowMs - 7 * 24 * 3600000;
+      toMs = nowMs;
+    }
+
+    state.wazuh.preset = preset;
+    state.wazuh.from = toWibDatetimeLocal(fromMs);
+    state.wazuh.to = toWibDatetimeLocal(toMs);
+    if ($('#wazuh-from')) $('#wazuh-from').value = state.wazuh.from;
+    if ($('#wazuh-to')) $('#wazuh-to').value = state.wazuh.to;
+    document.querySelectorAll('[data-wazuh-preset]').forEach((btn) => {
+      const active = btn.dataset.wazuhPreset === preset;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  function syncWazuhControls() {
+    if (!state.wazuh.from || !state.wazuh.to) {
+      applyWazuhTimePreset(state.wazuh.preset || 'shift');
+    } else {
+      if ($('#wazuh-from')) $('#wazuh-from').value = state.wazuh.from;
+      if ($('#wazuh-to')) $('#wazuh-to').value = state.wazuh.to;
+      document.querySelectorAll('[data-wazuh-preset]').forEach((btn) => {
+        const active = btn.dataset.wazuhPreset === state.wazuh.preset;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-pressed', String(active));
+      });
+    }
+
+    const isCustom = state.wazuh.severityMode === 'custom';
+    $('#btn-wazuh-mode-preset')?.classList.toggle('active', !isCustom);
+    $('#btn-wazuh-mode-preset')?.setAttribute('aria-pressed', String(!isCustom));
+    $('#btn-wazuh-mode-custom')?.classList.toggle('active', isCustom);
+    $('#btn-wazuh-mode-custom')?.setAttribute('aria-pressed', String(isCustom));
+    if ($('#wazuh-severity-presets')) $('#wazuh-severity-presets').hidden = isCustom;
+    if ($('#wazuh-severity-custom')) $('#wazuh-severity-custom').hidden = !isCustom;
+
+    const sevs = state.wazuh.severities || [];
+    const allSelected = ['low', 'medium', 'high', 'critical'].every((k) => sevs.includes(k));
+    document.querySelectorAll('.wazuh-sev-chip[data-sev]').forEach((btn) => {
+      const active = sevs.includes(btn.dataset.sev);
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+    });
+    const allBtn = $('#btn-wazuh-sev-all');
+    if (allBtn) {
+      allBtn.classList.toggle('active', allSelected);
+      allBtn.setAttribute('aria-pressed', String(allSelected));
+    }
+
+    if ($('#wazuh-min-level') && $('#wazuh-min-level').value !== String(state.wazuh.minLevel ?? '')) {
+      $('#wazuh-min-level').value = state.wazuh.minLevel ?? '';
+    }
+    if ($('#wazuh-max-level') && $('#wazuh-max-level').value !== String(state.wazuh.maxLevel ?? '')) {
+      $('#wazuh-max-level').value = state.wazuh.maxLevel ?? '';
+    }
+    if ($('#wazuh-agent')) $('#wazuh-agent').value = state.wazuh.agentFilter || '';
+    if ($('#wazuh-rule-id')) $('#wazuh-rule-id').value = state.wazuh.ruleId || '';
+  }
+
+  function renderWazuhView() {
+    const configured = Boolean(state.globalSettings.wazuh?.configured);
+    const uncfgEl = $('#wazuh-unconfigured');
+    const errEl = $('#wazuh-error');
+    const emptyEl = $('#wazuh-empty-state');
+    const resEl = $('#wazuh-results');
+    const qBtn = $('#btn-wazuh-query');
+    const cBtn = $('#btn-wazuh-copy');
+
+    if (uncfgEl) uncfgEl.hidden = configured;
+    if (qBtn) {
+      qBtn.disabled = state.wazuh.loading;
+      qBtn.textContent = state.wazuh.loading ? 'Menghitung…' : 'Hitung Alert';
+    }
+    if (errEl) {
+      errEl.hidden = !state.wazuh.lastError;
+      errEl.textContent = state.wazuh.lastError || '';
+    }
+
+    const r = state.wazuh.lastResult;
+    if (cBtn) cBtn.disabled = !r;
+    if (!r) {
+      if (resEl) resEl.hidden = true;
+      if (emptyEl) emptyEl.hidden = Boolean(state.wazuh.lastError);
+      return;
+    }
+
+    if (emptyEl) emptyEl.hidden = true;
+    if (resEl) resEl.hidden = false;
+    if ($('#wazuh-res-severity')) $('#wazuh-res-severity').textContent = r.severitySummary || 'Alert Wazuh';
+    if ($('#wazuh-res-total')) $('#wazuh-res-total').textContent = r.formattedFull || String(r.total || 0);
+    if ($('#wazuh-res-short')) $('#wazuh-res-short').textContent = r.formattedShort || String(r.total || 0);
+
+    const metaParts = [];
+    if (r.range?.from || r.range?.to) {
+      metaParts.push(`${r.range.from ? fmtWib(r.range.from) : 'Awal'} → ${r.range.to ? fmtWib(r.range.to) : 'Sekarang'}`);
+    }
+    if (r.agentFilter) metaParts.push(`Agent: ${r.agentFilter}`);
+    if (r.ruleId) metaParts.push(`Rule: ${r.ruleId}`);
+    if ($('#wazuh-res-meta')) $('#wazuh-res-meta').textContent = metaParts.join(' · ') || 'Semua waktu';
+    if ($('#wazuh-res-index')) $('#wazuh-res-index').textContent = r.indexPattern || 'wazuh-alerts-*';
+    if ($('#wazuh-res-queried-at')) $('#wazuh-res-queried-at').textContent = r.queriedAt ? `Diperbarui ${fmtWib(r.queriedAt)}` : '';
+
+    const distEl = $('#wazuh-dist-list');
+    if (distEl) {
+      const bySev = r.bySeverity || {};
+      const rows = [
+        { key: 'critical', label: 'Critical (15+)', count: Number(bySev.critical) || 0 },
+        { key: 'high', label: 'High (12–14)', count: Number(bySev.high) || 0 },
+        { key: 'medium', label: 'Medium (7–11)', count: Number(bySev.medium) || 0 },
+        { key: 'low', label: 'Low (0–6)', count: Number(bySev.low) || 0 },
+      ];
+      const maxVal = Math.max(1, ...rows.map((x) => x.count));
+      const fmtNum = (n) => new Intl.NumberFormat('id-ID').format(n);
+      distEl.innerHTML = rows.map((row) => {
+        const pct = row.count > 0 ? Math.max(3, Math.round((row.count / maxVal) * 100)) : 0;
+        return `<div class="wazuh-dist-row">
+          <div class="wazuh-dist-head">
+            <span class="wazuh-rank-key">${esc(row.label)}</span>
+            <span class="wazuh-rank-val">${esc(fmtNum(row.count))}</span>
+          </div>
+          <div class="wazuh-dist-bar"><div class="wazuh-dist-fill is-${row.key}" style="width:${pct}%"></div></div>
+        </div>`;
+      }).join('');
+    }
+
+    const renderRankList = (el, items, emptyText) => {
+      if (!el) return;
+      if (!Array.isArray(items) || !items.length) {
+        el.innerHTML = `<span class="field-hint">${esc(emptyText)}</span>`;
+        return;
+      }
+      const fmtNum = (n) => new Intl.NumberFormat('id-ID').format(n);
+      el.innerHTML = items.map((item) => `
+        <div class="wazuh-rank-row">
+          <span class="wazuh-rank-key" title="${esc(item.key || '-')}">${esc(item.key || '-')}</span>
+          <span class="wazuh-rank-val">${esc(fmtNum(Number(item.count) || 0))}</span>
+        </div>`).join('');
+    };
+    renderRankList($('#wazuh-top-agents'), r.topAgents, 'Tidak ada breakdown agent.');
+    renderRankList($('#wazuh-top-rules'), r.topRules, 'Tidak ada breakdown rule.');
+  }
+
+  async function fetchWazuhHits() {
+    state.wazuh.from = $('#wazuh-from')?.value || state.wazuh.from;
+    state.wazuh.to = $('#wazuh-to')?.value || state.wazuh.to;
+    state.wazuh.agentFilter = ($('#wazuh-agent')?.value || '').trim();
+    state.wazuh.ruleId = ($('#wazuh-rule-id')?.value || '').trim();
+    state.wazuh.minLevel = $('#wazuh-min-level')?.value ?? '';
+    state.wazuh.maxLevel = $('#wazuh-max-level')?.value ?? '';
+
+    const payload = {
+      from: state.wazuh.from,
+      to: state.wazuh.to,
+      agentFilter: state.wazuh.agentFilter,
+      ruleId: state.wazuh.ruleId,
+    };
+    if (state.wazuh.severityMode === 'custom') {
+      payload.minLevel = state.wazuh.minLevel;
+      payload.maxLevel = state.wazuh.maxLevel;
+    } else {
+      payload.severities = state.wazuh.severities;
+    }
+
+    state.wazuh.loading = true;
+    state.wazuh.lastError = '';
+    renderWazuhView();
+
+    try {
+      const data = await apiFetch('/api/wazuh/hits', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      state.wazuh.lastResult = data;
+      state.wazuh.lastError = '';
+    } catch (e) {
+      state.wazuh.lastError = e.message || 'Gagal mengambil data hit dari Wazuh Indexer';
+    } finally {
+      state.wazuh.loading = false;
+      renderWazuhView();
+    }
+  }
+
   function switchView(view, opts = {}) {
-    const allowed = ['queue', 'history', 'approvals', 'stats', 'settings'];
+    const allowed = ['queue', 'history', 'approvals', 'stats', 'wazuh', 'settings'];
     state.view = allowed.includes(view) ? view : 'queue';
     const isQueue = state.view === 'queue';
     const isHist = state.view === 'history';
     const isAppr = state.view === 'approvals';
     const isStats = state.view === 'stats';
+    const isWazuh = state.view === 'wazuh';
     const isSettings = state.view === 'settings';
 
     $('#view-queue').hidden = !isQueue;
     $('#view-history').hidden = !isHist;
     $('#view-approvals').hidden = !isAppr;
     if ($('#view-stats')) $('#view-stats').hidden = !isStats;
+    if ($('#view-wazuh')) $('#view-wazuh').hidden = !isWazuh;
     $('#view-settings').hidden = !isSettings;
 
     syncSidebarItemState($('#tab-queue'), isQueue);
     syncSidebarItemState($('#tab-history'), isHist);
     syncSidebarItemState($('#tab-approvals'), isAppr);
     syncSidebarItemState($('#tab-stats'), isStats);
+    syncSidebarItemState($('#tab-wazuh'), isWazuh);
     syncSidebarItemState($('#tab-settings'), isSettings);
 
     if (isMobileViewport()) setSidebarOpen(false);
@@ -5520,6 +5806,9 @@
     } else if (isStats) {
       syncStatsControls();
       fetchStats();
+    } else if (isWazuh) {
+      syncWazuhControls();
+      renderWazuhView();
     } else if (isSettings) {
       fillSettingsForm(state.activeWorkspace);
       const epEl = $('#appr-endpoint-url');
@@ -5612,7 +5901,87 @@
     $('#tab-history').addEventListener('click', () => switchView('history'));
     $('#tab-approvals').addEventListener('click', () => switchView('approvals'));
     $('#tab-stats')?.addEventListener('click', () => switchView('stats'));
+    $('#tab-wazuh')?.addEventListener('click', () => switchView('wazuh'));
     $('#tab-settings').addEventListener('click', () => switchView('settings'));
+
+    document.querySelectorAll('[data-wazuh-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        applyWazuhTimePreset(btn.dataset.wazuhPreset || 'shift');
+      });
+    });
+    $('#wazuh-from')?.addEventListener('change', (e) => {
+      state.wazuh.from = e.target.value;
+      state.wazuh.preset = 'custom';
+      syncWazuhControls();
+    });
+    $('#wazuh-to')?.addEventListener('change', (e) => {
+      state.wazuh.to = e.target.value;
+      state.wazuh.preset = 'custom';
+      syncWazuhControls();
+    });
+    $('#btn-wazuh-mode-preset')?.addEventListener('click', () => {
+      state.wazuh.severityMode = 'preset';
+      syncWazuhControls();
+    });
+    $('#btn-wazuh-mode-custom')?.addEventListener('click', () => {
+      state.wazuh.severityMode = 'custom';
+      syncWazuhControls();
+    });
+    document.querySelectorAll('.wazuh-sev-chip[data-sev]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const key = btn.dataset.sev;
+        const cur = new Set(state.wazuh.severities || []);
+        if (cur.has(key)) {
+          if (cur.size > 1) cur.delete(key);
+        } else {
+          cur.add(key);
+        }
+        state.wazuh.severities = Array.from(cur);
+        syncWazuhControls();
+      });
+    });
+    $('#btn-wazuh-sev-all')?.addEventListener('click', () => {
+      state.wazuh.severities = ['low', 'medium', 'high', 'critical'];
+      syncWazuhControls();
+    });
+    $('#btn-wazuh-query')?.addEventListener('click', () => fetchWazuhHits());
+    $('#btn-wazuh-open-settings')?.addEventListener('click', () => {
+      switchView('settings');
+      setTimeout(() => $('#set-wazuh-url')?.focus(), 60);
+    });
+    $('#btn-wazuh-copy')?.addEventListener('click', async () => {
+      const r = state.wazuh.lastResult;
+      if (!r) return;
+      const rangeStr = `${r.range?.from ? fmtWib(r.range.from) : '-'} s/d ${r.range?.to ? fmtWib(r.range.to) : '-'}`;
+      const text = `Wazuh Alert Hit: ${r.formattedFull} (${r.formattedShort}) | Severity: ${r.severitySummary} | Periode: ${rangeStr}${r.agentFilter ? ' | Agent: ' + r.agentFilter : ''}${r.ruleId ? ' | Rule: ' + r.ruleId : ''}`;
+      try {
+        await navigator.clipboard.writeText(text);
+        toast({ type: 'success', title: 'Ringkasan disalin', body: text });
+      } catch {
+        toast({ type: 'info', title: 'Ringkasan Wazuh Hit', body: text });
+      }
+    });
+    $('#btn-test-wazuh')?.addEventListener('click', async () => {
+      const statusEl = $('#wazuh-test-status');
+      if (statusEl) statusEl.textContent = 'Menguji koneksi Wazuh Indexer…';
+      try {
+        const resp = await apiFetch('/api/wazuh/test', {
+          method: 'POST',
+          body: JSON.stringify({
+            indexerUrl: ($('#set-wazuh-url')?.value || '').trim(),
+            indexPattern: ($('#set-wazuh-index-pattern')?.value || '').trim() || 'wazuh-alerts-*',
+            username: ($('#set-wazuh-username')?.value || '').trim(),
+            password: $('#set-wazuh-password')?.value || '',
+            verifyTls: Boolean($('#set-wazuh-verify-tls')?.checked),
+          }),
+        });
+        if (statusEl) statusEl.textContent = `Terhubung (${resp.indexPattern}: ${resp.formattedFull} total alert)`;
+        toast({ type: 'success', title: 'Koneksi Wazuh berhasil', body: `Indeks ${resp.indexPattern} merespons (${resp.formattedFull} total alert).` });
+      } catch (e) {
+        if (statusEl) statusEl.textContent = `Gagal: ${e.message}`;
+        toast({ type: 'error', title: 'Koneksi Wazuh gagal', body: e.message });
+      }
+    });
     $('#nav-users')?.addEventListener('click', () => {
       if (isMobileViewport()) setSidebarOpen(false);
       openUserModal('users');

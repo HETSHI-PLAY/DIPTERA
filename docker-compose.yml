@@ -53,6 +53,11 @@ services:
       ADMIN_DISPLAY_NAME: "${ADMIN_DISPLAY_NAME:-Administrator}"
       SESSION_TTL_HOURS: "${SESSION_TTL_HOURS:-168}"
       COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      WAZUH_INDEXER_URL: "${WAZUH_INDEXER_URL:-}"
+      WAZUH_USERNAME: "${WAZUH_USERNAME:-}"
+      WAZUH_PASSWORD: "${WAZUH_PASSWORD:-}"
+      WAZUH_INDEX_PATTERN: "${WAZUH_INDEX_PATTERN:-wazuh-alerts-*}"
+      WAZUH_VERIFY_TLS: "${WAZUH_VERIFY_TLS:-false}"
       DATA_DIR: "/app/data"
     volumes:
       - ./data:/app/data
