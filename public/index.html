@@ -11,9 +11,9 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261204b" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261204b" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261204b" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261204c" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261204c" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261204c" />
 </head>
 
 <body>
@@ -224,8 +224,34 @@
     <main class="main-canvas">
       <div class="canvas-inner">
         <header class="view-header">
-          <h2 id="view-heading" class="view-title">Antrian</h2>
-          <span class="view-ws-badge" id="view-ws-badge" data-ws="asoc">ASOC · Alpha Reporter</span>
+          <div class="view-header-left">
+            <h2 id="view-heading" class="view-title">Antrian</h2>
+            <span class="view-ws-badge" id="view-ws-badge" data-ws="asoc">ASOC · Alpha Reporter</span>
+            <div class="queue-server-banner" id="queue-server-banner" hidden title="Antrean berjalan di server — aman jika laptop atau browser ditutup.">
+              <span class="pulse-dot" aria-hidden="true"></span>
+              <span id="queue-server-banner-text">Berjalan di server · aman ditutup</span>
+            </div>
+          </div>
+          <div class="view-header-right" id="queue-header-stats-slot">
+            <div class="kpi-strip" id="stats" aria-label="Ringkasan status antrian">
+              <div class="stat kpi-item" data-stat="done">
+                <b class="kpi-value">0</b>
+                <span class="kpi-label">Selesai</span>
+              </div>
+              <div class="stat kpi-item" data-stat="running">
+                <b class="kpi-value">0</b>
+                <span class="kpi-label">Proses</span>
+              </div>
+              <div class="stat kpi-item" data-stat="pending">
+                <b class="kpi-value">0</b>
+                <span class="kpi-label">Antre</span>
+              </div>
+              <div class="stat kpi-item kpi-item-error" data-stat="error" hidden>
+                <b class="kpi-value">0</b>
+                <span class="kpi-label">Gagal</span>
+              </div>
+            </div>
+          </div>
         </header>
 
         <!-- Live Rejection Alert Banner (Pengganti Telegram - Inform Rejection, tampil lintas tab) -->
@@ -656,95 +682,101 @@
 
         <!-- VIEW 1: Antrian Form -->
         <div id="view-queue" role="tabpanel" aria-labelledby="tab-queue">
-          <div class="kpi-grid" id="stats" aria-label="Ringkasan status antrian">
-            <div class="stat kpi-card" data-stat="done">
-              <b class="kpi-value">0</b>
-              <span class="kpi-label">Selesai</span>
-            </div>
-            <div class="stat kpi-card" data-stat="running">
-              <b class="kpi-value">0</b>
-              <span class="kpi-label">Proses</span>
-            </div>
-            <div class="stat kpi-card" data-stat="pending">
-              <b class="kpi-value">0</b>
-              <span class="kpi-label">Antre</span>
-            </div>
-            <div class="stat kpi-card kpi-card-error" data-stat="error" hidden>
-              <b class="kpi-value">0</b>
-              <span class="kpi-label">Gagal</span>
-            </div>
-          </div>
-
           <div class="toolbar">
-            <div class="mode-switch" id="asoc-mode-switch" role="group" aria-label="Mode operasi pengiriman ASOC">
-              <button class="mode-btn active" id="mode-reporting" type="button" data-mode="reporting" aria-pressed="true">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-                  <path d="M14 2v6h6M8 13h8M8 17h5" />
-                </svg>
-                <span>Reporting</span>
-              </button>
-              <button class="mode-btn" id="mode-repeating" type="button" data-mode="repeating" aria-pressed="false">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M17 2l4 4-4 4" />
-                  <path d="M3 11V9a4 4 0 0 1 4-4h14" />
-                  <path d="M7 22l-4-4 4-4" />
-                  <path d="M21 13v2a4 4 0 0 1-4 4H3" />
-                </svg>
-                <span>Repeating</span>
-              </button>
-            </div>
-
-            <div class="gpu-route-group" role="group" aria-label="Pilih target GPU AI">
-              <div class="mode-switch gpu-switch" id="gpu-route-switch">
-                <button class="mode-btn gpu-btn active" id="gpu-a30" type="button" data-gpu="a30" aria-pressed="true" title="A30 (10.20.100.10) — Qwen3.5-9B + Qwen3.8-27B + Gemma-4-12B">
-                  <span>A30</span>
+            <div class="toolbar-group toolbar-group-routing">
+              <div class="mode-switch" id="asoc-mode-switch" role="group" aria-label="Mode operasi pengiriman ASOC">
+                <button class="mode-btn active" id="mode-reporting" type="button" data-mode="reporting" aria-pressed="true">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                    <path d="M14 2v6h6M8 13h8M8 17h5" />
+                  </svg>
+                  <span>Reporting</span>
                 </button>
-                <button class="mode-btn gpu-btn" id="gpu-gtx" type="button" data-gpu="gtx" aria-pressed="false" title="GTX (192.168.30.178) — RedSage-8B + Foundation-Sec-8B + Qwen3.5-9B">
-                  <span>GTX</span>
+                <button class="mode-btn" id="mode-repeating" type="button" data-mode="repeating" aria-pressed="false">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M17 2l4 4-4 4" />
+                    <path d="M3 11V9a4 4 0 0 1 4-4h14" />
+                    <path d="M7 22l-4-4 4-4" />
+                    <path d="M21 13v2a4 4 0 0 1-4 4H3" />
+                  </svg>
+                  <span>Repeating</span>
                 </button>
               </div>
-              <span class="chip route-pill" id="queue-route-pill" title="Kombinasi Template Workspace dan GPU aktif">Template ASOC → A30</span>
+
+              <div class="gpu-route-group" role="group" aria-label="Pilih target GPU AI">
+                <div class="mode-switch gpu-switch" id="gpu-route-switch">
+                  <button class="mode-btn gpu-btn active" id="gpu-a30" type="button" data-gpu="a30" aria-pressed="true" title="A30 (10.20.100.10) — Qwen3.5-9B + Qwen3.8-27B + Gemma-4-12B">
+                    <span>A30</span>
+                  </button>
+                  <button class="mode-btn gpu-btn" id="gpu-gtx" type="button" data-gpu="gtx" aria-pressed="false" title="GTX (192.168.30.178) — RedSage-8B + Foundation-Sec-8B + Qwen3.5-9B">
+                    <span>GTX</span>
+                  </button>
+                </div>
+                <span class="route-caption" id="queue-route-pill" title="Kombinasi Template Workspace dan GPU aktif">Template ASOC → A30</span>
+              </div>
             </div>
 
-            <button class="btn accent" id="btn-submit-all" type="button" title="Kirim semua form siap (Ctrl+Enter di luar kartu)">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M4.5 12.5 10 18 19.5 6.5" />
-              </svg>
-              <span id="btn-submit-all-label">Kirim Semua</span>
-            </button>
+            <div class="toolbar-group toolbar-group-actions">
+              <button class="btn accent" id="btn-submit-all" type="button" title="Kirim semua form siap (Ctrl+Enter di luar kartu)">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M4.5 12.5 10 18 19.5 6.5" />
+                </svg>
+                <span id="btn-submit-all-label">Kirim Semua</span>
+              </button>
 
-            <button class="btn ghost" id="btn-add" type="button">
-              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
-                <path d="M12 5v14M5 12h14" />
-              </svg>
-              <span>Tambah Form</span>
-            </button>
+              <button class="btn ghost" id="btn-add" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+                  <path d="M12 5v14M5 12h14" />
+                </svg>
+                <span>Tambah Form</span>
+              </button>
 
-            <button class="btn danger" id="btn-cancel" type="button" hidden>Batalkan</button>
-            <button class="btn ghost" id="btn-toggle-all" type="button">Tutup semua</button>
-            <button class="btn ghost" id="btn-clear-done" type="button" hidden>Hapus selesai</button>
-            <span class="spacer"></span>
-            <button class="btn danger btn-sm" id="btn-queue-purge" type="button" title="Hentikan paksa &amp; hapus semua proses/case di antrean (3-step konfirmasi)">Purge</button>
-          </div>
+              <button class="btn ghost" id="btn-toggle-all" type="button">Tutup semua</button>
 
-          <div class="queue-server-banner" id="queue-server-banner" hidden>
-            <span class="pulse-dot" aria-hidden="true"></span>
-            <span id="queue-server-banner-text">Antrean berjalan di server — aman jika laptop atau browser ditutup.</span>
+              <div class="overflow-menu-wrap" id="queue-more-wrap">
+                <button class="btn ghost icon-btn overflow-trigger" id="btn-queue-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="queue-more-popover" aria-label="Aksi antrian lainnya" title="Aksi lainnya">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="1.5" />
+                    <circle cx="19" cy="12" r="1.5" />
+                    <circle cx="5" cy="12" r="1.5" />
+                  </svg>
+                  <span class="overflow-active-dot" id="queue-more-dot" hidden aria-hidden="true"></span>
+                </button>
+                <div class="overflow-popover" id="queue-more-popover" role="menu" hidden>
+                  <button class="overflow-item" id="btn-clear-done" type="button" role="menuitem" hidden>Hapus selesai</button>
+                  <hr class="overflow-divider" id="queue-more-divider" hidden />
+                  <button class="overflow-item danger" id="btn-cancel" type="button" role="menuitem" hidden>
+                    <span>Batalkan proses</span>
+                    <span class="overflow-hint">Stop</span>
+                  </button>
+                  <button class="overflow-item danger" id="btn-queue-purge" type="button" role="menuitem" title="Hentikan paksa &amp; hapus semua proses/case di antrean (3-step konfirmasi)">
+                    <span>Purge antrian…</span>
+                    <span class="overflow-hint">3-step</span>
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- Live Shared Reference Bar (Acuan Nomor Bersama Lintas Analis per Workspace) -->
           <section class="shared-bar" id="shared-bar" aria-label="Acuan nomor terakhir bersama">
-            <div class="shared-group">
-              <span class="shared-ws-pill" id="shared-ws-badge">ASOC</span>
-              <span class="shared-label" id="shared-case-label">Last IRIS Case</span>
+            <div class="shared-group shared-case-group">
+              <span class="shared-ws-pill" id="shared-ws-badge" hidden>ASOC</span>
+              <span class="shared-label" id="shared-case-label" title="Last IRIS Case">IRIS</span>
               <strong class="shared-case-pill" id="shared-last-case">—</strong>
             </div>
             <div class="shared-divider" aria-hidden="true"></div>
             <div class="shared-group shared-tickets-wrap">
-              <span class="shared-label">Last Tiket Tenant</span>
+              <span class="shared-label sr-only">Last Tiket Tenant</span>
               <div class="shared-tickets" id="shared-tickets"></div>
+              <button class="shared-expand-btn" id="btn-toggle-shared-tickets" type="button" aria-expanded="false" hidden>
+                <span id="shared-tickets-count-label">0 tenant</span>
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="m6 9 6 6 6-6" />
+                </svg>
+              </button>
             </div>
+            <div class="shared-divider shared-divider-right" aria-hidden="true"></div>
             <div class="shared-meta">
               <span class="sync-pill" id="shared-sync-status">Memuat…</span>
               <button class="btn ghost btn-xs icon-btn" id="btn-refresh-shared" type="button" title="Segarkan acuan dari server">
@@ -795,44 +827,80 @@
 
         <!-- VIEW 2: Riwayat Bersama (Terpisah ASOC & SOC) -->
         <section id="view-history" class="history-view" role="tabpanel" aria-labelledby="tab-history" hidden>
-          <div class="history-toolbar">
-            <div class="hist-ws-switch" role="group" aria-label="Pilih riwayat workspace">
-              <button class="ws-tab-btn active" id="hist-ws-asoc" type="button" data-hist-ws="asoc" data-ws="asoc" aria-pressed="true">
-                Riwayat ASOC <span class="tab-count" id="hist-count-asoc">0</span>
-              </button>
-              <button class="ws-tab-btn" id="hist-ws-soc" type="button" data-hist-ws="soc" data-ws="soc" aria-pressed="false">
-                Riwayat SOC <span class="tab-count" id="hist-count-soc">0</span>
-              </button>
+          <div class="history-header-bar">
+            <div class="history-header-left">
+              <div class="mode-switch hist-ws-switch" role="group" aria-label="Pilih riwayat workspace">
+                <button class="mode-btn ws-tab-btn active" id="hist-ws-asoc" type="button" data-hist-ws="asoc" data-ws="asoc" aria-pressed="true">
+                  <span>ASOC</span>
+                  <span class="tab-count" id="hist-count-asoc">0</span>
+                </button>
+                <button class="mode-btn ws-tab-btn" id="hist-ws-soc" type="button" data-hist-ws="soc" data-ws="soc" aria-pressed="false">
+                  <span>SOC</span>
+                  <span class="tab-count" id="hist-count-soc">0</span>
+                </button>
+              </div>
+              <span class="hist-summary-meta" id="hist-summary-pill" hidden>0 case</span>
             </div>
 
+            <div class="history-header-actions">
+              <button class="btn ghost btn-sm" id="btn-hist-refresh" type="button">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 12a9 9 0 1 1-2.64-6.36" />
+                  <path d="M21 3v6h-6" />
+                </svg>
+                <span>Segarkan</span>
+              </button>
+
+              <div class="overflow-menu-wrap" id="hist-more-wrap">
+                <button class="btn ghost btn-sm icon-btn overflow-trigger" id="btn-hist-more" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="hist-more-popover" aria-label="Opsi riwayat" title="Opsi riwayat">
+                  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="12" cy="12" r="1.5" />
+                    <circle cx="19" cy="12" r="1.5" />
+                    <circle cx="5" cy="12" r="1.5" />
+                  </svg>
+                </button>
+                <div class="overflow-popover" id="hist-more-popover" role="menu" hidden>
+                  <button class="overflow-item danger" id="btn-hist-clear" type="button" role="menuitem">Kosongkan Riwayat</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="history-filter-bar" role="search" aria-label="Filter riwayat">
             <div class="search-box">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <circle cx="11" cy="11" r="7" />
                 <path d="M20 20l-3.5-3.5" />
               </svg>
-              <input type="search" id="hist-search" placeholder="Cari Case / Tiket" aria-label="Cari di Riwayat" />
+              <input type="search" id="hist-search" placeholder="Cari case, tiket, atau tenant…" aria-label="Cari di Riwayat" />
+              <kbd class="search-kbd" id="hist-search-kbd" aria-hidden="true">/</kbd>
             </div>
+
             <select id="hist-filter-tenant" aria-label="Filter tenant">
               <option value="">Semua Tenant</option>
             </select>
+
             <select id="hist-filter-mode" aria-label="Filter mode">
               <option value="">Semua Mode</option>
               <option value="reporting">Reporting</option>
               <option value="repeating">Repeating</option>
             </select>
-            <button class="btn ghost btn-sm hist-today-btn" id="hist-btn-today" type="button" aria-pressed="false" title="Tampilkan case yang dibuat hari ini (WIB)">Hari Ini</button>
-            <select id="hist-filter-date" aria-label="Filter rentang waktu">
-              <option value="all">Semua Waktu</option>
-              <option value="today">Hari Ini (WIB)</option>
-              <option value="7d">7 Hari Terakhir</option>
-              <option value="30d">30 Hari Terakhir</option>
-            </select>
+
+            <div class="filter-time-group" role="group" aria-label="Filter waktu">
+              <button class="filter-time-btn hist-today-btn" id="hist-btn-today" type="button" aria-pressed="false" title="Tampilkan case yang dibuat hari ini (WIB)">Hari Ini</button>
+              <select class="filter-time-select" id="hist-filter-date" aria-label="Filter rentang waktu">
+                <option value="all">Semua Waktu</option>
+                <option value="today">Hari Ini (WIB)</option>
+                <option value="7d">7 Hari Terakhir</option>
+                <option value="30d">30 Hari Terakhir</option>
+              </select>
+            </div>
+
             <select id="hist-filter-creator" aria-label="Filter pembuat">
               <option value="">Semua Pembuat</option>
             </select>
-            <span class="hist-summary-pill" id="hist-summary-pill" hidden>0 case</span>
-            <button class="btn ghost btn-sm" id="btn-hist-refresh" type="button">Segarkan</button>
-            <button class="btn danger btn-sm" id="btn-hist-clear" type="button">Kosongkan Riwayat</button>
+
+            <button class="btn ghost btn-sm hist-reset-btn" id="btn-hist-reset-filters" type="button" hidden>Reset</button>
           </div>
 
           <div class="history-table-wrap">
@@ -1551,11 +1619,11 @@
 
   <div id="toasts" class="toasts" aria-live="polite"></div>
 
-  <script src="/config.js?v=20261204b"></script>
-  <script src="/js/numbering.js?v=20261204b"></script>
-  <script src="/js/extract.js?v=20261204b"></script>
-  <script src="/js/markdown.js?v=20261204b"></script>
-  <script src="/js/app.js?v=20261204b"></script>
+  <script src="/config.js?v=20261204c"></script>
+  <script src="/js/numbering.js?v=20261204c"></script>
+  <script src="/js/extract.js?v=20261204c"></script>
+  <script src="/js/markdown.js?v=20261204c"></script>
+  <script src="/js/app.js?v=20261204c"></script>
 </body>
 
 </html>

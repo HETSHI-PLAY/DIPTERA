@@ -1682,11 +1682,17 @@
     const w = wsState(ws);
     const meta = WORKSPACE_META[ws];
     const caseEl = $('#shared-last-case');
+    const caseLabelEl = $('#shared-case-label');
     const ticketsEl = $('#shared-tickets');
     const syncEl = $('#shared-sync-status');
+    const toggleBtn = $('#btn-toggle-shared-tickets');
+    const toggleLabel = $('#shared-tickets-count-label');
 
-    $('#shared-ws-badge').textContent = meta.code;
-    $('#shared-case-label').textContent = ws === 'asoc' ? 'Last IRIS Case' : 'Last Case ID';
+    if ($('#shared-ws-badge')) $('#shared-ws-badge').textContent = meta.code;
+    if (caseLabelEl) {
+      caseLabelEl.textContent = ws === 'asoc' ? 'IRIS' : 'Case';
+      caseLabelEl.title = ws === 'asoc' ? 'Last IRIS Case' : 'Last Case ID';
+    }
 
     const lastCase = w.counters.lastIrisCaseId;
     if (lastCase) {
@@ -1707,12 +1713,23 @@
       ? chips.join('')
       : '<span class="ticket-ref-empty">Belum ada nomor tiket tercatat di server</span>';
 
+    if (toggleBtn && toggleLabel) {
+      toggleBtn.hidden = chips.length === 0;
+      toggleBtn.dataset.count = String(chips.length);
+      const isExpanded = ticketsEl.classList.contains('is-expanded');
+      toggleBtn.setAttribute('aria-expanded', String(isExpanded));
+      toggleLabel.textContent = isExpanded ? 'Ringkas' : `${chips.length} tenant`;
+    }
+
     if (state.serverOnline) {
       syncEl.className = 'sync-pill';
-      syncEl.textContent = w.counters.updatedAt ? 'Tersinkron · ' + fmtWib(w.counters.updatedAt) : 'Tersinkron';
+      const wibTime = w.counters.updatedAt ? fmtWib(w.counters.updatedAt) : '';
+      syncEl.textContent = wibTime || 'Tersinkron';
+      syncEl.title = wibTime ? `Tersinkron · ${wibTime} WIB` : 'Tersinkron dengan server';
     } else {
       syncEl.className = 'sync-pill offline';
-      syncEl.textContent = 'Offline (lokal)';
+      syncEl.textContent = 'Offline';
+      syncEl.title = 'Offline (mode lokal)';
     }
   }
 
@@ -1726,6 +1743,19 @@
     }
     const selDate = $('#hist-filter-date');
     if (selDate && selDate.value !== preset) selDate.value = preset;
+  }
+
+  function syncHistoryFilterResetBtn() {
+    const q = ($('#hist-search')?.value || '').trim();
+    const isFiltered = (state.historyDatePreset || 'all') !== 'all'
+      || Boolean(state.historyCreatorFilter)
+      || Boolean(q)
+      || Boolean($('#hist-filter-tenant')?.value)
+      || Boolean($('#hist-filter-mode')?.value);
+    const resetBtn = $('#btn-hist-reset-filters');
+    if (resetBtn) resetBtn.hidden = !isFiltered;
+    const kbd = $('#hist-search-kbd');
+    if (kbd) kbd.hidden = Boolean(q);
   }
 
   function populateHistoryCreatorFilter() {
@@ -1744,12 +1774,13 @@
     if (!pill) return;
     const s = state.historySummary || { totalCases: 0, totalAlerts: 0 };
     const isFiltered = state.historyDatePreset !== 'all' || Boolean(state.historyCreatorFilter) || Boolean(($('#hist-search')?.value || '').trim()) || Boolean($('#hist-filter-tenant')?.value) || Boolean($('#hist-filter-mode')?.value);
+    syncHistoryFilterResetBtn();
     if (!isFiltered && s.totalCases === 0) {
       pill.hidden = true;
       return;
     }
     pill.hidden = false;
-    pill.textContent = `${s.totalCases} case · ${s.totalAlerts} alert`;
+    pill.textContent = `${Number(s.totalCases || 0).toLocaleString('id-ID')} case · ${Number(s.totalAlerts || 0).toLocaleString('id-ID')} alert`;
   }
 
   async function fetchHistory() {
@@ -2994,7 +3025,8 @@
           (sum, w) => sum + (wsState(w).serverJobs || []).filter((j) => j.status === 'queued' || j.status === 'running').length,
           0,
         );
-        bannerText.textContent = `${activeCount} case berjalan/antre di server — aman jika laptop atau browser ditutup.`;
+        bannerText.textContent = `${activeCount} berjalan di server · aman ditutup`;
+        banner.title = `${activeCount} case berjalan/antre di server — aman jika laptop atau browser ditutup.`;
       }
     }
     if (!wrap) return;
@@ -5460,10 +5492,13 @@
     const w = wsState(ws);
     const heading = $('#view-heading');
     const wsBadge = $('#view-ws-badge');
+    const statsSlot = $('#queue-header-stats-slot');
     if (wsBadge) {
       wsBadge.textContent = WORKSPACE_META[ws].code;
       wsBadge.className = 'view-ws-badge ' + (ws === 'soc' ? 'ws-badge-soc' : 'ws-badge-asoc');
+      wsBadge.hidden = state.view === 'history';
     }
+    if (statsSlot) statsSlot.hidden = state.view !== 'queue';
     if (!heading) return;
     if (state.view === 'history') heading.textContent = 'Riwayat';
     else if (state.view === 'approvals') heading.textContent = 'Approval';
@@ -6189,6 +6224,7 @@
     syncSidebarItemState($('#tab-settings'), isSettings);
 
     if (isMobileViewport()) setSidebarOpen(false);
+    closeAllOverflowMenus();
     updateViewHeading();
     renderRejectionBanner();
 
@@ -6241,11 +6277,22 @@
       const b = $(`#stats .stat[data-stat="${k}"] b`);
       if (b) b.textContent = String(v);
     }
+    const runningStat = $('#stats .stat[data-stat="running"]');
+    if (runningStat) runningStat.classList.toggle('is-active', counts.running > 0);
     const errCard = $('#stats .stat[data-stat="error"]');
     if (errCard) errCard.hidden = counts.error === 0;
     $('#tab-queue-count').textContent = String(w.cards.length + sJobs.length);
     $('#empty-state').hidden = (w.cards.length + sJobs.length) > 0;
     updateWorkspaceBadges();
+  }
+
+  function closeAllOverflowMenus() {
+    document.querySelectorAll('.overflow-popover').forEach((pop) => {
+      pop.hidden = true;
+    });
+    document.querySelectorAll('.overflow-trigger').forEach((btn) => {
+      btn.setAttribute('aria-expanded', 'false');
+    });
   }
 
   function updateToolbar() {
@@ -6259,7 +6306,8 @@
     $('#btn-submit-all-label').textContent = (ws === 'asoc' && w.activeMode === 'repeating')
       ? `Jalankan Repeat (${eligible.length})`
       : `Kirim Semua (${eligible.length})`;
-    $('#btn-cancel').hidden = !(w.submitAllRunning || anyBusy || anyServerBusy);
+    const hasRunning = w.submitAllRunning || anyBusy || anyServerBusy;
+    $('#btn-cancel').hidden = !hasRunning;
     const anyExpanded = w.cards.some((c) => !c.collapsed);
     $('#btn-toggle-all').textContent = anyExpanded ? 'Tutup semua' : 'Buka semua';
     const doneCount = w.cards.filter((c) => c.status === 'done').length;
@@ -6268,6 +6316,10 @@
       clearDoneBtn.hidden = doneCount === 0;
       clearDoneBtn.textContent = `Hapus selesai (${doneCount})`;
     }
+    const queueDivider = $('#queue-more-divider');
+    if (queueDivider) queueDivider.hidden = doneCount === 0;
+    const queueDot = $('#queue-more-dot');
+    if (queueDot) queueDot.hidden = !hasRunning;
   }
 
   function toast(opts) {
@@ -6540,6 +6592,15 @@
     });
 
     $('#btn-refresh-shared').addEventListener('click', () => fetchSharedState(false));
+    $('#btn-toggle-shared-tickets')?.addEventListener('click', () => {
+      const ticketsEl = $('#shared-tickets');
+      const btn = $('#btn-toggle-shared-tickets');
+      const lbl = $('#shared-tickets-count-label');
+      if (!ticketsEl || !btn) return;
+      const expanded = ticketsEl.classList.toggle('is-expanded');
+      btn.setAttribute('aria-expanded', String(expanded));
+      if (lbl) lbl.textContent = expanded ? 'Ringkas' : `${btn.dataset.count || 0} tenant`;
+    });
 
     $('#btn-settings')?.addEventListener('click', () => switchView('settings'));
     $('#set-ws-asoc').addEventListener('click', () => fillSettingsForm('asoc'));
@@ -6685,23 +6746,43 @@
 
     let searchTimer = null;
     $('#hist-search').addEventListener('input', () => {
+      syncHistoryFilterResetBtn();
       clearTimeout(searchTimer);
       searchTimer = setTimeout(fetchHistory, 200);
     });
-    $('#hist-filter-tenant').addEventListener('change', fetchHistory);
-    $('#hist-filter-mode').addEventListener('change', fetchHistory);
+    $('#hist-filter-tenant').addEventListener('change', () => {
+      syncHistoryFilterResetBtn();
+      fetchHistory();
+    });
+    $('#hist-filter-mode').addEventListener('change', () => {
+      syncHistoryFilterResetBtn();
+      fetchHistory();
+    });
     $('#hist-btn-today')?.addEventListener('click', () => {
       state.historyDatePreset = state.historyDatePreset === 'today' ? 'all' : 'today';
       syncHistoryDateControls();
+      syncHistoryFilterResetBtn();
       fetchHistory();
     });
     $('#hist-filter-date')?.addEventListener('change', (e) => {
       state.historyDatePreset = e.target.value || 'all';
       syncHistoryDateControls();
+      syncHistoryFilterResetBtn();
       fetchHistory();
     });
     $('#hist-filter-creator')?.addEventListener('change', (e) => {
       state.historyCreatorFilter = e.target.value || '';
+      syncHistoryFilterResetBtn();
+      fetchHistory();
+    });
+    $('#btn-hist-reset-filters')?.addEventListener('click', () => {
+      if ($('#hist-search')) $('#hist-search').value = '';
+      if ($('#hist-filter-tenant')) $('#hist-filter-tenant').value = '';
+      if ($('#hist-filter-mode')) $('#hist-filter-mode').value = '';
+      state.historyDatePreset = 'all';
+      state.historyCreatorFilter = '';
+      syncHistoryDateControls();
+      syncHistoryFilterResetBtn();
       fetchHistory();
     });
 
@@ -6771,6 +6852,32 @@
         });
       } catch (e) {
         toast({ type: 'error', title: 'Gagal mengosongkan riwayat', body: e.message });
+      }
+    });
+
+    const wireOverflowMenu = (triggerSel, popoverSel) => {
+      const trigger = $(triggerSel);
+      const popover = $(popoverSel);
+      if (!trigger || !popover) return;
+      trigger.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const willOpen = Boolean(popover.hidden);
+        closeAllOverflowMenus();
+        popover.hidden = !willOpen;
+        trigger.setAttribute('aria-expanded', String(willOpen));
+      });
+      popover.addEventListener('click', (e) => {
+        const item = e.target?.closest?.('.overflow-item');
+        if (!item) return;
+        if (item.dataset.armed === '1') return;
+        closeAllOverflowMenus();
+      });
+    };
+    wireOverflowMenu('#btn-queue-more', '#queue-more-popover');
+    wireOverflowMenu('#btn-hist-more', '#hist-more-popover');
+    document.addEventListener('click', (e) => {
+      if (!e.target?.closest?.('.overflow-menu-wrap')) {
+        closeAllOverflowMenus();
       }
     });
 
@@ -7021,7 +7128,11 @@
       const anyModalOpen = userModalOpen || purgeModalOpen;
 
       if (e.key === 'Escape') {
-        if ($('#appr-filter-popover') && !$('#appr-filter-popover').hidden) {
+        const openOverflow = document.querySelector('.overflow-popover:not([hidden])');
+        if (openOverflow) {
+          e.preventDefault();
+          closeAllOverflowMenus();
+        } else if ($('#appr-filter-popover') && !$('#appr-filter-popover').hidden) {
           e.preventDefault();
           $('#appr-filter-popover').hidden = true;
           $('#btn-appr-filter-menu')?.setAttribute('aria-expanded', 'false');
