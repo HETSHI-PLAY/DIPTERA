@@ -48,4 +48,15 @@ func TestIRISClientLiveAndSandbox(t *testing.T) {
 	if !sawAuth || !sawCreate || !sawSummary {
 		t.Fatalf("expected Bearer auth + create + summary calls, got auth=%v create=%v sum=%v", sawAuth, sawCreate, sawSummary)
 	}
+
+	// 3. Per-context WithDryRun skips network even on live client & missing API key fails cleanly
+	dryCtx := WithDryRun(context.Background(), true)
+	noKeyLive := NewClient(srv.URL, "", false)
+	simID, err := noKeyLive.CreateCase(dryCtx, CreateCaseInput{CaseName: "Dry"})
+	if err != nil || !strings.HasPrefix(simID, "90000") {
+		t.Fatalf("expected dry context to simulate case, got %q err=%v", simID, err)
+	}
+	if _, err := noKeyLive.CreateCase(context.Background(), CreateCaseInput{CaseName: "LiveWithoutKey"}); err == nil {
+		t.Fatalf("expected error when calling live IRIS without API key")
+	}
 }

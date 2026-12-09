@@ -190,6 +190,7 @@ export function App() {
               <QueueView
                 workspace={workspace}
                 isAdmin={isAdmin}
+                sandboxMode={metaQ.data?.sandboxMode ?? healthQ.data?.sandboxMode ?? true}
                 onInspectRun={setInspectRunId}
                 onInspectIP={setInspectIP}
                 onToast={pushToast}

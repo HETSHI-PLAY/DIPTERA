@@ -22,6 +22,7 @@ type Config struct {
 	PGSSL           bool
 	MasterKey       string
 	SandboxMode     bool
+	SandboxEnvSet   bool
 	A30OllamaURL    string
 	GTXOllamaURL    string
 	IPIntelURL      string
@@ -58,6 +59,7 @@ func Load() Config {
 		PGSSL:             envBool("PGSSL", false),
 		MasterKey:         strings.TrimSpace(os.Getenv("DIPTERA_MASTER_KEY")),
 		SandboxMode:       envBool("SANDBOX_MODE", true),
+		SandboxEnvSet:     hasEnv("SANDBOX_MODE"),
 		A30OllamaURL:      strings.TrimRight(envStr("A30_OLLAMA_URL", "http://10.20.100.10:11434"), "/"),
 		GTXOllamaURL:      strings.TrimRight(envStr("GTX_OLLAMA_URL", "http://192.168.30.178:11434"), "/"),
 		IPIntelURL:        strings.TrimRight(envStr("IP_INTEL_URL", "http://10.20.100.117:8899"), "/"),
@@ -148,4 +150,9 @@ func envBool(key string, fallback bool) bool {
 	default:
 		return fallback
 	}
+}
+
+func hasEnv(key string) bool {
+	v, ok := os.LookupEnv(key)
+	return ok && strings.TrimSpace(v) != ""
 }

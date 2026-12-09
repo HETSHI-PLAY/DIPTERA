@@ -29,6 +29,7 @@ type EnqueueJobInput struct {
 	Values         map[string]any `json:"values"`
 	RepeatOptions  map[string]any `json:"repeatOptions"`
 	AutoNumber     *bool          `json:"autoNumber"`
+	IsDryRun       *bool          `json:"isDryRun"`
 	ForceDuplicate bool           `json:"forceDuplicate"`
 	StageOverride  map[string]any `json:"stageModels"`
 }
@@ -38,6 +39,7 @@ type EnqueueBatchInput struct {
 	Workspace  string            `json:"workspace"`
 	GPUHostID  string            `json:"gpuProfile"`
 	AutoNumber *bool             `json:"autoNumber"`
+	IsDryRun   *bool             `json:"isDryRun"`
 	Jobs       []EnqueueJobInput `json:"jobs"`
 }
 
@@ -49,6 +51,7 @@ type EnqueueItemOutcome struct {
 	RunID              string     `json:"runId,omitempty"`
 	TicketNumber       string     `json:"ticketNumber,omitempty"`
 	GPUHostID          string     `json:"gpuHostId,omitempty"`
+	IsDryRun           bool       `json:"isDryRun"`
 	Reason             string     `json:"reason,omitempty"`
 	Error              string     `json:"error,omitempty"`
 	DuplicateRunID     string     `json:"duplicateRunId,omitempty"`
@@ -219,6 +222,16 @@ func EnqueueBatch(ctx context.Context, pool *pgxpool.Pool, batch EnqueueBatchInp
 			repJSON = string(rb)
 		}
 
+		isDry := sandboxMode
+		if !sandboxMode {
+			if batch.IsDryRun != nil {
+				isDry = *batch.IsDryRun
+			}
+			if job.IsDryRun != nil {
+				isDry = *job.IsDryRun
+			}
+		}
+
 		const qInsert = `
 			INSERT INTO pipeline_runs (
 				id, workspace, mode, tenant, ticket_number, iris_case_id,
@@ -229,7 +242,7 @@ func EnqueueBatch(ctx context.Context, pool *pgxpool.Pool, batch EnqueueBatchInp
 		if _, err := pool.Exec(ctx, qInsert,
 			runID, ws, mode, tenant, nullIfEmptyStr(ticket), nullIfEmptyStr(caseID),
 			fingerprint, gpu, string(stageSnap), repJSON,
-			rawAlert, sandboxMode, nullIfEmptyStr(actorID), nullIfEmptyStr(actorName),
+			rawAlert, isDry, nullIfEmptyStr(actorID), nullIfEmptyStr(actorName),
 		); err != nil {
 			res.FailedCount++
 			res.Items = append(res.Items, EnqueueItemOutcome{
@@ -269,6 +282,7 @@ func EnqueueBatch(ctx context.Context, pool *pgxpool.Pool, batch EnqueueBatchInp
 			RunID:        runID,
 			TicketNumber: ticket,
 			GPUHostID:    gpu,
+			IsDryRun:     isDry,
 		})
 	}
 	return res, nil

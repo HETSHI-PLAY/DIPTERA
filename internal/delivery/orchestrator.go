@@ -90,6 +90,7 @@ type wsProfile struct {
 type Orchestrator struct {
 	pool      *pgxpool.Pool
 	cfg       config.Config
+	sandboxFn func() bool
 	iris      *iris.Client
 	gotenberg *GotenbergClient
 	oauth     *GoogleOAuthManager
@@ -98,6 +99,23 @@ type Orchestrator struct {
 	telegram  *TelegramClient
 	secrets   *secrets.Store
 	sseHub    *sse.Hub
+}
+
+// SetSandboxResolver wires a dynamic global sandbox lookup.
+func (o *Orchestrator) SetSandboxResolver(fn func() bool) {
+	if o != nil {
+		o.sandboxFn = fn
+	}
+}
+
+func (o *Orchestrator) isSandbox() bool {
+	if o != nil && o.sandboxFn != nil {
+		return o.sandboxFn()
+	}
+	if o != nil {
+		return o.cfg.SandboxMode
+	}
+	return true
 }
 
 // NewOrchestrator constructs a delivery Orchestrator wired to all connectors.
@@ -162,7 +180,7 @@ func (o *Orchestrator) DeliverRunChannels(ctx context.Context, runID string) ([]
 	channels := o.orderedChannels(ctx)
 	existing := o.loadExistingStates(ctx, runID)
 
-	sandbox := o.cfg.SandboxMode || snap.IsDryRun
+	sandbox := o.isSandbox() || snap.IsDryRun
 	var cachedPDF []byte
 	results := make([]ChannelResult, 0, len(channels))
 	anyFailed := false
@@ -219,7 +237,7 @@ func (o *Orchestrator) RetryChannel(ctx context.Context, runID, channel string) 
 		return ChannelResult{}, err
 	}
 	wsp := o.loadWorkspaceProfile(ctx, snap.Workspace)
-	sandbox := o.cfg.SandboxMode || snap.IsDryRun
+	sandbox := o.isSandbox() || snap.IsDryRun
 	var cachedPDF []byte
 	res := o.executeChannel(ctx, snap, wsp, channel, sandbox, &cachedPDF)
 
@@ -273,7 +291,7 @@ func (o *Orchestrator) NotifyTelegramEvent(ctx context.Context, text string, san
 		return
 	}
 	botTok, chatID := o.loadTelegramConfig(ctx)
-	_, _, _ = o.telegram.SendMessage(ctx, botTok, chatID, text, sandboxMode || o.cfg.SandboxMode)
+	_, _, _ = o.telegram.SendMessage(ctx, botTok, chatID, text, sandboxMode || o.isSandbox())
 }
 
 func (o *Orchestrator) executeChannel(
@@ -291,15 +309,21 @@ func (o *Orchestrator) executeChannel(
 	var status, ref, errMsg string
 	skipReason := ""
 
+	irisCtx := iris.WithDryRun(ctx, sandbox)
+
 	switch channel {
 	case "iris_closed":
 		if !isASOC || snap.IRISCaseID == "" {
 			skipReason = "Bukan workspace ASOC atau IRIS Case ID kosong"
 		} else {
-			if err := o.iris.CloseCase(ctx, snap.IRISCaseID, 1); err != nil {
+			statusID := 3
+			if strings.EqualFold(strings.TrimSpace(snap.Classification), "False Positive") {
+				statusID = 1
+			}
+			if err := o.iris.CloseCase(irisCtx, snap.IRISCaseID, statusID); err != nil {
 				status, errMsg = "failed", err.Error()
 			} else {
-				_ = o.iris.LogTimeline(ctx, snap.IRISCaseID, "Diptera Approved & Closed", snap.CaseName)
+				_ = o.iris.LogTimeline(irisCtx, snap.IRISCaseID, "Diptera Approved & Closed", snap.CaseName)
 				if sandbox {
 					status, ref = "sandbox_simulated", "sandbox:iris_closed:"+snap.IRISCaseID
 				} else {
@@ -336,6 +360,19 @@ func (o *Orchestrator) executeChannel(
 			} else {
 				smtpCfg := o.loadSMTPConfig(ctx)
 				recipients := smtpCfg.RecipientsByTenant[strings.ToLower(snap.Tenant)]
+				if len(recipients) == 0 && !sandbox && o.iris != nil {
+					custID := findTenantMeta(wsp.Tenants, snap.Tenant).IrisCustomerID
+					if custID == 0 && snap.IRISCaseID != "" {
+						if det, dErr := o.iris.GetCaseDetails(irisCtx, snap.IRISCaseID); dErr == nil {
+							custID = det.CustomerID
+						}
+					}
+					if custID > 0 {
+						if irisContacts, cErr := o.iris.GetCustomerContacts(irisCtx, custID); cErr == nil && len(irisContacts) > 0 {
+							recipients = irisContacts
+						}
+					}
+				}
 				if len(recipients) == 0 && sandbox {
 					recipients = []string{fmt.Sprintf("soc-%s@sandbox.diptera.local", nonEmptyDelivery(snap.Tenant, "tenant"))}
 				}
@@ -345,10 +382,16 @@ func (o *Orchestrator) executeChannel(
 				eRef, sim, err := SendReportEmail(ctx, smtpCfg, recipients, snap.CaseName, emailHTML, pdfName, pdfBytes, sandbox)
 				if err != nil {
 					status, errMsg = "failed", err.Error()
+					if !sandbox && snap.IRISCaseID != "" && o.iris != nil {
+						_ = o.iris.LogTimeline(irisCtx, snap.IRISCaseID, "Customer notification email failed to send", err.Error())
+					}
 				} else if sim {
 					status, ref = "sandbox_simulated", eRef
 				} else {
 					status, ref = "sent", eRef
+					if snap.IRISCaseID != "" && o.iris != nil {
+						_ = o.iris.LogTimeline(irisCtx, snap.IRISCaseID, "Customer notification email sent", "Sent to "+strings.Join(recipients, ", "))
+					}
 				}
 			}
 		}

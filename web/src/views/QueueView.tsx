@@ -38,6 +38,7 @@ import { EmptyState, SectionCard, SeverityBadge, StatusPill } from '../component
 interface QueueViewProps {
   workspace: 'asoc' | 'soc';
   isAdmin: boolean;
+  sandboxMode: boolean;
   onInspectRun: (runId: string) => void;
   onInspectIP: (ip: string) => void;
   onToast: (tone: 'success' | 'error' | 'info', text: string) => void;
@@ -58,13 +59,16 @@ function stepProgressPct(run: PipelineRunSummary): number {
   return Math.min(95, Math.round(((idx + 1) / STEP_ORDER.length) * 100));
 }
 
-export function QueueView({ workspace, isAdmin, onInspectRun, onInspectIP, onToast }: QueueViewProps) {
+export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onInspectIP, onToast }: QueueViewProps) {
   const qc = useQueryClient();
 
   const [selectedGPU, setSelectedGPU] = useState('a30');
   const [selectedPresetId, setSelectedPresetId] = useState('a30-prod-3ai');
   const [showAIConfig, setShowAIConfig] = useState(false);
   const [stageModels, setStageModels] = useState<Record<'stage1' | 'stage2' | 'stage3', StageOverrideConfig>>(DEFAULT_STAGE_MODELS);
+  const [dryRunOverride, setDryRunOverride] = useState(false);
+  const [forceLiveAi, setForceLiveAi] = useState(false);
+  const effectiveDryRun = sandboxMode || dryRunOverride;
 
   const [drafts, setDrafts] = useState<IntakeDraftCard[]>([]);
   const [draftsLoaded, setDraftsLoaded] = useState(false);
@@ -186,6 +190,7 @@ export function QueueView({ workspace, isAdmin, onInspectRun, onInspectIP, onToa
         workspace,
         gpuProfile: selectedGPU,
         autoNumber: true,
+        isDryRun: effectiveDryRun,
         jobs: cards.map((c) => ({
           id: c.id,
           workspace: c.workspace || workspace,
@@ -196,9 +201,13 @@ export function QueueView({ workspace, isAdmin, onInspectRun, onInspectIP, onToa
           irisCaseId: c.irisCaseId,
           rawAlert: c.rawAlert,
           autoNumber: c.autoNumber,
+          isDryRun: effectiveDryRun,
           forceDuplicate: Boolean(c.forceDuplicate),
           repeatOptions: c.repeatOptions,
-          stageModels,
+          stageModels: {
+            ...stageModels,
+            forceLiveAi: effectiveDryRun && forceLiveAi,
+          },
         })),
       }),
     onSuccess: (res) => {
@@ -430,10 +439,18 @@ export function QueueView({ workspace, isAdmin, onInspectRun, onInspectIP, onToa
               type="button"
               disabled={readyDraftsCount === 0 || enqueueMut.isPending}
               onClick={() => enqueueMut.mutate(drafts)}
-              className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-[var(--primary-bg)] hover:bg-[var(--primary-hover)] text-[var(--primary-ink)] text-xs font-semibold disabled:opacity-50"
+              className={`inline-flex items-center gap-1.5 px-4 py-1.5 rounded-lg text-xs font-semibold disabled:opacity-50 ${
+                effectiveDryRun
+                  ? 'bg-[var(--amber)] text-white hover:opacity-90'
+                  : 'bg-[var(--primary-bg)] hover:bg-[var(--primary-hover)] text-[var(--primary-ink)]'
+              }`}
             >
               <Send className="w-3.5 h-3.5" />
-              {enqueueMut.isPending ? 'Mengirim...' : `Kirim Semua (${readyDraftsCount} Siap)`}
+              {enqueueMut.isPending
+                ? 'Mengirim...'
+                : effectiveDryRun
+                  ? `Jalankan Dry Run (${readyDraftsCount} Siap)`
+                  : `Kirim Aktual (${readyDraftsCount} Siap)`}
             </button>
           </div>
         }
@@ -511,6 +528,61 @@ export function QueueView({ workspace, isAdmin, onInspectRun, onInspectIP, onToa
               </span>
             </div>
           </div>
+        </div>
+
+        {/* Execution Mode Bar: Live Actual vs Per-Run Dry Run */}
+        <div className="mt-3 pt-3 border-t border-[var(--line)] flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-xs font-semibold text-[var(--text-2)]">Mode Eksekusi:</span>
+            <div className="inline-flex p-0.5 rounded-lg bg-[var(--control)] border border-[var(--line)] text-xs">
+              <button
+                type="button"
+                disabled={sandboxMode}
+                onClick={() => {
+                  setDryRunOverride(false);
+                  setForceLiveAi(false);
+                }}
+                className={`px-3 py-1 rounded-md font-semibold transition-colors disabled:opacity-45 ${
+                  !effectiveDryRun
+                    ? 'bg-[var(--green-bg)] text-[var(--green)] border border-[var(--green-line)]'
+                    : 'text-[var(--muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                Run Aktual (Live)
+              </button>
+              <button
+                type="button"
+                onClick={() => setDryRunOverride(true)}
+                className={`px-3 py-1 rounded-md font-semibold transition-colors ${
+                  effectiveDryRun
+                    ? 'bg-[var(--amber-bg)] text-[var(--amber)] border border-[var(--amber-line)]'
+                    : 'text-[var(--muted)] hover:text-[var(--text)]'
+                }`}
+              >
+                Dry Run (Testing)
+              </button>
+            </div>
+            {sandboxMode && (
+              <span className="text-[11px] text-[var(--amber)] font-medium">
+                Sandbox Global aktif di Pengaturan — semua job disimulasikan.
+              </span>
+            )}
+          </div>
+
+          {effectiveDryRun ? (
+            <label className="inline-flex items-center gap-2 text-xs text-[var(--text-2)] cursor-pointer">
+              <input
+                type="checkbox"
+                checked={forceLiveAi}
+                onChange={(e) => setForceLiveAi(e.target.checked)}
+              />
+              <span>Test Live AI (Ollama) saat Dry Run</span>
+            </label>
+          ) : (
+            <span className="text-[11px] text-[var(--green)] font-medium">
+              Menembak langsung DFIR-IRIS, Ollama, Google Drive/Sheets &amp; SMTP (per-channel sesuai workspace/repeating).
+            </span>
+          )}
         </div>
 
         {/* Collapsible 3-Stage AI Experiment Drawer */}

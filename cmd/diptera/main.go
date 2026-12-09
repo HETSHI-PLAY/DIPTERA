@@ -60,13 +60,32 @@ func main() {
 	consoleRing := console.NewRingBuffer(500, sseHub)
 	secretStore := secrets.NewStore(pool, cipher)
 	studioSvc := studio.NewService(pool)
+	runtimeState := config.NewRuntimeState(cfg.SandboxMode)
+
 	gpuSched := ai.NewGPUScheduler()
-	ollamaClient := ai.NewOllamaClient(180 * time.Second)
+	ollamaClient := ai.NewOllamaClient(300 * time.Second)
 	enricher := enrich.NewEnricher(cfg.IPIntelURL, cfg.SandboxMode)
+	enricher.SetSandboxResolver(runtimeState.IsSandbox)
+	enricher.SetAbuseKeyResolver(func(c context.Context) string {
+		if k, ok, err := secretStore.Get(c, "abuseipdb_api_key"); err == nil && ok {
+			return k
+		}
+		return os.Getenv("ABUSEIPDB_API_KEY")
+	})
+
 	irisClient := iris.NewClient(cfg.IRISBaseURL, os.Getenv("IRIS_API_KEY"), cfg.SandboxMode)
+	irisClient.SetSandboxResolver(runtimeState.IsSandbox)
+	irisClient.SetAPIKeyResolver(func(c context.Context) string {
+		if k, ok, err := secretStore.Get(c, "iris_api_key"); err == nil && ok {
+			return k
+		}
+		return os.Getenv("IRIS_API_KEY")
+	})
 
 	googleOAuth := delivery.NewGoogleOAuthManager(secretStore)
 	healthChecker := health.NewChecker(pool, cfg, ollamaClient, googleOAuth)
+	healthChecker.SetSandboxResolver(runtimeState.IsSandbox)
+	healthChecker.SetIRISClient(irisClient)
 	pruner := retention.NewPruner(pool, auditRec, consoleRing)
 
 	delivOrch := delivery.NewOrchestrator(
@@ -81,12 +100,16 @@ func main() {
 		secretStore,
 		sseHub,
 	)
+	delivOrch.SetSandboxResolver(runtimeState.IsSandbox)
 
 	worker := pipeline.NewWorker(pool, cfg, gpuSched, ollamaClient, enricher, irisClient, sseHub)
+	worker.SetSandboxResolver(runtimeState.IsSandbox)
 	worker.SetDeliveryTrigger(delivOrch)
 
 	approvalSvc := approval.NewService(pool, cfg, irisClient, delivOrch, gpuSched, ollamaClient, auditRec, sseHub)
+	approvalSvc.SetSandboxResolver(runtimeState.IsSandbox)
 	deadlineSched := approval.NewDeadlineScheduler(pool, cfg, irisClient, delivOrch, auditRec, sseHub)
+	deadlineSched.SetSandboxResolver(runtimeState.IsSandbox)
 
 	if pool != nil {
 		defer pool.Close()
@@ -96,18 +119,20 @@ func main() {
 		if err := db.SeedDefaults(ctx, pool, cfg); err != nil {
 			log.Fatalf("seed defaults: %v", err)
 		}
+		runtimeState.SyncFromDB(ctx, pool, cfg.SandboxEnvSet)
 		if err := authStore.EnsureBootstrapAdmin(ctx, cfg); err != nil {
 			log.Fatalf("bootstrap admin: %v", err)
 		}
 		worker.Start(ctx)
 		deadlineSched.Start(ctx)
 		pruner.Start(ctx)
-		consoleRing.Log("info", "bootstrap", "Diptera v3 Standalone Engine started", map[string]any{"sandbox": cfg.SandboxMode})
+		consoleRing.Log("info", "bootstrap", "Diptera v3 Standalone Engine started", map[string]any{"sandbox": runtimeState.IsSandbox()})
 		log.Println("[INFO] PostgreSQL connected, migrations, bootstrap admin, pipeline worker, deadline scheduler & retention pruner started")
 	}
 
 	router := api.NewRouter(api.Dependencies{
 		Config:        cfg,
+		Runtime:       runtimeState,
 		Pool:          pool,
 		Auth:          authStore,
 		Audit:         auditRec,
@@ -115,6 +140,7 @@ func main() {
 		GPUSched:      gpuSched,
 		Ollama:        ollamaClient,
 		Enricher:      enricher,
+		IRIS:          irisClient,
 		Worker:        worker,
 		Approvals:     approvalSvc,
 		DeadlineSched: deadlineSched,
@@ -135,7 +161,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("[INFO] Diptera v3 server listening on http://%s (sandbox=%v auth=%v)", cfg.ListenAddr(), cfg.SandboxMode, cfg.AuthEnabled)
+		log.Printf("[INFO] Diptera v3 server listening on http://%s (sandbox=%v auth=%v)", cfg.ListenAddr(), runtimeState.IsSandbox(), cfg.AuthEnabled)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

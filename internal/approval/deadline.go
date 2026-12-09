@@ -2,6 +2,7 @@ package approval
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"log"
 	"strconv"
@@ -43,23 +44,48 @@ func ComputeDeadlineWIB(createdAt time.Time, hhmm string) time.Time {
 
 // ShouldPreserveClosedIRISCase enforces the Pre-Delete Guard so closed IRIS cases are never deleted.
 func ShouldPreserveClosedIRISCase(d iris.CaseDetails) bool {
-	if d.StatusID == 1 {
+	if d.StateID == 9 || (d.State != nil && d.State.StateID == 9) {
 		return true
 	}
-	st := strings.ToLower(strings.TrimSpace(d.StateName))
+	if strings.TrimSpace(d.CloseDate) != "" {
+		return true
+	}
+	stateName := d.StateName
+	if stateName == "" && d.State != nil {
+		stateName = d.State.StateName
+	}
+	st := strings.ToLower(strings.TrimSpace(stateName))
 	return st == "closed" || strings.Contains(st, "close")
 }
 
 // DeadlineScheduler periodically sweeps pending approvals past their 18:00 WIB deadline.
 type DeadlineScheduler struct {
-	pool     *pgxpool.Pool
-	cfg      config.Config
-	iris     *iris.Client
-	delivery *delivery.Orchestrator
-	audit    *audit.Recorder
-	sseHub   *sse.Hub
+	pool      *pgxpool.Pool
+	cfg       config.Config
+	sandboxFn func() bool
+	iris      *iris.Client
+	delivery  *delivery.Orchestrator
+	audit     *audit.Recorder
+	sseHub    *sse.Hub
 
 	wg sync.WaitGroup
+}
+
+// SetSandboxResolver wires a dynamic global sandbox lookup.
+func (d *DeadlineScheduler) SetSandboxResolver(fn func() bool) {
+	if d != nil {
+		d.sandboxFn = fn
+	}
+}
+
+func (d *DeadlineScheduler) isSandbox() bool {
+	if d != nil && d.sandboxFn != nil {
+		return d.sandboxFn()
+	}
+	if d != nil {
+		return d.cfg.SandboxMode
+	}
+	return true
 }
 
 // NewDeadlineScheduler constructs an approval expiration watcher.
@@ -125,7 +151,7 @@ func (d *DeadlineScheduler) ProcessExpiredApprovals(ctx context.Context, now tim
 	}
 
 	rows, err := d.pool.Query(ctx, `
-		SELECT id, COALESCE(job_id,''), COALESCE(iris_case_id,''), COALESCE(case_name,''), COALESCE(tenant,''), workspace
+		SELECT id, COALESCE(job_id,''), COALESCE(iris_case_id,''), COALESCE(case_name,''), COALESCE(tenant,''), workspace, data
 		FROM approvals
 		WHERE status = 'pending' AND deadline_at IS NOT NULL AND deadline_at <= $1
 		ORDER BY deadline_at ASC
@@ -136,11 +162,19 @@ func (d *DeadlineScheduler) ProcessExpiredApprovals(ctx context.Context, now tim
 
 	type pendingRow struct {
 		id, jobID, irisCaseID, caseName, tenant, workspace string
+		isDry                                              bool
 	}
 	var list []pendingRow
 	for rows.Next() {
 		var r pendingRow
-		if rows.Scan(&r.id, &r.jobID, &r.irisCaseID, &r.caseName, &r.tenant, &r.workspace) == nil {
+		var dataRaw []byte
+		if rows.Scan(&r.id, &r.jobID, &r.irisCaseID, &r.caseName, &r.tenant, &r.workspace, &dataRaw) == nil {
+			var dm map[string]any
+			if len(dataRaw) > 0 && json.Unmarshal(dataRaw, &dm) == nil {
+				if v, ok := dm["isDryRun"].(bool); ok {
+					r.isDry = v
+				}
+			}
 			list = append(list, r)
 		}
 	}
@@ -148,10 +182,19 @@ func (d *DeadlineScheduler) ProcessExpiredApprovals(ctx context.Context, now tim
 
 	res.Checked = len(list)
 	for _, item := range list {
+		itemDry := d.isSandbox() || item.isDry
+		if !itemDry && item.jobID != "" {
+			var runDry bool
+			if qErr := d.pool.QueryRow(ctx, `SELECT is_dry_run FROM pipeline_runs WHERE id = $1`, item.jobID).Scan(&runDry); qErr == nil && runDry {
+				itemDry = true
+			}
+		}
+		irisCtx := iris.WithDryRun(ctx, itemDry)
+
 		preserved := false
 		var irisDetails iris.CaseDetails
 		if item.irisCaseID != "" && d.iris != nil {
-			if det, gErr := d.iris.GetCaseDetails(ctx, item.irisCaseID); gErr == nil {
+			if det, gErr := d.iris.GetCaseDetails(irisCtx, item.irisCaseID); gErr == nil {
 				irisDetails = det
 				preserved = ShouldPreserveClosedIRISCase(det)
 			}
@@ -166,7 +209,7 @@ func (d *DeadlineScheduler) ProcessExpiredApprovals(ctx context.Context, now tim
 			auditAction = "approval.expired_preserved"
 			note = fmt.Sprintf("Approval expired namun IRIS #%s sudah Closed (%s), case dipertahankan", item.irisCaseID, irisDetails.StateName)
 		} else if item.irisCaseID != "" && d.iris != nil {
-			if delErr := d.iris.DeleteCase(ctx, item.irisCaseID); delErr != nil {
+			if delErr := d.iris.DeleteCase(irisCtx, item.irisCaseID); delErr != nil {
 				log.Printf("[WARN] delete expired IRIS case #%s failed: %v", item.irisCaseID, delErr)
 				note = "Approval expired; gagal menghapus IRIS case: " + delErr.Error()
 			}
@@ -208,7 +251,7 @@ func (d *DeadlineScheduler) ProcessExpiredApprovals(ctx context.Context, now tim
 			})
 		}
 		if d.delivery != nil {
-			d.delivery.NotifyTelegramEvent(ctx, fmt.Sprintf("[Diptera Deadline] %s (%s) -> %s", item.caseName, nonEmptyStr(item.irisCaseID, "-"), note), d.cfg.SandboxMode)
+			d.delivery.NotifyTelegramEvent(ctx, fmt.Sprintf("[Diptera Deadline] %s (%s) -> %s", item.caseName, nonEmptyStr(item.irisCaseID, "-"), note), itemDry)
 		}
 		if d.sseHub != nil {
 			d.sseHub.Publish("approval.expired", map[string]any{

@@ -18,6 +18,7 @@ import (
 	"github.com/HETSHI-PLAY/diptera/internal/delivery"
 	"github.com/HETSHI-PLAY/diptera/internal/enrich"
 	"github.com/HETSHI-PLAY/diptera/internal/health"
+	"github.com/HETSHI-PLAY/diptera/internal/iris"
 	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
 	"github.com/HETSHI-PLAY/diptera/internal/retention"
 	"github.com/HETSHI-PLAY/diptera/internal/secrets"
@@ -31,6 +32,7 @@ import (
 // Dependencies groups runtime components needed by the HTTP router.
 type Dependencies struct {
 	Config        config.Config
+	Runtime       *config.RuntimeState
 	Pool          *pgxpool.Pool
 	Auth          *auth.Store
 	Audit         *audit.Recorder
@@ -38,6 +40,7 @@ type Dependencies struct {
 	GPUSched      *ai.GPUScheduler
 	Ollama        *ai.OllamaClient
 	Enricher      *enrich.Enricher
+	IRIS          *iris.Client
 	Worker        *pipeline.Worker
 	Approvals     *approval.Service
 	DeadlineSched *approval.DeadlineScheduler
@@ -48,6 +51,14 @@ type Dependencies struct {
 	Console       *console.RingBuffer
 	HealthChecker *health.Checker
 	Pruner        *retention.Pruner
+}
+
+// IsSandbox returns the current live global sandbox flag cleanly.
+func (d Dependencies) IsSandbox() bool {
+	if d.Runtime != nil {
+		return d.Runtime.IsSandbox()
+	}
+	return d.Config.SandboxMode
 }
 
 // NewRouter constructs the chi HTTP router with security headers, gzip, API routes, and SPA fallback.
@@ -177,6 +188,7 @@ func NewRouter(deps Dependencies) http.Handler {
 func handleHealthz(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		dbStatus := "disabled"
+		sandbox := deps.IsSandbox()
 		if deps.Pool != nil {
 			ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 			defer cancel()
@@ -185,7 +197,7 @@ func handleHealthz(deps Dependencies) http.HandlerFunc {
 					"ok":          false,
 					"service":     "diptera-v3",
 					"db":          "error",
-					"sandboxMode": deps.Config.SandboxMode,
+					"sandboxMode": sandbox,
 				})
 				return
 			}
@@ -195,7 +207,7 @@ func handleHealthz(deps Dependencies) http.HandlerFunc {
 			"ok":          true,
 			"service":     "diptera-v3",
 			"db":          dbStatus,
-			"sandboxMode": deps.Config.SandboxMode,
+			"sandboxMode": sandbox,
 		})
 	}
 }
@@ -250,7 +262,7 @@ func handleMeta(deps Dependencies) http.HandlerFunc {
 
 		writeJSON(w, http.StatusOK, map[string]any{
 			"version":           "3.0.0-alpha.1",
-			"sandboxMode":       deps.Config.SandboxMode,
+			"sandboxMode":       deps.IsSandbox(),
 			"neuropetraBaseUrl": deps.Config.NeuropetraURL,
 			"ipIntelUrl":        deps.Config.IPIntelURL,
 			"gotenbergUrl":      deps.Config.GotenbergURL,

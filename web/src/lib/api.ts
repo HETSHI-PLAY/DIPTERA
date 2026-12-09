@@ -536,6 +536,7 @@ export const enqueueBatch = (payload: {
   workspace: string;
   gpuProfile: string;
   autoNumber?: boolean;
+  isDryRun?: boolean;
   jobs: Array<Record<string, unknown>>;
 }) => request<EnqueueBatchResult>('/api/queue/enqueue', { method: 'POST', body: JSON.stringify(payload) });
 export const cancelRun = (id: string) => request<{ ok: boolean }>(`/api/queue/${id}/cancel`, { method: 'POST' });

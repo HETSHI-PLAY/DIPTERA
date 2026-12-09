@@ -39,3 +39,44 @@ func TestEnrichIPsPrivateCDNAndSidecar(t *testing.T) {
 		t.Fatalf("expected maxScore=100, got %d", maxScore)
 	}
 }
+
+func TestEnrichIPsBatchCachedAndAbuseCheck(t *testing.T) {
+	var sawBatchQuery, sawAbusePost, sawCacheWrite bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/ip-intel" && r.URL.Query().Get("ips") != "" {
+			sawBatchQuery = true
+			_, _ = w.Write([]byte(`{"cached":{"45.33.32.156":{"ip":"45.33.32.156","abuse_score":75,"country_code":"US","isp":"Linode","reputation_source":"abuseipdb"}}}`))
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/ip-intel/abuse-check" {
+			sawAbusePost = true
+			_, _ = w.Write([]byte(`{"ok":true,"data":{"ipAddress":"91.92.240.10","abuseConfidenceScore":92,"countryCode":"NL","isp":"HostRoyale"}}`))
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/ip-intel" {
+			sawCacheWrite = true
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	e := NewEnricher(srv.URL, false)
+	e.SetAbuseKeyResolver(func(context.Context) string { return "abuse-test-key" })
+
+	res, maxScore := e.EnrichIPs(context.Background(), []string{"45.33.32.156", "91.92.240.10"})
+	if !sawBatchQuery || !sawAbusePost || !sawCacheWrite {
+		t.Fatalf("expected batch + live abuse-check + cache write, got batch=%v post=%v cache=%v", sawBatchQuery, sawAbusePost, sawCacheWrite)
+	}
+	if res["45.33.32.156"].Score != 75 || res["45.33.32.156"].Country != "US" {
+		t.Fatalf("unexpected cached enrichment: %+v", res["45.33.32.156"])
+	}
+	if res["91.92.240.10"].Score != 92 || res["91.92.240.10"].Country != "NL" {
+		t.Fatalf("unexpected live abuse-check enrichment: %+v", res["91.92.240.10"])
+	}
+	if maxScore != 92 {
+		t.Fatalf("expected maxScore=92, got %d", maxScore)
+	}
+}

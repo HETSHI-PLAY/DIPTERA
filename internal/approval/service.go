@@ -84,16 +84,52 @@ type DecideInput struct {
 
 // Service implements Diptera v3 native approvals, inline IRIS sync, AI revision, and delivery orchestration.
 type Service struct {
-	pool     *pgxpool.Pool
-	cfg      config.Config
-	iris     *iris.Client
-	delivery *delivery.Orchestrator
-	sched    *ai.GPUScheduler
-	ollama   *ai.OllamaClient
-	audit    *audit.Recorder
-	sseHub   *sse.Hub
+	pool      *pgxpool.Pool
+	cfg       config.Config
+	sandboxFn func() bool
+	iris      *iris.Client
+	delivery  *delivery.Orchestrator
+	sched     *ai.GPUScheduler
+	ollama    *ai.OllamaClient
+	audit     *audit.Recorder
+	sseHub    *sse.Hub
 
 	bgWg sync.WaitGroup
+}
+
+// SetSandboxResolver wires a dynamic global sandbox lookup.
+func (s *Service) SetSandboxResolver(fn func() bool) {
+	if s != nil {
+		s.sandboxFn = fn
+	}
+}
+
+func (s *Service) isSandbox() bool {
+	if s != nil && s.sandboxFn != nil {
+		return s.sandboxFn()
+	}
+	if s != nil {
+		return s.cfg.SandboxMode
+	}
+	return true
+}
+
+func (s *Service) isRunDry(ctx context.Context, cur *ApprovalItem) bool {
+	if s.isSandbox() {
+		return true
+	}
+	if cur != nil && cur.Data != nil {
+		if v, ok := cur.Data["isDryRun"].(bool); ok {
+			return v
+		}
+	}
+	if cur != nil && cur.JobID != "" && s.pool != nil {
+		var runDry bool
+		if err := s.pool.QueryRow(ctx, `SELECT is_dry_run FROM pipeline_runs WHERE id = $1`, cur.JobID).Scan(&runDry); err == nil {
+			return runDry
+		}
+	}
+	return false
 }
 
 // NewService creates an Approval Service.
@@ -304,10 +340,15 @@ func (s *Service) UpdateInline(ctx context.Context, id string, in InlineUpdateIn
 	}
 
 	if cur.IRISCaseID != "" && s.iris != nil {
-		if sErr := s.iris.UpdateCaseSummary(ctx, cur.IRISCaseID, newMD); sErr != nil {
+		irisCtx := iris.WithDryRun(ctx, s.isRunDry(ctx, cur))
+		statusID := 3
+		if strings.EqualFold(newCls, "False Positive") {
+			statusID = 1
+		}
+		if sErr := s.iris.UpdateCaseSummary(irisCtx, cur.IRISCaseID, newMD); sErr != nil {
 			return nil, &auth.APIError{Status: 502, Message: "Sinkronisasi summary DFIR-IRIS gagal: " + sErr.Error()}
 		}
-		if mErr := s.iris.UpdateCaseMetadata(ctx, cur.IRISCaseID, newCaseName, severityToID(newSev)); mErr != nil {
+		if mErr := s.iris.UpdateCaseMetadata(irisCtx, cur.IRISCaseID, newCaseName, severityToID(newSev), statusID); mErr != nil {
 			return nil, &auth.APIError{Status: 502, Message: "Sinkronisasi klasifikasi DFIR-IRIS gagal: " + mErr.Error()}
 		}
 	}
@@ -517,7 +558,10 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 	}
 
 	gpu := ai.GPUHost{ID: "a30", Name: "GPU A30", BaseURL: s.cfg.A30OllamaURL, ConcurrencyLimit: 1}
-	isDryRun := s.cfg.SandboxMode
+	if gID, _ := cur.Data["gpuHostId"].(string); strings.TrimSpace(gID) != "" {
+		_ = s.pool.QueryRow(ctx, `SELECT id, name, base_url, concurrency_limit FROM gpu_hosts WHERE id = $1`, strings.TrimSpace(gID)).Scan(&gpu.ID, &gpu.Name, &gpu.BaseURL, &gpu.ConcurrencyLimit)
+	}
+	isDryRun := s.isRunDry(ctx, cur)
 	if cur.JobID != "" {
 		var gpuID string
 		var runDry bool
@@ -552,7 +596,7 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 	}, "")
 
 	if cur.IRISCaseID != "" && s.iris != nil {
-		if uErr := s.iris.UpdateCaseSummary(ctx, cur.IRISCaseID, cleanedMD); uErr != nil {
+		if uErr := s.iris.UpdateCaseSummary(iris.WithDryRun(ctx, isDryRun), cur.IRISCaseID, cleanedMD); uErr != nil {
 			return nil, &auth.APIError{Status: 502, Message: "Update summary DFIR-IRIS setelah revisi gagal: " + uErr.Error()}
 		}
 	}

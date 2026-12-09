@@ -85,10 +85,10 @@ func (d *GoogleDriveClient) upsertFile(
 		"mimeType": targetMime,
 	}
 	method := http.MethodPost
-	endpoint := d.baseURL + "/upload/drive/v3/files?uploadType=multipart&fields=id,webViewLink"
+	endpoint := d.baseURL + "/upload/drive/v3/files?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink"
 	if existingID != "" {
 		method = http.MethodPatch
-		endpoint = d.baseURL + "/upload/drive/v3/files/" + existingID + "?uploadType=multipart&fields=id,webViewLink"
+		endpoint = d.baseURL + "/upload/drive/v3/files/" + existingID + "?uploadType=multipart&supportsAllDrives=true&fields=id,webViewLink"
 	} else {
 		meta["parents"] = []string{folderID}
 	}
@@ -147,7 +147,7 @@ func (d *GoogleDriveClient) upsertFile(
 func (d *GoogleDriveClient) findExistingFile(ctx context.Context, accessToken, folderID, name, mime string) (string, error) {
 	escapedName := strings.ReplaceAll(name, "'", "\\'")
 	q := fmt.Sprintf("name = '%s' and '%s' in parents and mimeType = '%s' and trashed = false", escapedName, folderID, mime)
-	u := d.baseURL + "/drive/v3/files?fields=files(id,name)&q=" + url.QueryEscape(q)
+	u := d.baseURL + "/drive/v3/files?supportsAllDrives=true&includeItemsFromAllDrives=true&fields=files(id,name)&q=" + url.QueryEscape(q)
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	if err != nil {
 		return "", err

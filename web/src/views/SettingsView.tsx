@@ -130,6 +130,7 @@ export function SettingsView({
     onSuccess: () => {
       setSecVal('');
       void secretsQ.refetch();
+      void qc.invalidateQueries({ queryKey: ['health-matrix'] });
       onToast('success', `Secret "${secKey}" dienkripsi AES-256-GCM`);
     },
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal simpan secret'),
@@ -141,11 +142,56 @@ export function SettingsView({
         ...(studioQ.data?.pipelineConfigs.runtime ?? {}),
         sandboxMode: nextSandbox,
       }),
-    onSuccess: () => {
+    onSuccess: (_data, nextSandbox) => {
       void qc.invalidateQueries({ queryKey: ['studio-overview'] });
-      onToast('success', 'Parameter runtime diperbarui');
+      void qc.invalidateQueries({ queryKey: ['healthz'] });
+      void qc.invalidateQueries({ queryKey: ['v3-meta'] });
+      void qc.invalidateQueries({ queryKey: ['health-matrix'] });
+      onToast('success', nextSandbox ? 'Sandbox Global diaktifkan (mode testing aman)' : 'Mode LIVE Production diaktifkan di runtime');
     },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal ubah mode runtime'),
   });
+
+  const configuredKeys = new Set((secretsQ.data?.items ?? []).map((s) => s.key));
+  const fillSecretTemplate = (key: 'iris_api_key' | 'smtp_config' | 'telegram_config' | 'abuseipdb_api_key') => {
+    setSecKey(key);
+    switch (key) {
+      case 'iris_api_key':
+        setSecVal('');
+        setSecDesc('DFIR-IRIS API Key (Bearer Token)');
+        break;
+      case 'smtp_config':
+        setSecVal(
+          JSON.stringify(
+            {
+              host: 'smtp.gmail.com',
+              port: 587,
+              username: 'soc@example.com',
+              password: '',
+              fromAddress: 'soc@example.com',
+              fromName: 'SOC Diptera',
+              useTls: false,
+              recipientsByTenant: {
+                petra: ['client-petra@example.com'],
+                sgu: ['client-sgu@example.com'],
+              },
+            },
+            null,
+            2,
+          ),
+        );
+        setSecDesc('Konfigurasi SMTP Pengiriman Email PDF');
+        break;
+      case 'telegram_config':
+        setSecVal(JSON.stringify({ botToken: '', chatId: '' }, null, 2));
+        setSecDesc('Telegram Bot Token & Chat ID Notifikasi');
+        break;
+      case 'abuseipdb_api_key':
+        setSecVal('');
+        setSecDesc('AbuseIPDB API Key (opsional untuk live lookup sidecar)');
+        break;
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -306,14 +352,19 @@ export function SettingsView({
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
           <SectionCard
             title="Registri Node GPU Ollama"
-            subtitle={`Sandbox Runtime aktif: ${sandboxMode ? 'ON' : 'OFF'}`}
+            subtitle={`Mode Global aktif: ${sandboxMode ? 'SANDBOX DRY-RUN' : 'LIVE PRODUCTION'}`}
             action={
               <button
                 type="button"
-                onClick={() => runtimeToggleMut.mutate(!(studioQ.data?.pipelineConfigs.runtime?.sandboxMode ?? sandboxMode))}
-                className="px-2.5 py-1 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] text-xs font-semibold"
+                disabled={runtimeToggleMut.isPending}
+                onClick={() => runtimeToggleMut.mutate(!sandboxMode)}
+                className={`px-3 py-1 rounded-lg border text-xs font-semibold disabled:opacity-50 ${
+                  sandboxMode
+                    ? 'border-[var(--green-line)] bg-[var(--green-bg)] text-[var(--green)]'
+                    : 'border-[var(--amber-line)] bg-[var(--amber-bg)] text-[var(--amber)]'
+                }`}
               >
-                Toggle Sandbox Flag
+                {sandboxMode ? 'Aktifkan Mode LIVE' : 'Aktifkan Sandbox Global'}
               </button>
             }
           >
@@ -386,6 +437,38 @@ export function SettingsView({
 
           <SectionCard title="Encrypted Secrets (AES-256-GCM)" subtitle="Nilai secret tidak pernah dikirim kembali ke browser">
             <div className="space-y-3">
+              {/* Checklist Kesiapan Run Aktual */}
+              <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-2.5 space-y-2">
+                <div className="text-[11px] font-semibold text-[var(--text-2)]">Checklist Kesiapan Run Aktual (klik untuk isi template):</div>
+                <div className="flex flex-wrap gap-1.5">
+                  {(
+                    [
+                      ['iris_api_key', 'IRIS Key'],
+                      ['smtp_config', 'SMTP JSON'],
+                      ['telegram_config', 'Telegram JSON'],
+                      ['abuseipdb_api_key', 'AbuseIPDB (Opsional)'],
+                    ] as const
+                  ).map(([k, lbl]) => {
+                    const ok = configuredKeys.has(k);
+                    return (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => fillSecretTemplate(k)}
+                        className={`inline-flex items-center gap-1.5 px-2 py-1 rounded border text-[11px] font-medium ${
+                          ok
+                            ? 'border-[var(--green-line)] bg-[var(--green-bg)] text-[var(--green)]'
+                            : 'border-[var(--line-strong)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-hover)]'
+                        }`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${ok ? 'bg-[var(--green)]' : 'bg-[var(--amber)]'}`} />
+                        {lbl}: {ok ? 'Siap' : 'Belum Diisi'}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
               <div className="divide-y divide-[var(--line)] rounded-lg border border-[var(--line)] max-h-40 overflow-y-auto">
                 {(secretsQ.data?.items ?? []).map((s) => (
                   <div key={s.key} className="p-2.5 flex items-center justify-between gap-2 text-xs">
@@ -401,6 +484,7 @@ export function SettingsView({
                       onClick={async () => {
                         await deleteStudioSecret(s.key);
                         void secretsQ.refetch();
+                        void qc.invalidateQueries({ queryKey: ['health-matrix'] });
                         onToast('info', `Secret "${s.key}" dihapus`);
                       }}
                       className="p-1.5 rounded border border-[var(--rose-line)] text-[var(--rose)]"
@@ -419,13 +503,23 @@ export function SettingsView({
                   placeholder="Key (iris_api_key, smtp_config, telegram_config)"
                   className="px-2.5 py-1.5 rounded border border-[var(--line-strong)] bg-[var(--bg)] font-mono-tabular"
                 />
-                <input
-                  type="password"
-                  value={secVal}
-                  onChange={(e) => setSecVal(e.target.value)}
-                  placeholder="Plaintext / JSON value..."
-                  className="px-2.5 py-1.5 rounded border border-[var(--line-strong)] bg-[var(--bg)] font-mono-tabular"
-                />
+                {secKey.trim() === 'smtp_config' || secKey.trim() === 'telegram_config' || secVal.trim().startsWith('{') ? (
+                  <textarea
+                    rows={5}
+                    value={secVal}
+                    onChange={(e) => setSecVal(e.target.value)}
+                    placeholder='{"host":"smtp.gmail.com",...}'
+                    className="px-2.5 py-1.5 rounded border border-[var(--line-strong)] bg-[var(--bg)] font-mono-tabular text-[11px]"
+                  />
+                ) : (
+                  <input
+                    type="password"
+                    value={secVal}
+                    onChange={(e) => setSecVal(e.target.value)}
+                    placeholder="Plaintext / secret token..."
+                    className="px-2.5 py-1.5 rounded border border-[var(--line-strong)] bg-[var(--bg)] font-mono-tabular"
+                  />
+                )}
                 <input
                   type="text"
                   value={secDesc}

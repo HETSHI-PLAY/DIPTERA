@@ -36,11 +36,14 @@ func TestPreDeleteGuardClosedIRISPreserved(t *testing.T) {
 	if !ShouldPreserveClosedIRISCase(iris.CaseDetails{StateName: "Closed"}) {
 		t.Fatalf("expected Closed IRIS state to be preserved")
 	}
-	if !ShouldPreserveClosedIRISCase(iris.CaseDetails{StatusID: 1, StateName: "Open"}) {
-		t.Fatalf("expected StatusID=1 to be preserved")
+	if !ShouldPreserveClosedIRISCase(iris.CaseDetails{StateID: 9, StateName: "Open"}) {
+		t.Fatalf("expected StateID=9 to be preserved")
 	}
-	if ShouldPreserveClosedIRISCase(iris.CaseDetails{StatusID: 0, StateName: "In Progress"}) {
-		t.Fatalf("did not expect In Progress open case to be preserved")
+	if !ShouldPreserveClosedIRISCase(iris.CaseDetails{CloseDate: "2026-12-09T12:00:00"}) {
+		t.Fatalf("expected non-empty CloseDate to be preserved")
+	}
+	if ShouldPreserveClosedIRISCase(iris.CaseDetails{StatusID: 1, StateName: "In Progress"}) {
+		t.Fatalf("StatusID=1 (False Positive) on an open case must not be treated as closed")
 	}
 }
 

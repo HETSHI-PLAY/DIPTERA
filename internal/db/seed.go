@@ -109,6 +109,17 @@ func seedAIPresets(ctx context.Context, pool *pgxpool.Pool) error {
 				"stage3": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true},
 			},
 		},
+		{
+			id:   "a30-alpha-v3-heavy",
+			name: "A30 Alpha v3 Heavy (9B -> 27B -> Gemma4)",
+			gpu:  "a30",
+			desc: "Pipeline reasoning berat ala Alpha Reporter v3 (Qwen3.5-9B -> Qwen3.8-27B -> Gemma-4-12B)",
+			stages: map[string]stageSpec{
+				"stage1": {Enabled: true, Model: "hf.co/DavidAU/Qwen3.5-9B-The-Defiant-Fable-Uncensored-Heretic-NEO-IMATRIX-MAX-MTP-GGUF:Q8_0", Temperature: 0.15, NumCtx: 8192, JsonMode: true, StripThinkTags: true},
+				"stage2": {Enabled: true, Model: "hf.co/0bserverx/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF:Q5_K_M", Temperature: 0.2, NumCtx: 16384, JsonMode: false, StripThinkTags: true},
+				"stage3": {Enabled: true, Model: "hf.co/unsloth/gemma-4-12b-it-GGUF:UD-Q8_K_XL", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true},
+			},
+		},
 	}
 
 	const q = `
@@ -220,24 +231,24 @@ func seedPrompts(ctx context.Context, pool *pgxpool.Pool) error {
 	}{
 		{
 			key:      "stage1_red_sage",
-			title:    "Tahap 1 — Threat Intent (Red Sage)",
+			title:    "Tahap 1 — Threat Intent (Red Sage / Mapper)",
 			category: "ai_stage",
 			vars:     []string{"{{agent_name}}", "{{rule_description}}", "{{haproxy_endpoint}}", "{{raw_samples}}"},
-			content:  "Analisis niat taktis penyerang untuk {{agent_name}} ({{rule_description}}) berdasarkan sampel berikut:\n{{raw_samples}}\nKeluarkan JSON valid sesuai skema threat intent.",
+			content:  "Analisis niat taktis penyerang terhadap host {{agent_name}} (Rule: {{rule_description}}, Endpoint: {{haproxy_endpoint}}) berdasarkan log mentah berikut:\n\n{{raw_samples}}\n\nKeluarkan JSON valid berisi field: attackVector, attackSophistication (Low/Medium/High), mitreTactics (array), behavioralIndicators (array ringkas), dan assessment (string Bahasa Indonesia singkat).",
 		},
 		{
 			key:      "stage2_report_synthesis",
 			title:    "Tahap 2 — Report Synthesis (SOC LAB)",
 			category: "ai_stage",
-			vars:     []string{"{{workspace_header}}", "{{ioc_table}}", "{{red_sage_intent}}", "{{locked_classification}}"},
-			content:  "{{workspace_header}}\n\nSusun laporan insiden DFIR-IRIS format SOC LAB (RAW IP tanpa defang).\nKlasifikasi Terkunci: {{locked_classification}}\nTabel IoC:\n{{ioc_table}}\nProfil Threat Intent:\n{{red_sage_intent}}",
+			vars:     []string{"{{workspace_header}}", "{{ioc_table}}", "{{red_sage_intent}}", "{{locked_classification}}", "{{case_name}}", "{{severity}}", "{{agent_name}}", "{{rule_description}}", "{{haproxy_endpoint}}", "{{cve_summary}}", "{{raw_alert_excerpt}}", "{{total_alerts}}", "{{unique_alerts}}", "{{source_ips}}"},
+			content:  "Anda adalah Analis SOC Tier-1 berpengalaman. Susun laporan insiden DFIR-IRIS resmi berbahasa Indonesia formal mengikuti struktur SOC LAB.\n\nATURAN MUTLAK:\n1. Gunakan RAW IP persis seperti aslinya (DILARANG defang seperti [.] atau [:] atau hxxp).\n2. Klasifikasi terkunci adalah **{{locked_classification}}** — DILARANG mengubah ke klasifikasi lain.\n3. Awali persis dengan header workspace di bawah, lalu lanjutkan dengan bagian `## 1. Ringkasan Insiden`, `## 2. Indikator of Compromise (IoC)` (tempel tabel IoC persis seperti yang disediakan), `## 3. Detail Alert`, `## 5. Analisis Teknis`, `## 7. Rekomendasi Penanganan`, dan `## 8. Kesimpulan` berisi `Klasifikasi Final: **{{locked_classification}}**` lalu akhiri dengan `— end of document —`.\n4. Hanya tulis fakta yang didukung log dan dossier di bawah (zero halusinasi IP/CVE/endpoint).\n\n=== HEADER WORKSPACE ===\n{{workspace_header}}\n\n=== RINGKASAN TELEMETRI ===\n- Case: {{case_name}}\n- Host/Agent: {{agent_name}}\n- Rule: {{rule_description}}\n- Endpoint: {{haproxy_endpoint}}\n- Severity: {{severity}}\n- Total Event: {{total_alerts}} ({{unique_alerts}} unik)\n- Source IP: {{source_ips}}\n- Ringkasan CVE: {{cve_summary}}\n\n=== TABEL IOC ===\n{{ioc_table}}\n\n=== PROFIL THREAT INTENT (TAHAP 1) ===\n{{red_sage_intent}}\n\n=== EXCERPT RAW LOG ===\n{{raw_alert_excerpt}}",
 		},
 		{
 			key:      "stage3_qwen_revision",
 			title:    "Tahap 3 — Editor & Revisi Bahasa Indonesia",
 			category: "ai_stage",
 			vars:     []string{"{{draft_markdown}}", "{{locked_classification}}"},
-			content:  "Perbaiki tata bahasa Indonesia formal pada draft laporan berikut tanpa mengubah alamat IP mentah maupun klasifikasi ({{locked_classification}}):\n{{draft_markdown}}",
+			content:  "Anda adalah Editor Senior SOC. Perbaiki tata bahasa Indonesia formal, konsistensi tabel Markdown, dan kejelasan teknis pada draft laporan berikut TANPA mengubah satu digit pun alamat IP mentah (RAW IP, jangan pernah defang), TANPA mengubah URL atau ID aturan, dan pertahankan klasifikasi terkunci **{{locked_classification}}** serta penutup `— end of document —`.\n\nDraft Laporan:\n{{draft_markdown}}",
 		},
 		{
 			key:      "header_asoc",
@@ -272,7 +283,12 @@ func seedPrompts(ctx context.Context, pool *pgxpool.Pool) error {
 	const qTpl = `
 		INSERT INTO prompt_templates (key, title, category, current_version, content, variables_json, updated_by)
 		VALUES ($1, $2, $3, 1, $4, $5::jsonb, 'system_seed')
-		ON CONFLICT (key) DO NOTHING`
+		ON CONFLICT (key) DO UPDATE
+		SET title = EXCLUDED.title,
+		    content = EXCLUDED.content,
+		    variables_json = EXCLUDED.variables_json,
+		    updated_at = NOW()
+		WHERE prompt_templates.updated_by = 'system_seed'`
 	const qVer = `
 		INSERT INTO prompt_template_versions (template_key, version_num, content, change_note, updated_by)
 		VALUES ($1, 1, $2, 'Initial v3 seed', 'system_seed')

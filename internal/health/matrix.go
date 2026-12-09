@@ -13,6 +13,7 @@ import (
 	"github.com/HETSHI-PLAY/diptera/internal/ai"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
 	"github.com/HETSHI-PLAY/diptera/internal/delivery"
+	"github.com/HETSHI-PLAY/diptera/internal/iris"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -38,9 +39,35 @@ type MatrixReport struct {
 type Checker struct {
 	pool       *pgxpool.Pool
 	cfg        config.Config
+	sandboxFn  func() bool
+	iris       *iris.Client
 	ollama     *ai.OllamaClient
 	oauth      *delivery.GoogleOAuthManager
 	httpClient *http.Client
+}
+
+// SetSandboxResolver wires a dynamic global sandbox lookup.
+func (c *Checker) SetSandboxResolver(fn func() bool) {
+	if c != nil {
+		c.sandboxFn = fn
+	}
+}
+
+// SetIRISClient wires the DFIR-IRIS client so health probes verify dynamic API keys.
+func (c *Checker) SetIRISClient(ic *iris.Client) {
+	if c != nil {
+		c.iris = ic
+	}
+}
+
+func (c *Checker) isSandbox() bool {
+	if c != nil && c.sandboxFn != nil {
+		return c.sandboxFn()
+	}
+	if c != nil {
+		return c.cfg.SandboxMode
+	}
+	return true
 }
 
 // NewChecker initializes a Health Matrix Checker.
@@ -180,7 +207,7 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if c.cfg.SandboxMode {
+		if c.isSandbox() {
 			add(ServiceHealth{
 				Service:  "dfir_iris",
 				Label:    "DFIR-IRIS API",
@@ -191,7 +218,24 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 			})
 			return
 		}
-		add(c.probeHTTP(ctx, "dfir_iris", "DFIR-IRIS API", "security", c.cfg.IRISBaseURL, "/manage/cases/filter", true))
+		if c.iris != nil && !c.iris.HasAPIKey(ctx) {
+			add(ServiceHealth{
+				Service:  "dfir_iris",
+				Label:    "DFIR-IRIS API",
+				Category: "security",
+				Status:   "unconfigured",
+				Target:   c.cfg.IRISBaseURL,
+				Details:  "iris_api_key belum diisi (menu Pengaturan -> Encrypted Secrets)",
+			})
+			return
+		}
+		var headers map[string]string
+		if c.iris != nil {
+			if k := c.iris.CurrentAPIKey(ctx); k != "" {
+				headers = map[string]string{"Authorization": "Bearer " + k}
+			}
+		}
+		add(c.probeHTTPWithHeaders(ctx, "dfir_iris", "DFIR-IRIS API", "security", c.cfg.IRISBaseURL, "/manage/cases/filter", false, headers))
 	}()
 
 	// 7. Google OAuth2
@@ -250,6 +294,10 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 }
 
 func (c *Checker) probeHTTP(ctx context.Context, key, label, category, baseURL, path string, accept4xx bool) ServiceHealth {
+	return c.probeHTTPWithHeaders(ctx, key, label, category, baseURL, path, accept4xx, nil)
+}
+
+func (c *Checker) probeHTTPWithHeaders(ctx context.Context, key, label, category, baseURL, path string, accept4xx bool, headers map[string]string) ServiceHealth {
 	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
 	if base == "" {
 		return ServiceHealth{Service: key, Label: label, Category: category, Status: "unconfigured"}
@@ -261,6 +309,9 @@ func (c *Checker) probeHTTP(ctx context.Context, key, label, category, baseURL, 
 	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, base+path, nil)
 	if err != nil {
 		return ServiceHealth{Service: key, Label: label, Category: category, Status: "unreachable", Target: base, Details: err.Error()}
+	}
+	for hk, hv := range headers {
+		req.Header.Set(hk, hv)
 	}
 	resp, err := c.httpClient.Do(req)
 	lat := time.Since(start).Milliseconds()

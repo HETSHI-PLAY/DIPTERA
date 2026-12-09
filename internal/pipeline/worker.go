@@ -32,17 +32,35 @@ type DeliveryTrigger interface {
 
 // Worker executes queued pipeline_runs in the background with per-GPU scheduling and crash recovery.
 type Worker struct {
-	pool     *pgxpool.Pool
-	cfg      config.Config
-	sched    *ai.GPUScheduler
-	ollama   *ai.OllamaClient
-	enricher *enrich.Enricher
-	iris     *iris.Client
-	sseHub   *sse.Hub
-	delivery DeliveryTrigger
-	workerID string
-	kickCh   chan struct{}
-	wg       sync.WaitGroup
+	pool      *pgxpool.Pool
+	cfg       config.Config
+	sandboxFn func() bool
+	sched     *ai.GPUScheduler
+	ollama    *ai.OllamaClient
+	enricher  *enrich.Enricher
+	iris      *iris.Client
+	sseHub    *sse.Hub
+	delivery  DeliveryTrigger
+	workerID  string
+	kickCh    chan struct{}
+	wg        sync.WaitGroup
+}
+
+// SetSandboxResolver wires a dynamic global sandbox state lookup.
+func (w *Worker) SetSandboxResolver(fn func() bool) {
+	if w != nil {
+		w.sandboxFn = fn
+	}
+}
+
+func (w *Worker) isSandbox() bool {
+	if w != nil && w.sandboxFn != nil {
+		return w.sandboxFn()
+	}
+	if w != nil {
+		return w.cfg.SandboxMode
+	}
+	return true
 }
 
 // SetDeliveryTrigger attaches the idempotent delivery orchestrator for auto-delivered workspaces.
@@ -221,6 +239,9 @@ func (w *Worker) claimNextRun(ctx context.Context) (*claimedRun, error) {
 
 func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 	repeatOpts := ResolveRepeatOptions(run.Workspace, run.Mode, run.RepeatRaw)
+	runDry := run.IsDryRun || w.isSandbox()
+	enrichCtx := enrich.WithDryRun(ctx, runDry)
+	irisCtx := iris.WithDryRun(ctx, runDry)
 
 	// Step 1: Parse Raw Alerts
 	startParse := time.Now()
@@ -237,8 +258,8 @@ func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 	// Step 2: Enrich IP-Intel & CVEs
 	startEnrich := time.Now()
 	w.updateCurrentStep(ctx, run.ID, "enrich_intel")
-	ipIntelMap, maxAbuseScore := w.enricher.EnrichIPs(ctx, batch.SourceIPs)
-	cveMap := w.enricher.EnrichCVEs(ctx, batch.CVEs)
+	ipIntelMap, maxAbuseScore := w.enricher.EnrichIPs(enrichCtx, batch.SourceIPs)
+	cveMap := w.enricher.EnrichCVEs(enrichCtx, batch.CVEs)
 	w.recordStep(ctx, run.ID, "enrich_intel", "ok", time.Since(startEnrich).Milliseconds(), "", "", 0,
 		map[string]any{"ipsCount": len(ipIntelMap), "maxAbuseScore": maxAbuseScore, "cvesCount": len(cveMap)}, "", "enriched", "")
 
@@ -255,7 +276,7 @@ func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 	if repeatOpts.CreateIrisCase && irisCaseID == "" {
 		startIRIS := time.Now()
 		w.updateCurrentStep(ctx, run.ID, "iris_create")
-		createdID, err := w.iris.CreateCase(ctx, iris.CreateCaseInput{
+		createdID, err := w.iris.CreateCase(irisCtx, iris.CreateCaseInput{
 			CaseSocID:   nonEmptyStr(run.TicketNumber, run.ID),
 			CustomerID:  caseCtx.CustomerID,
 			CaseName:    caseCtx.CaseName,
@@ -314,10 +335,25 @@ func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 		"haproxy_endpoint": caseCtx.Endpoint,
 		"raw_samples":      truncateStr(batch.Primary.FullLog, 1500),
 	})
+	cveSummary := formatCVESummary(cveMap)
+	sourceIPList := strings.Join(batch.SourceIPs, ", ")
+	if sourceIPList == "" {
+		sourceIPList = "-"
+	}
 	prompt2 := RenderTemplate(prompts["stage2_report_synthesis"], map[string]string{
 		"workspace_header":      renderedHeader,
 		"ioc_table":             iocTable,
 		"locked_classification": caseCtx.Classification,
+		"case_name":             caseCtx.CaseName,
+		"severity":              caseCtx.Severity,
+		"agent_name":            caseCtx.Host,
+		"rule_description":      nonEmptyStr(batch.Primary.RuleDescription, caseCtx.DominantVector),
+		"haproxy_endpoint":      nonEmptyStr(caseCtx.Endpoint, "-"),
+		"cve_summary":           cveSummary,
+		"raw_alert_excerpt":     truncateStr(nonEmptyStr(batch.Primary.FullLog, run.RawAlert), 3500),
+		"total_alerts":          strconv.Itoa(batch.TotalInput),
+		"unique_alerts":         strconv.Itoa(batch.UniqueCount),
+		"source_ips":            sourceIPList,
 	})
 
 	st1Cfg, st2Cfg, st3Cfg := resolveStageConfigs(run.StageOverride)
@@ -326,7 +362,7 @@ func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 		PrimaryGPU:   primaryGPU,
 		FallbackGPU:  fallbackGPU,
 		AlertType:    caseCtx.AlertType,
-		SandboxMode:  run.IsDryRun || w.cfg.SandboxMode,
+		SandboxMode:  runDry,
 		ForceLiveAI:  forceLiveAI,
 		Stage1:       st1Cfg,
 		Stage2:       st2Cfg,
@@ -362,7 +398,7 @@ func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 	if repeatOpts.UpdateIrisSummary && irisCaseID != "" {
 		startUpd := time.Now()
 		w.updateCurrentStep(ctx, run.ID, "iris_update_summary")
-		if err := w.iris.UpdateCaseSummary(ctx, irisCaseID, cleanedMD); err != nil {
+		if err := w.iris.UpdateCaseSummary(irisCtx, irisCaseID, cleanedMD); err != nil {
 			w.recordStep(ctx, run.ID, "iris_update_summary", "failed", time.Since(startUpd).Milliseconds(), "", "", 0, nil, "", "", err.Error())
 			w.failRun(ctx, run.ID, "Update DFIR-IRIS summary gagal: "+err.Error())
 			return
@@ -412,6 +448,8 @@ func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 			"classification":       caseCtx.Classification,
 			"lockedClassification": caseCtx.Classification,
 			"ticketNumber":         run.TicketNumber,
+			"isDryRun":             runDry,
+			"gpuHostId":            run.GPUHostID,
 			"deadlineAt":           deadlineAt.Format(time.RFC3339),
 		})
 		_, _ = w.pool.Exec(ctx, `
@@ -615,19 +653,21 @@ func (w *Worker) RetryFromFailedStep(ctx context.Context, runID, requestedStep s
 	}
 
 	var ws, mode, tenant, ticket, irisID, status, md, cls, sev, caseName, curStep, createdByID, createdByName string
+	var runDry bool
 	var repRaw, ctxRaw []byte
 	err := w.pool.QueryRow(ctx, `
 		SELECT workspace, mode, COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
 		       status, COALESCE(report_markdown,''), COALESCE(classification,''), COALESCE(severity,''),
-		       COALESCE(case_name,''), COALESCE(current_step,''), COALESCE(created_by_user_id,''), COALESCE(created_by_name,''),
+		       COALESCE(case_name,''), COALESCE(current_step,''), is_dry_run, COALESCE(created_by_user_id,''), COALESCE(created_by_name,''),
 		       repeat_options_json, parsed_context_json
 		FROM pipeline_runs WHERE id = $1`, runID).Scan(
 		&ws, &mode, &tenant, &ticket, &irisID, &status, &md, &cls, &sev, &caseName, &curStep,
-		&createdByID, &createdByName, &repRaw, &ctxRaw,
+		&runDry, &createdByID, &createdByName, &repRaw, &ctxRaw,
 	)
 	if err != nil {
 		return RetryStepResult{}, err
 	}
+	effectiveDry := runDry || w.isSandbox()
 
 	targetStep := strings.TrimSpace(requestedStep)
 	if targetStep == "" {
@@ -641,7 +681,7 @@ func (w *Worker) RetryFromFailedStep(ctx context.Context, runID, requestedStep s
 
 	if targetStep == "iris_update_summary" && strings.TrimSpace(md) != "" && strings.TrimSpace(irisID) != "" && w.iris != nil {
 		start := time.Now()
-		if uErr := w.iris.UpdateCaseSummary(ctx, irisID, md); uErr != nil {
+		if uErr := w.iris.UpdateCaseSummary(iris.WithDryRun(ctx, effectiveDry), irisID, md); uErr != nil {
 			w.recordStep(ctx, runID, "iris_update_summary", "failed", time.Since(start).Milliseconds(), "", "", 0, nil, "", "", uErr.Error())
 			w.failRun(ctx, runID, "Retry DFIR-IRIS summary gagal: "+uErr.Error())
 			return RetryStepResult{}, uErr
@@ -737,4 +777,15 @@ func truncateStr(s string, max int) string {
 		return s
 	}
 	return s[:max] + "..."
+}
+
+func formatCVESummary(m map[string]enrich.CVEIntel) string {
+	if len(m) == 0 {
+		return "Tidak ada CVE terkait"
+	}
+	parts := make([]string, 0, len(m))
+	for id, info := range m {
+		parts = append(parts, id+" ("+nonEmptyStr(info.Severity, "N/A")+"): "+truncateStr(info.Description, 140))
+	}
+	return strings.Join(parts, "; ")
 }

@@ -41,9 +41,13 @@ export function Topbar({
             v3 Go
           </span>
         </div>
-        {sandboxMode && (
+        {sandboxMode ? (
           <span className="hidden md:inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-[var(--amber-bg)] text-[var(--amber)] border border-[var(--amber-line)]">
-            Sandbox Dry-Run
+            Sandbox Global
+          </span>
+        ) : (
+          <span className="hidden md:inline-flex items-center gap-1.5 text-xs font-semibold px-2.5 py-0.5 rounded-full bg-[var(--green-bg)] text-[var(--green)] border border-[var(--green-line)]">
+            LIVE Production
           </span>
         )}
       </div>

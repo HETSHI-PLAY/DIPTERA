@@ -1,6 +1,7 @@
 package enrich
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -12,6 +13,22 @@ import (
 	"sync"
 	"time"
 )
+
+type dryRunCtxKey struct{}
+
+// WithDryRun marks a context to skip external NVD/AbuseIPDB writes in dry-run mode.
+func WithDryRun(ctx context.Context, dry bool) context.Context {
+	return context.WithValue(ctx, dryRunCtxKey{}, dry)
+}
+
+// IsDryRun reports whether the context explicitly requests dry-run enrichment behavior.
+func IsDryRun(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	v, _ := ctx.Value(dryRunCtxKey{}).(bool)
+	return v
+}
 
 // IPIntel holds normalized reputation, ASN, and geolocation for a source IP.
 type IPIntel struct {
@@ -37,6 +54,8 @@ type CVEIntel struct {
 type Enricher struct {
 	ipIntelURL  string
 	sandboxMode bool
+	sandboxFn   func() bool
+	abuseKeyFn  func(context.Context) string
 	client      *http.Client
 }
 
@@ -46,7 +65,7 @@ func NewEnricher(ipIntelURL string, sandboxMode bool) *Enricher {
 		ipIntelURL:  strings.TrimRight(strings.TrimSpace(ipIntelURL), "/"),
 		sandboxMode: sandboxMode,
 		client: &http.Client{
-			Timeout: 4 * time.Second,
+			Timeout: 6 * time.Second,
 			Transport: &http.Transport{
 				DialContext: (&net.Dialer{Timeout: 2 * time.Second}).DialContext,
 			},
@@ -54,118 +73,53 @@ func NewEnricher(ipIntelURL string, sandboxMode bool) *Enricher {
 	}
 }
 
-// EnrichIPs concurrently enriches unique IPv4/IPv6 addresses via the IP-Intel sidecar
-// while classifying private RFC-1918 and Cloudflare/CDN edge addresses.
-func (e *Enricher) EnrichIPs(ctx context.Context, ips []string) (map[string]IPIntel, int) {
-	out := make(map[string]IPIntel, len(ips))
-	var mu sync.Mutex
-	var maxScore int
-
-	var publicIPs []string
-	for _, raw := range ips {
-		ip := strings.TrimSpace(raw)
-		if ip == "" {
-			continue
-		}
-		addr, err := netip.ParseAddr(ip)
-		if err != nil {
-			continue
-		}
-		if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
-			out[addr.String()] = IPIntel{
-				IP:               addr.String(),
-				IsPrivate:        true,
-				Country:          "Internal",
-				ASN:              "RFC-1918 / Local",
-				ReputationSource: "private",
-			}
-			continue
-		}
-		publicIPs = append(publicIPs, addr.String())
+// SetSandboxResolver wires a live global sandbox flag resolver.
+func (e *Enricher) SetSandboxResolver(fn func() bool) {
+	if e != nil {
+		e.sandboxFn = fn
 	}
-
-	if len(publicIPs) == 0 {
-		return out, 0
-	}
-
-	sem := make(chan struct{}, 5)
-	var wg sync.WaitGroup
-
-	for _, ip := range publicIPs {
-		wg.Add(1)
-		go func(targetIP string) {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				return
-			}
-
-			intel := e.lookupOneIP(ctx, targetIP)
-			mu.Lock()
-			out[targetIP] = intel
-			if intel.Score > maxScore && intel.ReputationSource != "cdn_edge" {
-				maxScore = intel.Score
-			}
-			mu.Unlock()
-		}(ip)
-	}
-
-	wg.Wait()
-	return out, maxScore
 }
 
-func (e *Enricher) lookupOneIP(ctx context.Context, ip string) IPIntel {
-	fallback := IPIntel{
-		IP:               ip,
-		Country:          "Unknown",
-		ASN:              "N/A",
-		ReputationSource: "fallback",
+// SetAbuseKeyResolver wires a dynamic AbuseIPDB API key lookup from encrypted_secrets.
+func (e *Enricher) SetAbuseKeyResolver(fn func(context.Context) string) {
+	if e != nil {
+		e.abuseKeyFn = fn
 	}
-	if e.ipIntelURL == "" {
-		return fallback
-	}
+}
 
-	reqURL := e.ipIntelURL + "/ip-intel?ip=" + url.QueryEscape(ip)
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
-	if err != nil {
-		return fallback
+func (e *Enricher) isDry(ctx context.Context) bool {
+	if IsDryRun(ctx) {
+		return true
 	}
-	resp, err := e.client.Do(req)
-	if err != nil {
-		return fallback
+	if e.sandboxFn != nil {
+		return e.sandboxFn()
 	}
-	defer resp.Body.Close()
+	return e.sandboxMode
+}
 
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fallback
-	}
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
-	if err != nil {
-		return fallback
-	}
+type rawSidecarRecord struct {
+	IP               string `json:"ip"`
+	Score            int    `json:"abuse_score"`
+	AbuseConfidence  int    `json:"abuseConfidenceScore"`
+	Country          string `json:"country"`
+	CountryCode      string `json:"country_code"`
+	CountryCodeCamel string `json:"countryCode"`
+	ASN              string `json:"asn"`
+	ISP              string `json:"isp"`
+	AS               string `json:"as"`
+	ReputationSource string `json:"reputation_source"`
+	GeoJSON          struct {
+		CountryCode string `json:"country_code"`
+		ASN         string `json:"asn"`
+	} `json:"geo_json"`
+	ReputationJSON struct {
+		AbuseConfidenceScore int    `json:"abuseConfidenceScore"`
+		ISP                  string `json:"isp"`
+		CountryCode          string `json:"countryCode"`
+	} `json:"reputation_json"`
+}
 
-	var parsed struct {
-		IP               string `json:"ip"`
-		Score            int    `json:"abuse_score"`
-		AbuseConfidence  int    `json:"abuseConfidenceScore"`
-		Country          string `json:"country"`
-		CountryCode      string `json:"countryCode"`
-		ASN              string `json:"asn"`
-		ISP              string `json:"isp"`
-		AS               string `json:"as"`
-		ReputationSource string `json:"reputation_source"`
-		ReputationJSON   struct {
-			AbuseConfidenceScore int    `json:"abuseConfidenceScore"`
-			ISP                  string `json:"isp"`
-			CountryCode          string `json:"countryCode"`
-		} `json:"reputation_json"`
-	}
-	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return fallback
-	}
-
+func normalizeSidecarRecord(ip string, parsed rawSidecarRecord) IPIntel {
 	score := parsed.Score
 	if score == 0 && parsed.AbuseConfidence > 0 {
 		score = parsed.AbuseConfidence
@@ -174,9 +128,9 @@ func (e *Enricher) lookupOneIP(ctx context.Context, ip string) IPIntel {
 		score = parsed.ReputationJSON.AbuseConfidenceScore
 	}
 
-	country := firstStr(parsed.CountryCode, parsed.Country, parsed.ReputationJSON.CountryCode, "Unknown")
+	country := firstStr(parsed.CountryCode, parsed.CountryCodeCamel, parsed.Country, parsed.ReputationJSON.CountryCode, parsed.GeoJSON.CountryCode, "Unknown")
 	isp := firstStr(parsed.ISP, parsed.ReputationJSON.ISP, parsed.AS)
-	asn := firstStr(parsed.ASN, parsed.AS, isp, "N/A")
+	asn := firstStr(parsed.ASN, parsed.GeoJSON.ASN, parsed.AS, isp, "N/A")
 	source := firstStr(parsed.ReputationSource, "abuseipdb")
 
 	if isCDNIdentity(isp + " " + asn) {
@@ -194,15 +148,262 @@ func (e *Enricher) lookupOneIP(ctx context.Context, ip string) IPIntel {
 	}
 }
 
-// EnrichCVEs resolves CVE summaries (deterministic mock in sandbox mode to keep staging offline-safe).
+// EnrichIPs enriches unique IPv4/IPv6 addresses via the IP-Intel sidecar batch cache (?ips=...)
+// and optional live AbuseIPDB edge check while classifying private RFC-1918 and CDN addresses.
+func (e *Enricher) EnrichIPs(ctx context.Context, ips []string) (map[string]IPIntel, int) {
+	out := make(map[string]IPIntel, len(ips))
+	var mu sync.Mutex
+	var maxScore int
+
+	var publicIPs []string
+	seen := map[string]struct{}{}
+	for _, raw := range ips {
+		ip := strings.TrimSpace(raw)
+		if ip == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(ip)
+		if err != nil {
+			continue
+		}
+		norm := addr.String()
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		if addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+			out[norm] = IPIntel{
+				IP:               norm,
+				IsPrivate:        true,
+				Country:          "Internal",
+				ASN:              "RFC-1918 / Local",
+				ReputationSource: "private",
+			}
+			continue
+		}
+		publicIPs = append(publicIPs, norm)
+	}
+
+	if len(publicIPs) == 0 {
+		return out, 0
+	}
+
+	// 1. Batch lookup via neuropetra-ip-intel-sidecar contract: GET /ip-intel?ips=ip1,ip2
+	cachedMap := e.lookupBatch(ctx, publicIPs)
+	var missing []string
+	for _, ip := range publicIPs {
+		if intel, ok := cachedMap[ip]; ok {
+			out[ip] = intel
+			if intel.Score > maxScore && intel.ReputationSource != "cdn_edge" {
+				maxScore = intel.Score
+			}
+		} else {
+			missing = append(missing, ip)
+		}
+	}
+
+	if len(missing) == 0 {
+		return out, maxScore
+	}
+
+	// 2. Per-IP fallback (flat sidecar mock OR live /ip-intel/abuse-check if abuseipdb_api_key configured)
+	var abuseKey string
+	if !e.isDry(ctx) && e.abuseKeyFn != nil {
+		abuseKey = strings.TrimSpace(e.abuseKeyFn(ctx))
+	}
+
+	sem := make(chan struct{}, 5)
+	var wg sync.WaitGroup
+
+	for _, ip := range missing {
+		wg.Add(1)
+		go func(targetIP string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+
+			intel := e.lookupMissingIP(ctx, targetIP, abuseKey)
+			mu.Lock()
+			out[targetIP] = intel
+			if intel.Score > maxScore && intel.ReputationSource != "cdn_edge" {
+				maxScore = intel.Score
+			}
+			mu.Unlock()
+		}(ip)
+	}
+
+	wg.Wait()
+	return out, maxScore
+}
+
+func (e *Enricher) lookupBatch(ctx context.Context, ips []string) map[string]IPIntel {
+	out := map[string]IPIntel{}
+	if e.ipIntelURL == "" || len(ips) == 0 {
+		return out
+	}
+
+	for start := 0; start < len(ips); start += 100 {
+		end := start + 100
+		if end > len(ips) {
+			end = len(ips)
+		}
+		reqURL := e.ipIntelURL + "/ip-intel?ips=" + url.QueryEscape(strings.Join(ips[start:end], ","))
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+		if err != nil {
+			continue
+		}
+		resp, err := e.client.Do(req)
+		if err != nil {
+			continue
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+		resp.Body.Close()
+		if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			continue
+		}
+
+		var batchResp struct {
+			Cached map[string]rawSidecarRecord `json:"cached"`
+		}
+		if json.Unmarshal(raw, &batchResp) == nil && len(batchResp.Cached) > 0 {
+			for k, rec := range batchResp.Cached {
+				ip := firstStr(rec.IP, k)
+				out[ip] = normalizeSidecarRecord(ip, rec)
+			}
+		}
+	}
+	return out
+}
+
+func (e *Enricher) lookupMissingIP(ctx context.Context, ip, abuseKey string) IPIntel {
+	fallback := IPIntel{
+		IP:               ip,
+		Country:          "Unknown",
+		ASN:              "N/A",
+		ReputationSource: "fallback",
+	}
+	if e.ipIntelURL == "" {
+		return fallback
+	}
+
+	// If AbuseIPDB key is configured and live run, trigger sidecar edge proxy lookup & persist cache
+	if abuseKey != "" {
+		if liveIntel, ok := e.checkAbuseViaSidecar(ctx, ip, abuseKey); ok {
+			return liveIntel
+		}
+	}
+
+	// Flat ?ip=... lookup fallback for compatible mocks
+	reqURL := e.ipIntelURL + "/ip-intel?ip=" + url.QueryEscape(ip)
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reqURL, nil)
+	if err != nil {
+		return fallback
+	}
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return fallback
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return fallback
+	}
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	if err != nil {
+		return fallback
+	}
+
+	var parsed rawSidecarRecord
+	if json.Unmarshal(raw, &parsed) != nil {
+		return fallback
+	}
+	// Sidecar batch endpoint returns {"cached":{}} without top-level fields if queried with ?ip=
+	if parsed.IP == "" && parsed.Score == 0 && parsed.AbuseConfidence == 0 && parsed.ISP == "" && parsed.Country == "" && parsed.CountryCode == "" && parsed.CountryCodeCamel == "" {
+		return fallback
+	}
+	return normalizeSidecarRecord(ip, parsed)
+}
+
+func (e *Enricher) checkAbuseViaSidecar(ctx context.Context, ip, apiKey string) (IPIntel, bool) {
+	body, _ := json.Marshal(map[string]any{
+		"ip":           ip,
+		"apiKey":       apiKey,
+		"maxAgeInDays": 90,
+	})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.ipIntelURL+"/ip-intel/abuse-check", bytes.NewReader(body))
+	if err != nil {
+		return IPIntel{}, false
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return IPIntel{}, false
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(resp.Body, 512*1024))
+	resp.Body.Close()
+	if readErr != nil || resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return IPIntel{}, false
+	}
+	var out struct {
+		OK   bool `json:"ok"`
+		Data *struct {
+			IPAddress            string `json:"ipAddress"`
+			AbuseConfidenceScore int    `json:"abuseConfidenceScore"`
+			CountryCode          string `json:"countryCode"`
+			ISP                  string `json:"isp"`
+			UsageType            string `json:"usageType"`
+			Domain               string `json:"domain"`
+		} `json:"data"`
+	}
+	if json.Unmarshal(raw, &out) != nil || !out.OK || out.Data == nil {
+		return IPIntel{}, false
+	}
+
+	source := "abuseipdb"
+	if isCDNIdentity(out.Data.ISP + " " + out.Data.UsageType + " " + out.Data.Domain) {
+		source = "cdn_edge"
+	}
+	intel := IPIntel{
+		IP:               ip,
+		Score:            out.Data.AbuseConfidenceScore,
+		Country:          firstStr(out.Data.CountryCode, "Unknown"),
+		ASN:              firstStr(out.Data.ISP, "N/A"),
+		ISP:              out.Data.ISP,
+		ReputationSource: source,
+		CacheHit:         false,
+	}
+
+	// Best-effort write-through cache to IP-Intel sidecar
+	cachePayload, _ := json.Marshal(map[string]any{
+		"ip":                ip,
+		"reputation_source": source,
+		"abuse_score":       out.Data.AbuseConfidenceScore,
+		"country_code":      out.Data.CountryCode,
+		"isp":               out.Data.ISP,
+		"reputation_json":   out.Data,
+	})
+	if cReq, cErr := http.NewRequestWithContext(ctx, http.MethodPost, e.ipIntelURL+"/ip-intel", bytes.NewReader(cachePayload)); cErr == nil {
+		cReq.Header.Set("Content-Type", "application/json")
+		if cResp, cDoErr := e.client.Do(cReq); cDoErr == nil {
+			_ = cResp.Body.Close()
+		}
+	}
+	return intel, true
+}
+
+// EnrichCVEs resolves CVE summaries (deterministic mock in dry-run mode to keep staging offline-safe).
 func (e *Enricher) EnrichCVEs(ctx context.Context, cves []string) map[string]CVEIntel {
 	out := make(map[string]CVEIntel, len(cves))
+	dry := e.isDry(ctx)
 	for _, cve := range cves {
 		c := strings.ToUpper(strings.TrimSpace(cve))
 		if c == "" {
 			continue
 		}
-		if e.sandboxMode {
+		if dry {
 			out[c] = CVEIntel{
 				CVE:         c,
 				Severity:    "HIGH",

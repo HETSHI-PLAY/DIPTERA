@@ -125,7 +125,7 @@ func handleQueueEnqueue(deps Dependencies) http.HandlerFunc {
 			return
 		}
 
-		res, err := db.EnqueueBatch(r.Context(), deps.Pool, batch, user.ID, user.DisplayName, deps.Config.SandboxMode)
+		res, err := db.EnqueueBatch(r.Context(), deps.Pool, batch, user.ID, user.DisplayName, deps.IsSandbox())
 		if err != nil {
 			writeError(w, err)
 			return

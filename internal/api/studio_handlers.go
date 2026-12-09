@@ -200,6 +200,19 @@ func handleStudioUpdatePipelineConfig(deps Dependencies) http.HandlerFunc {
 			writeError(w, err)
 			return
 		}
+		if key == "runtime" && deps.Runtime != nil {
+			if rtMap, ok := body.Value.(map[string]any); ok {
+				if sb, hasSB := rtMap["sandboxMode"].(bool); hasSB {
+					deps.Runtime.SetSandbox(sb)
+					if deps.SSE != nil {
+						deps.SSE.Publish("runtime.updated", map[string]any{"sandboxMode": sb, "actor": user.DisplayName})
+					}
+					if deps.Console != nil {
+						deps.Console.Log("info", "runtime", "Global sandboxMode updated dynamically", map[string]any{"sandboxMode": sb, "actor": user.DisplayName})
+					}
+				}
+			}
+		}
 		if deps.Audit != nil {
 			_ = deps.Audit.Record(r.Context(), audit.Entry{
 				ActorID: user.ID, ActorName: user.DisplayName,
