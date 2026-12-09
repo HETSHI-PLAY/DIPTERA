@@ -28,36 +28,54 @@ type Config struct {
 	NeuropetraURL   string
 	GotenbergURL    string
 	IRISBaseURL     string
-	AuthEnabled     bool
-	SessionTTLHours int
-	CookieSecure    bool
+	AuthEnabled       bool
+	SessionTTLHours   int
+	CookieSecure      bool
+	AdminUsername     string
+	AdminPassword     string
+	AdminPasswordHash string
+	AdminDisplayName  string
+	WazuhIndexerURL   string
+	WazuhUsername     string
+	WazuhPassword     string
+	WazuhIndexPattern string
+	WazuhVerifyTLS    bool
 }
 
 // Load reads environment variables and returns validated runtime configuration.
 func Load() Config {
 	port := envInt("APP_PORT", envInt("PORT", 8788))
 	cfg := Config{
-		Host:            envStr("HOST", "0.0.0.0"),
-		Port:            port,
-		StaticDir:       envStr("STATIC_DIR", "./web/dist"),
-		DatabaseURL:     strings.TrimSpace(os.Getenv("DATABASE_URL")),
-		PGHost:          strings.TrimSpace(os.Getenv("PGHOST")),
-		PGPort:          envInt("PGPORT", 5432),
-		PGDatabase:      envStr("PGDATABASE", envStr("POSTGRES_DB", "diptera_v3")),
-		PGUser:          envStr("PGUSER", envStr("POSTGRES_USER", "diptera")),
-		PGPassword:      os.Getenv("PGPASSWORD"),
-		PGSSL:           envBool("PGSSL", false),
-		MasterKey:       strings.TrimSpace(os.Getenv("DIPTERA_MASTER_KEY")),
-		SandboxMode:     envBool("SANDBOX_MODE", true),
-		A30OllamaURL:    strings.TrimRight(envStr("A30_OLLAMA_URL", "http://10.20.100.10:11434"), "/"),
-		GTXOllamaURL:    strings.TrimRight(envStr("GTX_OLLAMA_URL", "http://192.168.30.178:11434"), "/"),
-		IPIntelURL:      strings.TrimRight(envStr("IP_INTEL_URL", "http://10.20.100.117:8899"), "/"),
-		NeuropetraURL:   strings.TrimRight(envStr("NEUROPETRA_BASE_URL", "http://10.20.100.117:3000"), "/"),
-		GotenbergURL:    strings.TrimRight(envStr("GOTENBERG_URL", "http://gotenberg-staging:3000"), "/"),
-		IRISBaseURL:     strings.TrimRight(envStr("ASOC_IRIS_BASE_URL", "https://10.20.100.66"), "/"),
-		AuthEnabled:     envBool("AUTH_ENABLED", true),
-		SessionTTLHours: envInt("SESSION_TTL_HOURS", 168),
-		CookieSecure:    envBool("COOKIE_SECURE", false),
+		Host:              envStr("HOST", "0.0.0.0"),
+		Port:              port,
+		StaticDir:         envStr("STATIC_DIR", "./web/dist"),
+		DatabaseURL:       strings.TrimSpace(os.Getenv("DATABASE_URL")),
+		PGHost:            strings.TrimSpace(os.Getenv("PGHOST")),
+		PGPort:            envInt("PGPORT", 5432),
+		PGDatabase:        envStr("PGDATABASE", envStr("POSTGRES_DB", "diptera_v3")),
+		PGUser:            envStr("PGUSER", envStr("POSTGRES_USER", "diptera")),
+		PGPassword:        os.Getenv("PGPASSWORD"),
+		PGSSL:             envBool("PGSSL", false),
+		MasterKey:         strings.TrimSpace(os.Getenv("DIPTERA_MASTER_KEY")),
+		SandboxMode:       envBool("SANDBOX_MODE", true),
+		A30OllamaURL:      strings.TrimRight(envStr("A30_OLLAMA_URL", "http://10.20.100.10:11434"), "/"),
+		GTXOllamaURL:      strings.TrimRight(envStr("GTX_OLLAMA_URL", "http://192.168.30.178:11434"), "/"),
+		IPIntelURL:        strings.TrimRight(envStr("IP_INTEL_URL", "http://10.20.100.117:8899"), "/"),
+		NeuropetraURL:     strings.TrimRight(envStr("NEUROPETRA_BASE_URL", "http://10.20.100.117:3000"), "/"),
+		GotenbergURL:      strings.TrimRight(envStr("GOTENBERG_URL", "http://gotenberg-staging:3000"), "/"),
+		IRISBaseURL:       strings.TrimRight(envStr("ASOC_IRIS_BASE_URL", "https://10.20.100.66"), "/"),
+		AuthEnabled:       envBool("AUTH_ENABLED", true),
+		SessionTTLHours:   envInt("SESSION_TTL_HOURS", 168),
+		CookieSecure:      envBool("COOKIE_SECURE", false),
+		AdminUsername:     envStr("ADMIN_USERNAME", "admin"),
+		AdminPassword:     envStr("ADMIN_PASSWORD", "admin123"),
+		AdminPasswordHash: strings.TrimSpace(os.Getenv("ADMIN_PASSWORD_HASH")),
+		AdminDisplayName:  envStr("ADMIN_DISPLAY_NAME", "Administrator"),
+		WazuhIndexerURL:   strings.TrimRight(strings.TrimSpace(os.Getenv("WAZUH_INDEXER_URL")), "/"),
+		WazuhUsername:     strings.TrimSpace(os.Getenv("WAZUH_USERNAME")),
+		WazuhPassword:     os.Getenv("WAZUH_PASSWORD"),
+		WazuhIndexPattern: envStr("WAZUH_INDEX_PATTERN", "wazuh-alerts-*"),
+		WazuhVerifyTLS:    envBool("WAZUH_VERIFY_TLS", false),
 	}
 	if cfg.PGPassword == "" {
 		cfg.PGPassword = os.Getenv("POSTGRES_PASSWORD")

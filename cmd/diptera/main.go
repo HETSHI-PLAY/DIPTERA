@@ -11,9 +11,12 @@ import (
 	"time"
 
 	"github.com/HETSHI-PLAY/diptera/internal/api"
+	"github.com/HETSHI-PLAY/diptera/internal/audit"
+	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
 	"github.com/HETSHI-PLAY/diptera/internal/crypto"
 	"github.com/HETSHI-PLAY/diptera/internal/db"
+	"github.com/HETSHI-PLAY/diptera/internal/sse"
 )
 
 func main() {
@@ -38,6 +41,11 @@ func main() {
 	if err != nil {
 		log.Fatalf("connect database: %v", err)
 	}
+
+	authStore := auth.NewStore(pool, cfg.SessionTTLHours)
+	auditRec := audit.NewRecorder(pool)
+	sseHub := sse.NewHub()
+
 	if pool != nil {
 		defer pool.Close()
 		if err := db.RunMigrations(ctx, pool); err != nil {
@@ -46,12 +54,18 @@ func main() {
 		if err := db.SeedDefaults(ctx, pool, cfg); err != nil {
 			log.Fatalf("seed defaults: %v", err)
 		}
-		log.Println("[INFO] PostgreSQL connected, migrations and defaults verified")
+		if err := authStore.EnsureBootstrapAdmin(ctx, cfg); err != nil {
+			log.Fatalf("bootstrap admin: %v", err)
+		}
+		log.Println("[INFO] PostgreSQL connected, migrations, defaults & bootstrap admin verified")
 	}
 
 	router := api.NewRouter(api.Dependencies{
 		Config: cfg,
 		Pool:   pool,
+		Auth:   authStore,
+		Audit:  auditRec,
+		SSE:    sseHub,
 	})
 
 	srv := &http.Server{
@@ -62,7 +76,7 @@ func main() {
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("[INFO] Diptera v3 server listening on http://%s (sandbox=%v)", cfg.ListenAddr(), cfg.SandboxMode)
+		log.Printf("[INFO] Diptera v3 server listening on http://%s (sandbox=%v auth=%v)", cfg.ListenAddr(), cfg.SandboxMode, cfg.AuthEnabled)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			errCh <- err
 		}

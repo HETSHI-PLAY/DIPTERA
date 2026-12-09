@@ -9,7 +9,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HETSHI-PLAY/diptera/internal/audit"
+	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/HETSHI-PLAY/diptera/internal/sse"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -19,6 +22,9 @@ import (
 type Dependencies struct {
 	Config config.Config
 	Pool   *pgxpool.Pool
+	Auth   *auth.Store
+	Audit  *audit.Recorder
+	SSE    *sse.Hub
 }
 
 // NewRouter constructs the chi HTTP router with security headers, gzip, API routes, and SPA fallback.
@@ -28,8 +34,61 @@ func NewRouter(deps Dependencies) http.Handler {
 	r.Use(SecurityHeaders)
 	r.Use(Gzip)
 
+	// Public endpoints
 	r.Get("/healthz", handleHealthz(deps))
 	r.Get("/api/v3/meta", handleMeta(deps))
+	r.Post("/api/auth/login", handleLogin(deps))
+	r.Post("/api/auth/logout", handleLogout(deps))
+
+	// Authenticated routes (Admin + Analyst)
+	r.Group(func(pr chi.Router) {
+		pr.Use(auth.RequireAuth(deps.Auth, deps.Config.AuthEnabled))
+
+		pr.Get("/api/auth/me", handleAuthMe(deps))
+		pr.Post("/api/auth/password", handleChangePassword(deps))
+		pr.Get("/api/auth/avatar", handleGetAvatar(deps))
+		pr.Put("/api/auth/avatar", handlePutAvatar(deps))
+		pr.Delete("/api/auth/avatar", handleDeleteAvatar(deps))
+
+		if deps.SSE != nil {
+			pr.Get("/api/v3/events", deps.SSE.ServeHTTP)
+		}
+
+		pr.Get("/api/counters", handleGetCounters(deps))
+		pr.Post("/api/counters/reserve", handleReserveCounter(deps))
+		pr.Post("/api/counters/sync", handleSyncCounter(deps))
+
+		pr.Get("/api/queue", handleQueueList(deps))
+		pr.Post("/api/queue/enqueue", handleQueueEnqueue(deps))
+		pr.Post("/api/v3/queue/enqueue", handleQueueEnqueue(deps))
+		pr.Post("/api/queue/{id}/cancel", handleQueueCancel(deps))
+		pr.Post("/api/queue/{id}/retry", handleQueueRetry(deps))
+		pr.Post("/api/queue/purge", handleQueuePurge(deps))
+
+		pr.Get("/api/history", handleHistoryList(deps))
+		pr.Post("/api/history", handleHistoryUpsert(deps))
+		pr.Get("/api/history/{id}", handleHistoryGet(deps))
+		pr.Delete("/api/history/{id}", handleHistoryDelete(deps))
+
+		pr.Get("/api/rejections", handleRejectionsList(deps))
+		pr.Post("/api/rejections", handleRejectionCreate(deps))
+		pr.Post("/api/rejections/{id}/complete", handleRejectionComplete(deps))
+
+		pr.Get("/api/stats", handleStats(deps))
+		pr.Get("/api/audit", handleAuditList(deps))
+
+		pr.Post("/api/wazuh/hits", handleWazuhHits(deps))
+		pr.Post("/api/wazuh/test", handleWazuhTest(deps))
+
+		// Admin-only routes
+		pr.Group(func(ar chi.Router) {
+			ar.Use(auth.RequireAdmin)
+			ar.Get("/api/users", handleListUsers(deps))
+			ar.Post("/api/users", handleCreateUser(deps))
+			ar.Put("/api/users/{id}", handleUpdateUser(deps))
+			ar.Delete("/api/users/{id}", handleDeleteUser(deps))
+		})
+	})
 
 	if deps.Config.StaticDir != "" {
 		if info, err := os.Stat(deps.Config.StaticDir); err == nil && info.IsDir() {
@@ -115,7 +174,7 @@ func handleMeta(deps Dependencies) http.HandlerFunc {
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
-			"version":           "3.0.0-alpha.0",
+			"version":           "3.0.0-alpha.1",
 			"sandboxMode":       deps.Config.SandboxMode,
 			"neuropetraBaseUrl": deps.Config.NeuropetraURL,
 			"ipIntelUrl":        deps.Config.IPIntelURL,

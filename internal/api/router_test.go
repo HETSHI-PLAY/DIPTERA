@@ -11,13 +11,14 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
 )
 
 func TestHealthzAndSecurityHeaders(t *testing.T) {
 	cfg := config.Load()
 	cfg.StaticDir = ""
-	router := NewRouter(Dependencies{Config: cfg})
+	router := NewRouter(Dependencies{Config: cfg, Auth: auth.NewStore(nil, 168)})
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	rec := httptest.NewRecorder()
@@ -45,6 +46,22 @@ func TestHealthzAndSecurityHeaders(t *testing.T) {
 	}
 }
 
+func TestProtectedEndpointsRequireAuth(t *testing.T) {
+	cfg := config.Load()
+	cfg.StaticDir = ""
+	cfg.AuthEnabled = true
+	router := NewRouter(Dependencies{Config: cfg, Auth: auth.NewStore(nil, 168)})
+
+	for _, path := range []string{"/api/auth/me", "/api/queue", "/api/users"} {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		rec := httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("expected 401 on unauthenticated %s, got %d", path, rec.Code)
+		}
+	}
+}
+
 func TestGzipAndSPAFallback(t *testing.T) {
 	tmpDir := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(tmpDir, "assets"), 0o755); err != nil {
@@ -59,7 +76,7 @@ func TestGzipAndSPAFallback(t *testing.T) {
 
 	cfg := config.Load()
 	cfg.StaticDir = tmpDir
-	router := NewRouter(Dependencies{Config: cfg})
+	router := NewRouter(Dependencies{Config: cfg, Auth: auth.NewStore(nil, 168)})
 
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
 	req.Header.Set("Accept-Encoding", "gzip")
@@ -85,7 +102,6 @@ func TestGzipAndSPAFallback(t *testing.T) {
 		t.Fatalf("unexpected HTML payload: %s", string(unzipped))
 	}
 
-	// Immutable cache on /assets/*
 	assetReq := httptest.NewRequest(http.MethodGet, "/assets/app.js", nil)
 	assetRec := httptest.NewRecorder()
 	router.ServeHTTP(assetRec, assetReq)

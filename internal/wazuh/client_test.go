@@ -1,0 +1,60 @@
+package wazuh
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestQueryHitsAggregationOnly(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasSuffix(r.URL.Path, "/_search") {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		raw, _ := io.ReadAll(r.Body)
+		var q map[string]any
+		if err := json.Unmarshal(raw, &q); err != nil {
+			t.Fatalf("invalid search JSON: %v", err)
+		}
+		if q["size"] != float64(0) {
+			t.Fatalf("expected size=0 (no raw rows), got %v", q["size"])
+		}
+		if q["track_total_hits"] != true {
+			t.Fatalf("expected track_total_hits=true")
+		}
+
+		w.Header().Set("Content-Type", "application/json")
+		if strings.Contains(r.URL.Path, "petra") {
+			_, _ = w.Write([]byte(`{"hits":{"total":{"value":42}}}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"hits":{"total":{"value":18}}}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{
+		IndexerURL: srv.URL,
+		TenantIndexers: []TenantIndexer{
+			{ID: "petra", Name: "Petra", Pattern: "wazuh-alerts-*4.x-petra-*"},
+			{ID: "sgu", Name: "SGU", Pattern: "wazuh-alerts-*4.x-sgu-*"},
+		},
+	})
+
+	resp, err := client.QueryHits(context.Background(), HitsRequest{
+		Severities: []string{"high", "critical"},
+		From:       "2026-12-09T00:00",
+	})
+	if err != nil {
+		t.Fatalf("QueryHits failed: %v", err)
+	}
+	if resp.Total != 60 {
+		t.Fatalf("expected total 60, got %d", resp.Total)
+	}
+	if len(resp.Tenants) != 2 || resp.Tenants[0].Count != 42 || resp.Tenants[1].Count != 18 {
+		t.Fatalf("unexpected tenant breakdown: %+v", resp.Tenants)
+	}
+}
