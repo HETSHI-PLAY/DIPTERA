@@ -175,15 +175,33 @@ func extractRawObjects(trimmed string) ([]map[string]any, error) {
 		return unwrapJSONValue(single), nil
 	}
 
-	// 2. Sequential / NDJSON stream decoder
+	// 2. Sequential / NDJSON stream decoder + line-by-line salvage if corrupt lines exist in middle
 	dec := json.NewDecoder(strings.NewReader(trimmed))
 	var out []map[string]any
+	streamOK := true
 	for dec.More() {
 		var val any
 		if err := dec.Decode(&val); err != nil {
+			streamOK = false
 			break
 		}
 		out = append(out, unwrapJSONValue(val)...)
+	}
+	if !streamOK || len(out) == 0 {
+		var salvaged []map[string]any
+		for _, line := range strings.Split(trimmed, "\n") {
+			lt := strings.TrimSpace(line)
+			if lt == "" || (!strings.HasPrefix(lt, "{") && !strings.HasPrefix(lt, "[")) {
+				continue
+			}
+			var val any
+			if err := json.Unmarshal([]byte(lt), &val); err == nil {
+				salvaged = append(salvaged, unwrapJSONValue(val)...)
+			}
+		}
+		if len(salvaged) > len(out) {
+			out = salvaged
+		}
 	}
 	if len(out) > 0 {
 		return out, nil
@@ -244,9 +262,12 @@ func normalizeSingleAlert(m map[string]any) ParsedAlert {
 	dataMap := mapVal(m, "data")
 	ruleMap := mapVal(m, "rule")
 	agentMap := mapVal(m, "agent")
+	hostMap := mapVal(m, "host")
+	sourceMap := mapVal(m, "source")
 	predecMap := mapVal(m, "predecoder")
 	mgrMap := mapVal(m, "manager")
 	vulMap := mapVal(dataMap, "vulnerability")
+	topVulMap := mapVal(m, "vulnerability")
 
 	fullLog := firstNonEmpty(strVal(m, "full_log"), strVal(m, "fullLog"), strVal(dataMap, "full_log"))
 	// Strip previous_output section if present so HAProxy canonical IP comes only from current event
@@ -260,6 +281,7 @@ func normalizeSingleAlert(m map[string]any) ParsedAlert {
 	structuredIP := firstNonEmpty(
 		strVal(dataMap, "srcip"),
 		strVal(dataMap, "src_ip"),
+		strVal(sourceMap, "ip"),
 		strVal(m, "srcip"),
 		strVal(m, "src_ip"),
 	)
@@ -322,7 +344,7 @@ func normalizeSingleAlert(m map[string]any) ParsedAlert {
 	// Collect CVEs
 	cveSet := map[string]struct{}{}
 	var cves []string
-	for _, candidate := range []string{strVal(vulMap, "cve"), strVal(ruleMap, "description"), fullLog} {
+	for _, candidate := range []string{strVal(vulMap, "cve"), strVal(topVulMap, "cve"), strVal(topVulMap, "id"), strVal(ruleMap, "description"), fullLog} {
 		for _, hit := range cveRe.FindAllString(candidate, -1) {
 			up := strings.ToUpper(hit)
 			if _, ok := cveSet[up]; !ok {
@@ -348,7 +370,7 @@ func normalizeSingleAlert(m map[string]any) ParsedAlert {
 		RuleLevel:       intVal(ruleMap, "level"),
 		RuleDescription: firstNonEmpty(strVal(ruleMap, "description"), strVal(m, "rule_description")),
 		RuleGroups:      groups,
-		AgentName:       firstNonEmpty(strVal(agentMap, "name"), strVal(m, "agent_name")),
+		AgentName:       firstNonEmpty(strVal(agentMap, "name"), strVal(m, "agent"), strVal(m, "agent_name"), strVal(hostMap, "name"), strVal(m, "hostname")),
 		AgentIP:         strVal(agentMap, "ip"),
 		PredecoderHost:  strVal(predecMap, "hostname"),
 		ManagerName:     strVal(mgrMap, "name"),

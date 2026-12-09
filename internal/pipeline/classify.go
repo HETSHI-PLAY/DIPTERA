@@ -104,6 +104,7 @@ var (
 	exploitRe     = regexp.MustCompile(`(?i)(?:union\s+select|select\s+.*from|or\s+1=1|<script\b|onerror=|onload=|\.\./\.\./|/etc/passwd|cmd\.exe|/bin/sh|\$\{jndi:|eval\(|base64_decode|xp_cmdshell)`)
 	scannerUARe   = regexp.MustCompile(`(?i)\b(?:sqlmap|nikto|nuclei|wpscan|ffuf|gobuster|dirb|dirbuster|nmap|masscan|acunetix|nessus|zgrab)\b`)
 	webScanRe     = regexp.MustCompile(`(?i)\b(?:400|403|404|scan|probe|crawler|fuzz|directory)\b`)
+	sshBruteRe    = regexp.MustCompile(`(?i)\b(?:sshd|ssh\b.*brute|brute\s*force|authentication\s+fail(?:ed|ure)|invalid\s+user|failed\s+password|maximum\s+authentication\s+attempts)\b`)
 	http5xxRe     = regexp.MustCompile(`(?i)(?:http\s*500|500\s+error|internal\s+server\s+error|web\s+server\s+500)`)
 )
 
@@ -155,6 +156,7 @@ func ClassifyBatch(tenant string, batch BatchParseResult, maxAbuseScore int) Cas
 	judolHits := 0
 	hasExploit := false
 	hasScanner := false
+	hasSSHBrute := false
 	hasHTTP500 := false
 	hasNon500Attack := false
 	hasCVE := len(batch.CVEs) > 0
@@ -163,7 +165,7 @@ func ClassifyBatch(tenant string, batch BatchParseResult, maxAbuseScore int) Cas
 		if a.RuleLevel > maxLevel {
 			maxLevel = a.RuleLevel
 		}
-		combined := strings.Join([]string{a.RuleDescription, a.Endpoint, a.FullLog}, " ")
+		combined := strings.Join([]string{a.RuleDescription, a.Endpoint, a.FullLog, strings.Join(a.RuleGroups, " ")}, " ")
 		if strictJudolRe.MatchString(combined) {
 			judolHits++
 		}
@@ -172,6 +174,9 @@ func ClassifyBatch(tenant string, batch BatchParseResult, maxAbuseScore int) Cas
 		}
 		if scannerUARe.MatchString(a.UserAgent) || scannerUARe.MatchString(a.FullLog) {
 			hasScanner = true
+		}
+		if sshBruteRe.MatchString(combined) || a.RuleID == "5763" || a.RuleID == "5712" || a.RuleID == "5503" {
+			hasSSHBrute = true
 		}
 		if a.RuleID == "31162" || a.HTTPStatus >= 500 || http5xxRe.MatchString(a.RuleDescription) {
 			hasHTTP500 = true
@@ -190,7 +195,7 @@ func ClassifyBatch(tenant string, batch BatchParseResult, maxAbuseScore int) Cas
 	classification := "False Positive"
 	dominantVector := "Web / Network Activity"
 
-	isPure500 := hasHTTP500 && !hasExploit && !hasScanner && !isJudolCase && !hasNon500Attack && maxAbuseScore <= 0
+	isPure500 := hasHTTP500 && !hasExploit && !hasScanner && !hasSSHBrute && !isJudolCase && !hasNon500Attack && maxAbuseScore <= 0
 
 	switch {
 	case hasCVE && !hasExploit && !isJudolCase:
@@ -208,7 +213,12 @@ func ClassifyBatch(tenant string, batch BatchParseResult, maxAbuseScore int) Cas
 		alertCategory = "app_error"
 		classification = "False Positive"
 		dominantVector = "Web Application Anomaly / Application Error (HTTP 500)"
-	case hasExploit || hasScanner || maxAbuseScore > 0 || hasNon500Attack:
+	case hasSSHBrute && !hasExploit && !hasScanner:
+		alertType = "attack"
+		alertCategory = "attack"
+		classification = "True Positive"
+		dominantVector = "SSH Brute Force / Authentication Attack"
+	case hasExploit || hasScanner || hasSSHBrute || maxAbuseScore > 0 || hasNon500Attack:
 		alertType = "attack"
 		alertCategory = "attack"
 		classification = "True Positive"

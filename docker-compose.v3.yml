@@ -1,0 +1,69 @@
+# Production Cutover Compose for Diptera v3 Standalone (:8787)
+# Only deploy via this file AFTER UAT passes on staging (:8788), pg_dump backup is complete,
+# and Diptera v2 container (`diptera`) has been stopped cleanly.
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: diptera-postgres
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-diptera}"
+      POSTGRES_USER: "${POSTGRES_USER:-diptera}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-diptera_secret_change_me}"
+    volumes:
+      - diptera_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-diptera} -d ${POSTGRES_DB:-diptera}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  gotenberg:
+    image: gotenberg/gotenberg:8
+    container_name: diptera-gotenberg
+    restart: unless-stopped
+
+  diptera:
+    build:
+      context: .
+      dockerfile: Dockerfile.v3
+    image: diptera:v3-prod
+    container_name: diptera-v3
+    depends_on:
+      postgres:
+        condition: service_healthy
+      gotenberg:
+        condition: service_started
+    ports:
+      - "${APP_PORT:-8787}:8787"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8787"
+      STATIC_DIR: "/app/web/dist"
+      SANDBOX_MODE: "${SANDBOX_MODE:-false}"
+      DIPTERA_MASTER_KEY: "${DIPTERA_MASTER_KEY:?DIPTERA_MASTER_KEY is required in production}"
+      PGHOST: "postgres"
+      PGPORT: "5432"
+      PGDATABASE: "${POSTGRES_DB:-diptera}"
+      PGUSER: "${POSTGRES_USER:-diptera}"
+      PGPASSWORD: "${POSTGRES_PASSWORD:-diptera_secret_change_me}"
+      AUTH_ENABLED: "${AUTH_ENABLED:-true}"
+      SESSION_TTL_HOURS: "${SESSION_TTL_HOURS:-168}"
+      COOKIE_SECURE: "${COOKIE_SECURE:-false}"
+      A30_OLLAMA_URL: "${A30_OLLAMA_URL:-http://10.20.100.10:11434}"
+      GTX_OLLAMA_URL: "${GTX_OLLAMA_URL:-http://192.168.30.178:11434}"
+      IP_INTEL_URL: "${IP_INTEL_URL:-http://10.20.100.117:8899}"
+      NEUROPETRA_BASE_URL: "${NEUROPETRA_BASE_URL:-http://10.20.100.117:3000}"
+      GOTENBERG_URL: "${GOTENBERG_URL:-http://gotenberg:3000}"
+      ASOC_IRIS_BASE_URL: "${ASOC_IRIS_BASE_URL:-https://10.20.100.66}"
+      IRIS_API_KEY: "${IRIS_API_KEY:-}"
+      WAZUH_INDEXER_URL: "${WAZUH_INDEXER_URL:-}"
+      WAZUH_USERNAME: "${WAZUH_USERNAME:-}"
+      WAZUH_PASSWORD: "${WAZUH_PASSWORD:-}"
+      WAZUH_INDEX_PATTERN: "${WAZUH_INDEX_PATTERN:-wazuh-alerts-*}"
+      WAZUH_VERIFY_TLS: "${WAZUH_VERIFY_TLS:-false}"
+    restart: unless-stopped
+
+volumes:
+  diptera_pgdata:
