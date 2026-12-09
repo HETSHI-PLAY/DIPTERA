@@ -10,9 +10,11 @@ import (
 	"time"
 
 	"github.com/HETSHI-PLAY/diptera/internal/ai"
+	"github.com/HETSHI-PLAY/diptera/internal/approval"
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/HETSHI-PLAY/diptera/internal/delivery"
 	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
 	"github.com/HETSHI-PLAY/diptera/internal/sse"
 	"github.com/go-chi/chi/v5"
@@ -22,14 +24,18 @@ import (
 
 // Dependencies groups runtime components needed by the HTTP router.
 type Dependencies struct {
-	Config   config.Config
-	Pool     *pgxpool.Pool
-	Auth     *auth.Store
-	Audit    *audit.Recorder
-	SSE      *sse.Hub
-	GPUSched *ai.GPUScheduler
-	Ollama   *ai.OllamaClient
-	Worker   *pipeline.Worker
+	Config        config.Config
+	Pool          *pgxpool.Pool
+	Auth          *auth.Store
+	Audit         *audit.Recorder
+	SSE           *sse.Hub
+	GPUSched      *ai.GPUScheduler
+	Ollama        *ai.OllamaClient
+	Worker        *pipeline.Worker
+	Approvals     *approval.Service
+	DeadlineSched *approval.DeadlineScheduler
+	Delivery      *delivery.Orchestrator
+	GoogleOAuth   *delivery.GoogleOAuthManager
 }
 
 // NewRouter constructs the chi HTTP router with security headers, gzip, API routes, and SPA fallback.
@@ -44,6 +50,7 @@ func NewRouter(deps Dependencies) http.Handler {
 	r.Get("/api/v3/meta", handleMeta(deps))
 	r.Post("/api/auth/login", handleLogin(deps))
 	r.Post("/api/auth/logout", handleLogout(deps))
+	r.Get("/api/integrations/google/callback", handleGoogleOAuthCallback(deps))
 
 	// Authenticated routes (Admin + Analyst)
 	r.Group(func(pr chi.Router) {
@@ -86,6 +93,17 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Get("/api/gpus/{id}/models", handleDiscoverGPUModels(deps))
 		pr.Get("/api/presets", handleListPresets(deps))
 		pr.Get("/api/runs/{id}/steps", handleRunSteps(deps))
+		pr.Get("/api/runs/{id}/delivery", handleRunDeliveryList(deps))
+		pr.Post("/api/runs/{id}/delivery/{channel}/retry", handleRunDeliveryRetry(deps))
+
+		pr.Get("/api/approvals", handleApprovalsList(deps))
+		pr.Get("/api/approvals/{id}", handleApprovalGet(deps))
+		pr.Patch("/api/approvals/{id}", handleApprovalUpdateInline(deps))
+		pr.Post("/api/approvals/{id}/classification", handleApprovalClassificationSync(deps))
+		pr.Post("/api/approvals/{id}/decide", handleApprovalDecide(deps))
+		pr.Post("/api/approvals/check-deadlines", handleApprovalCheckDeadlines(deps))
+
+		pr.Get("/api/integrations/google/status", handleGoogleOAuthStatus(deps))
 
 		pr.Post("/api/wazuh/hits", handleWazuhHits(deps))
 		pr.Post("/api/wazuh/test", handleWazuhTest(deps))
@@ -97,6 +115,9 @@ func NewRouter(deps Dependencies) http.Handler {
 			ar.Post("/api/users", handleCreateUser(deps))
 			ar.Put("/api/users/{id}", handleUpdateUser(deps))
 			ar.Delete("/api/users/{id}", handleDeleteUser(deps))
+			ar.Post("/api/integrations/google/config", handleGoogleOAuthSaveConfig(deps))
+			ar.Get("/api/integrations/google/auth-url", handleGoogleOAuthAuthURL(deps))
+			ar.Post("/api/integrations/google/disconnect", handleGoogleOAuthDisconnect(deps))
 		})
 	})
 

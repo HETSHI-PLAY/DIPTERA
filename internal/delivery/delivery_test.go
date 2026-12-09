@@ -1,0 +1,169 @@
+package delivery
+
+import (
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+func TestMarkdownToHTMLAndHardCutPDFPreservesRawIP(t *testing.T) {
+	md := "# Laporan Insiden\n\n<script>alert(1)</script>\n\n| IP | Aksi |\n| --- | --- |\n| 185.220.101.44 | Blokir |\n\n- **Status:** True Positive"
+	htmlOut := BuildPDFDocumentHTML(md, "", "Test Case")
+
+	if !strings.Contains(htmlOut, "185.220.101.44") {
+		t.Fatalf("expected raw IP preserved, got %s", htmlOut)
+	}
+	if strings.Contains(htmlOut, "[.]") {
+		t.Fatalf("unexpected defanged IP in HTML output")
+	}
+	if strings.Contains(htmlOut, "<script>alert(1)</script>") {
+		t.Fatalf("unescaped script tag in HTML output")
+	}
+	if !strings.Contains(htmlOut, "@page { size: A4;") || !strings.Contains(htmlOut, "page-break-inside: avoid") {
+		t.Fatalf("missing hard-cut PDF CSS rules")
+	}
+}
+
+func TestGotenbergClientConvertHTML(t *testing.T) {
+	var seenFilename string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/forms/chromium/convert/html" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := r.ParseMultipartForm(10 << 20); err != nil {
+			t.Fatal(err)
+		}
+		files := r.MultipartForm.File["files"]
+		if len(files) > 0 {
+			seenFilename = files[0].Filename
+		}
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write([]byte("%PDF-1.7\n%mock\n"))
+	}))
+	defer srv.Close()
+
+	c := NewGotenbergClient(srv.URL)
+	pdf, sim, err := c.ConvertHTML(context.Background(), "<html><body>ok</body></html>", false)
+	if err != nil {
+		t.Fatalf("ConvertHTML failed: %v", err)
+	}
+	if sim || seenFilename != "index.html" || !strings.HasPrefix(string(pdf), "%PDF-") {
+		t.Fatalf("unexpected ConvertHTML result: sim=%v file=%q len=%d", sim, seenFilename, len(pdf))
+	}
+}
+
+func TestSendReportEmailSandboxBuildsMIMENoDial(t *testing.T) {
+	mime := BuildMIMEMessage(
+		[]string{"soc@example.com"},
+		[]string{"client@example.com"},
+		"[HIGH] Alert Test",
+		"<p>Laporan siap</p>",
+		"case-1.pdf",
+		[]byte("%PDF-1.4\nmock"),
+	)
+	raw := string(mime)
+	if !strings.Contains(raw, "multipart/mixed") || !strings.Contains(raw, "application/pdf; name=\"case-1.pdf\"") {
+		t.Fatalf("invalid MIME payload:\n%s", raw)
+	}
+
+	ref, sim, err := SendReportEmail(context.Background(), SMTPConfig{}, []string{"c@tenant.id"}, "Test", "<p>Hi</p>", "r.pdf", []byte("%PDF-1.4"), true)
+	if err != nil || !sim || !strings.Contains(ref, "sandbox:email:") {
+		t.Fatalf("unexpected sandbox email result: ref=%q sim=%v err=%v", ref, sim, err)
+	}
+}
+
+func TestGoogleOAuthRefreshDriveAndSheets(t *testing.T) {
+	var refreshCalls, driveSearchCalls, drivePatchCalls, sheetsAppendCalls, sheetsSortCalls atomic.Int32
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/token":
+			refreshCalls.Add(1)
+			_, _ = w.Write([]byte(`{"access_token":"fresh-tok-123","expires_in":3600,"token_type":"Bearer"}`))
+		case "/drive/v3/files":
+			driveSearchCalls.Add(1)
+			_, _ = w.Write([]byte(`{"files":[{"id":"file-99","name":"PETRA-0001 - Case"}]}`))
+		case "/upload/drive/v3/files/file-99":
+			drivePatchCalls.Add(1)
+			_, _ = w.Write([]byte(`{"id":"file-99","webViewLink":"https://drive.google.com/file/d/file-99/view"}`))
+		case "/v4/spreadsheets/sheet123/values/MTTD!A:I:append":
+			sheetsAppendCalls.Add(1)
+			body, _ := io.ReadAll(r.Body)
+			var p struct {
+				Values [][]string `json:"values"`
+			}
+			_ = json.Unmarshal(body, &p)
+			if len(p.Values) != 1 || len(p.Values[0]) != 9 {
+				t.Fatalf("expected 9-col row, got %+v", p.Values)
+			}
+			_, _ = w.Write([]byte(`{"updates":{"updatedRows":1}}`))
+		case "/v4/spreadsheets/sheet123":
+			_, _ = w.Write([]byte(`{"sheets":[{"properties":{"sheetId":42,"title":"MTTD"}}]}`))
+		case "/v4/spreadsheets/sheet123:batchUpdate":
+			sheetsSortCalls.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+
+	mgr := NewGoogleOAuthManager(nil)
+	mgr.SetEndpoints(srv.URL+"/auth", srv.URL+"/token", srv.URL+"/userinfo")
+	_ = mgr.SaveClientConfig(context.Background(), GoogleOAuthClientConfig{
+		ClientID: "cid", ClientSecret: "csec", RedirectURI: "http://localhost/cb",
+	}, "admin")
+	_ = mgr.SaveTokens(context.Background(), GoogleOAuthTokens{
+		AccessToken:  "expired-tok",
+		RefreshToken: "refresh-abc",
+		Expiry:       time.Now().Add(-5 * time.Minute),
+	}, "admin")
+
+	tok, err := mgr.GetAccessToken(context.Background())
+	if err != nil || tok != "fresh-tok-123" || refreshCalls.Load() != 1 {
+		t.Fatalf("OAuth auto-refresh failed: tok=%q err=%v calls=%d", tok, err, refreshCalls.Load())
+	}
+
+	drv := NewGoogleDriveClient(srv.URL)
+	fid, url, sim, err := drv.UpsertGoogleDoc(context.Background(), tok, "folder-1", "PETRA-0001 - Case", "<h1>Hi</h1>", false)
+	if err != nil || sim || fid != "file-99" || !strings.Contains(url, "file-99") || drivePatchCalls.Load() != 1 {
+		t.Fatalf("Drive upsert failed: fid=%q url=%q err=%v search=%d patch=%d", fid, url, err, driveSearchCalls.Load(), drivePatchCalls.Load())
+	}
+
+	sh := NewGoogleSheetsClient(srv.URL)
+	row := FormatMTTDRow(MTTDRow{
+		WazuhID:        "wz-1",
+		Tenant:         "petra",
+		WazuhTimestamp: time.Now().Add(-2 * time.Minute),
+		DetectedTime:   time.Now().Add(-1 * time.Minute),
+		IRISCaseID:     "901",
+		IRISClosedTime: time.Now(),
+	})
+	ref, sim, err := sh.AppendAndSort(context.Background(), tok, "sheet123", "MTTD", row, false)
+	if err != nil || sim || !strings.Contains(ref, "sheet123") || sheetsAppendCalls.Load() != 1 || sheetsSortCalls.Load() != 1 {
+		t.Fatalf("Sheets append+sort failed: ref=%q err=%v app=%d sort=%d", ref, err, sheetsAppendCalls.Load(), sheetsSortCalls.Load())
+	}
+}
+
+func TestTelegramAndIdempotencyKey(t *testing.T) {
+	k1 := IdempotencyKey("run_1", "email_smtp", "1001")
+	k2 := IdempotencyKey("run_1", "email_smtp", "1001")
+	k3 := IdempotencyKey("run_1", "gdoc_drive", "1001")
+	if k1 != k2 || k1 == k3 || len(k1) != 32 {
+		t.Fatalf("unexpected IdempotencyKey behavior: k1=%s k2=%s k3=%s", k1, k2, k3)
+	}
+
+	tg := NewTelegramClient("")
+	ref, sim, err := tg.SendMessage(context.Background(), "", "", "Alert Non-TP test", true)
+	if err != nil || !sim || !strings.Contains(ref, "sandbox:telegram:") {
+		t.Fatalf("unexpected sandbox Telegram result: ref=%q sim=%v err=%v", ref, sim, err)
+	}
+}

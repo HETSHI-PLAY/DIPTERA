@@ -102,17 +102,33 @@ func Run3Stage(ctx context.Context, sched *GPUScheduler, client *OllamaClient, i
 		res.ThreatIntent = st1.Output
 	}
 
-	// Stage 2: Report Synthesis (Mandatory)
-	prompt2 := strings.ReplaceAll(in.Stage2Prompt, "{{red_sage_intent}}", nonEmptyOr(res.ThreatIntent, "Tidak ada profil intent tambahan."))
-	st2, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_2", in.Stage2, prompt2, in.SandboxMode, in.ForceLiveAI, in.SandboxDraft)
-	res.Stages = append(res.Stages, st2)
-	if in.OnStage != nil {
-		in.OnStage(st2)
+	// Stage 2: Report Synthesis (skipped only on direct Stage-3 revision when existing draft is provided)
+	var draft string
+	if !in.Stage2.Enabled && in.SandboxDraft != "" {
+		st2 := StageOutcome{
+			StepKey:   "ai_stage_2",
+			Status:    "skipped",
+			GPUUsed:   in.PrimaryGPU.ID,
+			ModelUsed: in.Stage2.Model,
+			Output:    "Stage 2 bypassed (revising existing draft)",
+		}
+		res.Stages = append(res.Stages, st2)
+		if in.OnStage != nil {
+			in.OnStage(st2)
+		}
+		draft = in.SandboxDraft
+	} else {
+		prompt2 := strings.ReplaceAll(in.Stage2Prompt, "{{red_sage_intent}}", nonEmptyOr(res.ThreatIntent, "Tidak ada profil intent tambahan."))
+		st2, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_2", in.Stage2, prompt2, in.SandboxMode, in.ForceLiveAI, in.SandboxDraft)
+		res.Stages = append(res.Stages, st2)
+		if in.OnStage != nil {
+			in.OnStage(st2)
+		}
+		if err != nil {
+			return res, err
+		}
+		draft = st2.Output
 	}
-	if err != nil {
-		return res, err
-	}
-	draft := st2.Output
 
 	// Stage 3: Editor & Revision (Optional bypass)
 	if !in.Stage3.Enabled {

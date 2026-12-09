@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,9 +20,15 @@ import (
 	"github.com/HETSHI-PLAY/diptera/internal/enrich"
 	"github.com/HETSHI-PLAY/diptera/internal/iris"
 	"github.com/HETSHI-PLAY/diptera/internal/sse"
+	"github.com/HETSHI-PLAY/diptera/internal/stats"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
+
+// DeliveryTrigger decouples post-approval / SOC delivery orchestration from internal/pipeline.
+type DeliveryTrigger interface {
+	DeliverRun(ctx context.Context, runID string) error
+}
 
 // Worker executes queued pipeline_runs in the background with per-GPU scheduling and crash recovery.
 type Worker struct {
@@ -32,9 +39,17 @@ type Worker struct {
 	enricher *enrich.Enricher
 	iris     *iris.Client
 	sseHub   *sse.Hub
+	delivery DeliveryTrigger
 	workerID string
 	kickCh   chan struct{}
 	wg       sync.WaitGroup
+}
+
+// SetDeliveryTrigger attaches the idempotent delivery orchestrator for auto-delivered workspaces.
+func (w *Worker) SetDeliveryTrigger(d DeliveryTrigger) {
+	if w != nil {
+		w.delivery = d
+	}
 }
 
 type claimedRun struct {
@@ -390,22 +405,29 @@ func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 
 	if repeatOpts.RequireApproval {
 		approvalID := "apr_" + strings.TrimPrefix(run.ID, "run_")
+		deadlineAt := w.computeApprovalDeadline(ctx)
 		apData, _ := json.Marshal(map[string]any{
-			"reportMarkdown":     cleanedMD,
-			"classification":     caseCtx.Classification,
+			"reportMarkdown":       cleanedMD,
+			"classification":       caseCtx.Classification,
 			"lockedClassification": caseCtx.Classification,
-			"ticketNumber":       run.TicketNumber,
+			"ticketNumber":         run.TicketNumber,
+			"deadlineAt":           deadlineAt.Format(time.RFC3339),
 		})
 		_, _ = w.pool.Exec(ctx, `
-			INSERT INTO approvals (id, workspace, status, job_id, iris_case_id, case_name, tenant, severity, created_by_user_id, created_by_name, data)
-			VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+			INSERT INTO approvals (id, workspace, status, job_id, iris_case_id, case_name, tenant, severity, created_by_user_id, created_by_name, deadline_at, data)
+			VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
 			ON CONFLICT (id) DO NOTHING`,
 			approvalID, run.Workspace, run.ID, irisCaseID, caseCtx.CaseName,
 			run.Tenant, caseCtx.Severity, nonEmptyStr(run.CreatedByID, "usr_admin"),
-			nonEmptyStr(run.CreatedByName, "Analis"), string(apData),
+			nonEmptyStr(run.CreatedByName, "Analis"), deadlineAt, string(apData),
 		)
 		if w.sseHub != nil {
-			w.sseHub.Publish("approval.created", map[string]any{"approvalId": approvalID, "runId": run.ID, "irisCaseId": irisCaseID})
+			w.sseHub.Publish("approval.created", map[string]any{
+				"approvalId": approvalID,
+				"runId":      run.ID,
+				"irisCaseId": irisCaseID,
+				"deadlineAt": deadlineAt.Format(time.RFC3339),
+			})
 		}
 	}
 
@@ -419,6 +441,12 @@ func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 		finalRunStatus, finalStep, irisCaseID, cleanedMD, caseCtx.Classification,
 		caseCtx.Severity, caseCtx.CaseName, string(ctxBytes), run.ID,
 	)
+
+	if !repeatOpts.RequireApproval && w.delivery != nil {
+		if dErr := w.delivery.DeliverRun(ctx, run.ID); dErr != nil {
+			log.Printf("[WARN] auto-delivery for run %s (%s): %v", run.ID, run.Workspace, dErr)
+		}
+	}
 
 	if w.sseHub != nil {
 		w.sseHub.Publish("queue.updated", map[string]any{"runId": run.ID, "status": finalRunStatus, "irisCaseId": irisCaseID})
@@ -539,6 +567,36 @@ func applyStageOverride(dst *ai.StageConfig, raw any) {
 	if v, ok := m["numCtx"].(float64); ok && v > 0 {
 		dst.NumCtx = int(v)
 	}
+}
+
+func (w *Worker) computeApprovalDeadline(ctx context.Context) time.Time {
+	hhmm := "18:00"
+	var raw []byte
+	if err := w.pool.QueryRow(ctx, `SELECT value_json FROM pipeline_configs WHERE key = 'runtime'`).Scan(&raw); err == nil {
+		var rt map[string]any
+		if json.Unmarshal(raw, &rt) == nil {
+			if s, ok := rt["approvalDeadlineWib"].(string); ok && strings.TrimSpace(s) != "" {
+				hhmm = strings.TrimSpace(s)
+			}
+		}
+	}
+	hour, min := 18, 0
+	parts := strings.Split(hhmm, ":")
+	if len(parts) == 2 {
+		if h, err := strconv.Atoi(parts[0]); err == nil && h >= 0 && h <= 23 {
+			hour = h
+		}
+		if m, err := strconv.Atoi(parts[1]); err == nil && m >= 0 && m <= 59 {
+			min = m
+		}
+	}
+	wib := stats.WIBLocation()
+	local := time.Now().In(wib)
+	target := time.Date(local.Year(), local.Month(), local.Day(), hour, min, 0, 0, wib)
+	if !local.Before(target) {
+		target = target.AddDate(0, 0, 1)
+	}
+	return target
 }
 
 func truncateStr(s string, max int) string {

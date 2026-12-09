@@ -12,14 +12,17 @@ import (
 
 	"github.com/HETSHI-PLAY/diptera/internal/ai"
 	"github.com/HETSHI-PLAY/diptera/internal/api"
+	"github.com/HETSHI-PLAY/diptera/internal/approval"
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
 	"github.com/HETSHI-PLAY/diptera/internal/crypto"
 	"github.com/HETSHI-PLAY/diptera/internal/db"
+	"github.com/HETSHI-PLAY/diptera/internal/delivery"
 	"github.com/HETSHI-PLAY/diptera/internal/enrich"
 	"github.com/HETSHI-PLAY/diptera/internal/iris"
 	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
+	"github.com/HETSHI-PLAY/diptera/internal/secrets"
 	"github.com/HETSHI-PLAY/diptera/internal/sse"
 )
 
@@ -34,7 +37,8 @@ func main() {
 		masterKey = "diptera-v3-staging-dev-master-key-change-me"
 		log.Println("[WARN] DIPTERA_MASTER_KEY not set; using staging sandbox fallback key")
 	}
-	if _, err := crypto.NewCipher(masterKey); err != nil {
+	cipher, err := crypto.NewCipher(masterKey)
+	if err != nil {
 		log.Fatalf("initialize secret cipher: %v", err)
 	}
 
@@ -49,11 +53,31 @@ func main() {
 	authStore := auth.NewStore(pool, cfg.SessionTTLHours)
 	auditRec := audit.NewRecorder(pool)
 	sseHub := sse.NewHub()
+	secretStore := secrets.NewStore(pool, cipher)
 	gpuSched := ai.NewGPUScheduler()
 	ollamaClient := ai.NewOllamaClient(180 * time.Second)
 	enricher := enrich.NewEnricher(cfg.IPIntelURL, cfg.SandboxMode)
 	irisClient := iris.NewClient(cfg.IRISBaseURL, os.Getenv("IRIS_API_KEY"), cfg.SandboxMode)
+
+	googleOAuth := delivery.NewGoogleOAuthManager(secretStore)
+	delivOrch := delivery.NewOrchestrator(
+		pool,
+		cfg,
+		irisClient,
+		delivery.NewGotenbergClient(cfg.GotenbergURL),
+		googleOAuth,
+		delivery.NewGoogleDriveClient(""),
+		delivery.NewGoogleSheetsClient(""),
+		delivery.NewTelegramClient(""),
+		secretStore,
+		sseHub,
+	)
+
 	worker := pipeline.NewWorker(pool, cfg, gpuSched, ollamaClient, enricher, irisClient, sseHub)
+	worker.SetDeliveryTrigger(delivOrch)
+
+	approvalSvc := approval.NewService(pool, cfg, irisClient, delivOrch, gpuSched, ollamaClient, auditRec, sseHub)
+	deadlineSched := approval.NewDeadlineScheduler(pool, cfg, irisClient, delivOrch, auditRec, sseHub)
 
 	if pool != nil {
 		defer pool.Close()
@@ -67,18 +91,23 @@ func main() {
 			log.Fatalf("bootstrap admin: %v", err)
 		}
 		worker.Start(ctx)
-		log.Println("[INFO] PostgreSQL connected, migrations, bootstrap admin & pipeline worker started")
+		deadlineSched.Start(ctx)
+		log.Println("[INFO] PostgreSQL connected, migrations, bootstrap admin, pipeline worker & deadline scheduler started")
 	}
 
 	router := api.NewRouter(api.Dependencies{
-		Config:   cfg,
-		Pool:     pool,
-		Auth:     authStore,
-		Audit:    auditRec,
-		SSE:      sseHub,
-		GPUSched: gpuSched,
-		Ollama:   ollamaClient,
-		Worker:   worker,
+		Config:        cfg,
+		Pool:          pool,
+		Auth:          authStore,
+		Audit:         auditRec,
+		SSE:           sseHub,
+		GPUSched:      gpuSched,
+		Ollama:        ollamaClient,
+		Worker:        worker,
+		Approvals:     approvalSvc,
+		DeadlineSched: deadlineSched,
+		Delivery:      delivOrch,
+		GoogleOAuth:   googleOAuth,
 	})
 
 	srv := &http.Server{
@@ -109,5 +138,7 @@ func main() {
 			log.Printf("[WARN] graceful shutdown error: %v", err)
 		}
 		worker.Wait()
+		approvalSvc.Wait()
+		deadlineSched.Wait()
 	}
 }
