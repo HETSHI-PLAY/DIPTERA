@@ -268,6 +268,7 @@ func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
 			return
 		}
 		irisCaseID = createdID
+		_, _ = w.pool.Exec(ctx, `UPDATE pipeline_runs SET iris_case_id = $1, updated_at = NOW() WHERE id = $2`, irisCaseID, run.ID)
 		w.recordStep(ctx, run.ID, "iris_create", "ok", time.Since(startIRIS).Milliseconds(), "", "", 0,
 			map[string]any{"customerId": caseCtx.CustomerID}, "", "iris_case_id="+irisCaseID, "")
 	}
@@ -597,6 +598,138 @@ func (w *Worker) computeApprovalDeadline(ctx context.Context) time.Time {
 		target = target.AddDate(0, 0, 1)
 	}
 	return target
+}
+
+// RetryStepResult describes how a failed run was resumed.
+type RetryStepResult struct {
+	RunID           string `json:"runId"`
+	RetriedStep     string `json:"retriedStep"`
+	Status          string `json:"status"`
+	ResumedDirectly bool   `json:"resumedDirectly"`
+}
+
+// RetryFromFailedStep resumes a failed pipeline run cleanly without duplicating DFIR-IRIS cases.
+func (w *Worker) RetryFromFailedStep(ctx context.Context, runID, requestedStep string) (RetryStepResult, error) {
+	if w == nil || w.pool == nil {
+		return RetryStepResult{}, errors.New("worker not initialized")
+	}
+
+	var ws, mode, tenant, ticket, irisID, status, md, cls, sev, caseName, curStep, createdByID, createdByName string
+	var repRaw, ctxRaw []byte
+	err := w.pool.QueryRow(ctx, `
+		SELECT workspace, mode, COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
+		       status, COALESCE(report_markdown,''), COALESCE(classification,''), COALESCE(severity,''),
+		       COALESCE(case_name,''), COALESCE(current_step,''), COALESCE(created_by_user_id,''), COALESCE(created_by_name,''),
+		       repeat_options_json, parsed_context_json
+		FROM pipeline_runs WHERE id = $1`, runID).Scan(
+		&ws, &mode, &tenant, &ticket, &irisID, &status, &md, &cls, &sev, &caseName, &curStep,
+		&createdByID, &createdByName, &repRaw, &ctxRaw,
+	)
+	if err != nil {
+		return RetryStepResult{}, err
+	}
+
+	targetStep := strings.TrimSpace(requestedStep)
+	if targetStep == "" {
+		var failedStep string
+		_ = w.pool.QueryRow(ctx, `
+			SELECT step_key FROM pipeline_step_logs
+			WHERE run_id = $1 AND status = 'failed'
+			ORDER BY id DESC LIMIT 1`, runID).Scan(&failedStep)
+		targetStep = nonEmptyStr(failedStep, curStep)
+	}
+
+	if targetStep == "iris_update_summary" && strings.TrimSpace(md) != "" && strings.TrimSpace(irisID) != "" && w.iris != nil {
+		start := time.Now()
+		if uErr := w.iris.UpdateCaseSummary(ctx, irisID, md); uErr != nil {
+			w.recordStep(ctx, runID, "iris_update_summary", "failed", time.Since(start).Milliseconds(), "", "", 0, nil, "", "", uErr.Error())
+			w.failRun(ctx, runID, "Retry DFIR-IRIS summary gagal: "+uErr.Error())
+			return RetryStepResult{}, uErr
+		}
+		w.recordStep(ctx, runID, "iris_update_summary", "ok", time.Since(start).Milliseconds(), "", "", 0, nil, "", "updated_on_retry", "")
+
+		var repMap map[string]any
+		if len(repRaw) > 0 {
+			_ = json.Unmarshal(repRaw, &repMap)
+		}
+		repeatOpts := ResolveRepeatOptions(ws, mode, repMap)
+		finalStatus := "completed"
+		approvalStatus := "not_required"
+		if repeatOpts.RequireApproval {
+			finalStatus = "waiting_approval"
+			approvalStatus = "pending"
+		}
+
+		var ctxMap map[string]any
+		if len(ctxRaw) > 0 {
+			_ = json.Unmarshal(ctxRaw, &ctxMap)
+		}
+		_, _ = db.UpsertHistory(ctx, w.pool, db.HistoryEntry{
+			ID:              runID,
+			Workspace:       ws,
+			Mode:            mode,
+			Tenant:          tenant,
+			TicketNumber:    ticket,
+			IRISCaseID:      irisID,
+			CaseName:        caseName,
+			Severity:        sev,
+			Status:          finalStatus,
+			CreatedByUserID: createdByID,
+			CreatedByName:   createdByName,
+			ApprovalStatus:  approvalStatus,
+			Data: map[string]any{
+				"reportMarkdown":       md,
+				"reportClassification": cls,
+				"lockedClassification": cls,
+				"caseContext":          ctxMap,
+			},
+		})
+		if repeatOpts.RequireApproval {
+			approvalID := "apr_" + strings.TrimPrefix(runID, "run_")
+			dl := w.computeApprovalDeadline(ctx)
+			apData, _ := json.Marshal(map[string]any{
+				"reportMarkdown":       md,
+				"classification":       cls,
+				"lockedClassification": cls,
+				"ticketNumber":         ticket,
+				"deadlineAt":           dl.Format(time.RFC3339),
+			})
+			_, _ = w.pool.Exec(ctx, `
+				INSERT INTO approvals (id, workspace, status, job_id, iris_case_id, case_name, tenant, severity, created_by_user_id, created_by_name, deadline_at, data)
+				VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
+				ON CONFLICT (id) DO NOTHING`,
+				approvalID, ws, runID, irisID, caseName, tenant, sev,
+				nonEmptyStr(createdByID, "usr_admin"), nonEmptyStr(createdByName, "Analis"), dl, string(apData),
+			)
+		}
+
+		_, _ = w.pool.Exec(ctx, `
+			UPDATE pipeline_runs
+			SET status = $1, current_step = $1, error_summary = NULL, locked_by = NULL, lease_expires_at = NULL, finished_at = NOW(), updated_at = NOW()
+			WHERE id = $2`, finalStatus, runID)
+
+		if !repeatOpts.RequireApproval && w.delivery != nil {
+			_ = w.delivery.DeliverRun(ctx, runID)
+		}
+		if w.sseHub != nil {
+			w.sseHub.Publish("queue.updated", map[string]any{"runId": runID, "status": finalStatus, "irisCaseId": irisID})
+		}
+		return RetryStepResult{RunID: runID, RetriedStep: targetStep, Status: finalStatus, ResumedDirectly: true}, nil
+	}
+
+	if _, err := w.pool.Exec(ctx, `
+		UPDATE pipeline_runs
+		SET status = 'queued', current_step = 'retry_queued', error_summary = NULL,
+		    locked_by = NULL, lease_expires_at = NULL, updated_at = NOW()
+		WHERE id = $1`, runID); err != nil {
+		return RetryStepResult{}, err
+	}
+	w.recordStep(ctx, runID, "retry_scheduled", "ok", 0, "", "", 0, map[string]any{"targetStep": targetStep, "previousStatus": status}, "", "requeued", "")
+	w.Kick()
+	if w.sseHub != nil {
+		w.sseHub.Publish("queue.updated", map[string]any{"runId": runID, "status": "queued"})
+	}
+	return RetryStepResult{RunID: runID, RetriedStep: targetStep, Status: "queued", ResumedDirectly: false}, nil
 }
 
 func truncateStr(s string, max int) string {

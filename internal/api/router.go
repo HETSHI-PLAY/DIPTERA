@@ -14,9 +14,15 @@ import (
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/HETSHI-PLAY/diptera/internal/console"
 	"github.com/HETSHI-PLAY/diptera/internal/delivery"
+	"github.com/HETSHI-PLAY/diptera/internal/enrich"
+	"github.com/HETSHI-PLAY/diptera/internal/health"
 	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
+	"github.com/HETSHI-PLAY/diptera/internal/retention"
+	"github.com/HETSHI-PLAY/diptera/internal/secrets"
 	"github.com/HETSHI-PLAY/diptera/internal/sse"
+	"github.com/HETSHI-PLAY/diptera/internal/studio"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -31,11 +37,17 @@ type Dependencies struct {
 	SSE           *sse.Hub
 	GPUSched      *ai.GPUScheduler
 	Ollama        *ai.OllamaClient
+	Enricher      *enrich.Enricher
 	Worker        *pipeline.Worker
 	Approvals     *approval.Service
 	DeadlineSched *approval.DeadlineScheduler
 	Delivery      *delivery.Orchestrator
 	GoogleOAuth   *delivery.GoogleOAuthManager
+	Secrets       *secrets.Store
+	Studio        *studio.Service
+	Console       *console.RingBuffer
+	HealthChecker *health.Checker
+	Pruner        *retention.Pruner
 }
 
 // NewRouter constructs the chi HTTP router with security headers, gzip, API routes, and SPA fallback.
@@ -92,7 +104,9 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Get("/api/gpus", handleListGPUs(deps))
 		pr.Get("/api/gpus/{id}/models", handleDiscoverGPUModels(deps))
 		pr.Get("/api/presets", handleListPresets(deps))
+		pr.Get("/api/runs/{id}", handleRunDetail(deps))
 		pr.Get("/api/runs/{id}/steps", handleRunSteps(deps))
+		pr.Post("/api/runs/{id}/retry-step", handleRunRetryStep(deps))
 		pr.Get("/api/runs/{id}/delivery", handleRunDeliveryList(deps))
 		pr.Post("/api/runs/{id}/delivery/{channel}/retry", handleRunDeliveryRetry(deps))
 
@@ -102,6 +116,10 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Post("/api/approvals/{id}/classification", handleApprovalClassificationSync(deps))
 		pr.Post("/api/approvals/{id}/decide", handleApprovalDecide(deps))
 		pr.Post("/api/approvals/check-deadlines", handleApprovalCheckDeadlines(deps))
+
+		pr.Get("/api/actors/search", handleActorSearch(deps))
+		pr.Get("/api/studio/overview", handleStudioOverview(deps))
+		pr.Get("/api/troubleshooting/health-matrix", handleHealthMatrix(deps))
 
 		pr.Get("/api/integrations/google/status", handleGoogleOAuthStatus(deps))
 
@@ -115,9 +133,35 @@ func NewRouter(deps Dependencies) http.Handler {
 			ar.Post("/api/users", handleCreateUser(deps))
 			ar.Put("/api/users/{id}", handleUpdateUser(deps))
 			ar.Delete("/api/users/{id}", handleDeleteUser(deps))
+
 			ar.Post("/api/integrations/google/config", handleGoogleOAuthSaveConfig(deps))
 			ar.Get("/api/integrations/google/auth-url", handleGoogleOAuthAuthURL(deps))
 			ar.Post("/api/integrations/google/disconnect", handleGoogleOAuthDisconnect(deps))
+
+			ar.Post("/api/studio/gpus", handleStudioUpsertGPU(deps))
+			ar.Put("/api/studio/gpus/{id}", handleStudioUpsertGPU(deps))
+			ar.Delete("/api/studio/gpus/{id}", handleStudioDeleteGPU(deps))
+			ar.Post("/api/studio/presets", handleStudioUpsertPreset(deps))
+			ar.Put("/api/studio/presets/{id}", handleStudioUpsertPreset(deps))
+			ar.Delete("/api/studio/presets/{id}", handleStudioDeletePreset(deps))
+			ar.Get("/api/studio/workspaces", handleStudioListWorkspaces(deps))
+			ar.Put("/api/studio/workspaces/{workspace}", handleStudioUpdateWorkspace(deps))
+			ar.Get("/api/studio/pipeline-configs", handleStudioListPipelineConfigs(deps))
+			ar.Put("/api/studio/pipeline-configs/{key}", handleStudioUpdatePipelineConfig(deps))
+			ar.Get("/api/studio/prompts", handleStudioListPrompts(deps))
+			ar.Put("/api/studio/prompts/{key}", handleStudioUpdatePrompt(deps))
+			ar.Get("/api/studio/prompts/{key}/versions", handleStudioPromptVersions(deps))
+			ar.Post("/api/studio/prompts/{key}/rollback", handleStudioRollbackPrompt(deps))
+			ar.Get("/api/studio/secrets", handleStudioListSecrets(deps))
+			ar.Put("/api/studio/secrets/{key}", handleStudioPutSecret(deps))
+			ar.Delete("/api/studio/secrets/{key}", handleStudioDeleteSecret(deps))
+			ar.Get("/api/studio/export", handleStudioExport(deps))
+			ar.Post("/api/studio/import", handleStudioImport(deps))
+
+			ar.Post("/api/actors/backfill", handleActorBackfill(deps))
+			ar.Post("/api/troubleshooting/health-matrix/test", handleHealthMatrix(deps))
+			ar.Get("/api/troubleshooting/console/recent", handleConsoleRecent(deps))
+			ar.Post("/api/troubleshooting/prune", handleRetentionPrune(deps))
 		})
 	})
 

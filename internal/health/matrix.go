@@ -1,0 +1,293 @@
+package health
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"net/http"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/HETSHI-PLAY/diptera/internal/ai"
+	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/HETSHI-PLAY/diptera/internal/delivery"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ServiceHealth represents the live status and latency of one infrastructure dependency.
+type ServiceHealth struct {
+	Service   string `json:"service"`
+	Label     string `json:"label"`
+	Category  string `json:"category"` // core | gpu | integration | security
+	Status    string `json:"status"`   // ok | degraded | unreachable | sandbox | unconfigured
+	LatencyMS int64  `json:"latencyMs"`
+	Target    string `json:"target,omitempty"`
+	Details   string `json:"details,omitempty"`
+}
+
+// MatrixReport aggregates parallel connectivity checks across Diptera services.
+type MatrixReport struct {
+	CheckedAt time.Time       `json:"checkedAt"`
+	Overall   string          `json:"overall"` // ok | degraded
+	Services  []ServiceHealth `json:"services"`
+}
+
+// Checker executes concurrent health probes against configured services.
+type Checker struct {
+	pool       *pgxpool.Pool
+	cfg        config.Config
+	ollama     *ai.OllamaClient
+	oauth      *delivery.GoogleOAuthManager
+	httpClient *http.Client
+}
+
+// NewChecker initializes a Health Matrix Checker.
+func NewChecker(
+	pool *pgxpool.Pool,
+	cfg config.Config,
+	ollama *ai.OllamaClient,
+	oauth *delivery.GoogleOAuthManager,
+) *Checker {
+	if ollama == nil {
+		ollama = ai.NewOllamaClient(4 * time.Second)
+	}
+	return &Checker{
+		pool:   pool,
+		cfg:    cfg,
+		ollama: ollama,
+		oauth:  oauth,
+		httpClient: &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+			},
+		},
+	}
+}
+
+// CheckAll runs all infrastructure probes concurrently with bounded 3s timeouts.
+func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
+	type gpuSpec struct {
+		id, name, baseURL string
+	}
+	gpus := []gpuSpec{}
+	if c.pool != nil {
+		rows, err := c.pool.Query(ctx, `SELECT id, name, base_url FROM gpu_hosts WHERE is_active = TRUE ORDER BY is_default DESC, id ASC`)
+		if err == nil {
+			for rows.Next() {
+				var g gpuSpec
+				if rows.Scan(&g.id, &g.name, &g.baseURL) == nil {
+					gpus = append(gpus, g)
+				}
+			}
+			rows.Close()
+		}
+	}
+	if len(gpus) == 0 {
+		if c.cfg.A30OllamaURL != "" {
+			gpus = append(gpus, gpuSpec{id: "a30", name: "GPU A30", baseURL: c.cfg.A30OllamaURL})
+		}
+		if c.cfg.GTXOllamaURL != "" {
+			gpus = append(gpus, gpuSpec{id: "gtx", name: "GPU GTX", baseURL: c.cfg.GTXOllamaURL})
+		}
+	}
+
+	var mu sync.Mutex
+	var results []ServiceHealth
+	var wg sync.WaitGroup
+
+	add := func(h ServiceHealth) {
+		mu.Lock()
+		results = append(results, h)
+		mu.Unlock()
+	}
+
+	// 1. PostgreSQL
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		start := time.Now()
+		if c.pool == nil {
+			add(ServiceHealth{Service: "postgres", Label: "PostgreSQL Database", Category: "core", Status: "unconfigured", Details: "Pool nil"})
+			return
+		}
+		pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		if err := c.pool.Ping(pCtx); err != nil {
+			add(ServiceHealth{Service: "postgres", Label: "PostgreSQL Database", Category: "core", Status: "unreachable", LatencyMS: time.Since(start).Milliseconds(), Details: err.Error()})
+			return
+		}
+		add(ServiceHealth{Service: "postgres", Label: "PostgreSQL Database", Category: "core", Status: "ok", LatencyMS: time.Since(start).Milliseconds(), Details: "Connected"})
+	}()
+
+	// 2. GPU Ollama Nodes
+	for _, g := range gpus {
+		wg.Add(1)
+		go func(spec gpuSpec) {
+			defer wg.Done()
+			start := time.Now()
+			pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+			defer cancel()
+			disc := c.ollama.DiscoverModels(pCtx, spec.id, spec.baseURL)
+			if !disc.Reachable {
+				add(ServiceHealth{
+					Service:   "gpu_" + spec.id,
+					Label:     spec.name,
+					Category:  "gpu",
+					Status:    "unreachable",
+					LatencyMS: time.Since(start).Milliseconds(),
+					Target:    spec.baseURL,
+					Details:   disc.Error,
+				})
+				return
+			}
+			add(ServiceHealth{
+				Service:   "gpu_" + spec.id,
+				Label:     spec.name,
+				Category:  "gpu",
+				Status:    "ok",
+				LatencyMS: time.Since(start).Milliseconds(),
+				Target:    spec.baseURL,
+				Details:   fmt.Sprintf("%d models installed, %d loaded", len(disc.Models), len(disc.LoadedVRAM)),
+			})
+		}(g)
+	}
+
+	// 3. Gotenberg Chromium
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		add(c.probeHTTP(ctx, "gotenberg", "Gotenberg PDF Engine", "integration", c.cfg.GotenbergURL, "/health", false))
+	}()
+
+	// 4. IP-Intel Sidecar
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		add(c.probeHTTP(ctx, "ip_intel", "IP-Intel Sidecar (:8899)", "security", c.cfg.IPIntelURL, "/health", false))
+	}()
+
+	// 5. Neuropetra UI / API
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		add(c.probeHTTP(ctx, "neuropetra", "Neuropetra Threat Intel", "security", c.cfg.NeuropetraURL, "/", false))
+	}()
+
+	// 6. DFIR-IRIS
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if c.cfg.SandboxMode {
+			add(ServiceHealth{
+				Service:  "dfir_iris",
+				Label:    "DFIR-IRIS API",
+				Category: "security",
+				Status:   "sandbox",
+				Target:   c.cfg.IRISBaseURL,
+				Details:  "SANDBOX_MODE aktif (eksekusi write/delete disimulasikan)",
+			})
+			return
+		}
+		add(c.probeHTTP(ctx, "dfir_iris", "DFIR-IRIS API", "security", c.cfg.IRISBaseURL, "/manage/cases/filter", true))
+	}()
+
+	// 7. Google OAuth2
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if c.oauth == nil {
+			add(ServiceHealth{Service: "google_oauth", Label: "Google Workspace OAuth2", Category: "integration", Status: "unconfigured"})
+			return
+		}
+		st := c.oauth.Status(ctx)
+		if !st.Configured {
+			add(ServiceHealth{Service: "google_oauth", Label: "Google Workspace OAuth2", Category: "integration", Status: "unconfigured", Details: "Client OAuth2 belum diatur"})
+			return
+		}
+		if !st.Connected {
+			add(ServiceHealth{Service: "google_oauth", Label: "Google Workspace OAuth2", Category: "integration", Status: "degraded", Details: "Client siap; akun belum terhubung"})
+			return
+		}
+		add(ServiceHealth{Service: "google_oauth", Label: "Google Workspace OAuth2", Category: "integration", Status: "ok", Details: "Connected as " + st.AccountEmail})
+	}()
+
+	// 8. Wazuh Indexer
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		if strings.TrimSpace(c.cfg.WazuhIndexerURL) == "" {
+			add(ServiceHealth{Service: "wazuh_indexer", Label: "Wazuh OpenSearch Indexer", Category: "security", Status: "unconfigured", Details: "WAZUH_INDEXER_URL kosong"})
+			return
+		}
+		add(c.probeHTTP(ctx, "wazuh_indexer", "Wazuh OpenSearch Indexer", "security", c.cfg.WazuhIndexerURL, "/", true))
+	}()
+
+	wg.Wait()
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].Category != results[j].Category {
+			return results[i].Category < results[j].Category
+		}
+		return results[i].Service < results[j].Service
+	})
+
+	overall := "ok"
+	for _, r := range results {
+		if r.Status == "unreachable" || r.Status == "degraded" {
+			overall = "degraded"
+			break
+		}
+	}
+
+	return MatrixReport{
+		CheckedAt: time.Now().UTC(),
+		Overall:   overall,
+		Services:  results,
+	}
+}
+
+func (c *Checker) probeHTTP(ctx context.Context, key, label, category, baseURL, path string, accept4xx bool) ServiceHealth {
+	base := strings.TrimRight(strings.TrimSpace(baseURL), "/")
+	if base == "" {
+		return ServiceHealth{Service: key, Label: label, Category: category, Status: "unconfigured"}
+	}
+	start := time.Now()
+	pCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(pCtx, http.MethodGet, base+path, nil)
+	if err != nil {
+		return ServiceHealth{Service: key, Label: label, Category: category, Status: "unreachable", Target: base, Details: err.Error()}
+	}
+	resp, err := c.httpClient.Do(req)
+	lat := time.Since(start).Milliseconds()
+	if err != nil {
+		return ServiceHealth{Service: key, Label: label, Category: category, Status: "unreachable", LatencyMS: lat, Target: base, Details: err.Error()}
+	}
+	_ = resp.Body.Close()
+
+	ok := resp.StatusCode < 500 && (accept4xx || resp.StatusCode < 400)
+	if !ok {
+		return ServiceHealth{
+			Service:   key,
+			Label:     label,
+			Category:  category,
+			Status:    "degraded",
+			LatencyMS: lat,
+			Target:    base,
+			Details:   fmt.Sprintf("HTTP %d", resp.StatusCode),
+		}
+	}
+	return ServiceHealth{
+		Service:   key,
+		Label:     label,
+		Category:  category,
+		Status:    "ok",
+		LatencyMS: lat,
+		Target:    base,
+		Details:   fmt.Sprintf("HTTP %d", resp.StatusCode),
+	}
+}

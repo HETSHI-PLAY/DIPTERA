@@ -1,0 +1,53 @@
+package health
+
+import (
+	"context"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/HETSHI-PLAY/diptera/internal/config"
+)
+
+func TestHealthMatrixProbesMockServices(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tags":
+			_, _ = w.Write([]byte(`{"models":[{"name":"qwen3.5:9b"}]}`))
+		case "/api/ps":
+			_, _ = w.Write([]byte(`{"models":[]}`))
+		default:
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"status":"up"}`))
+		}
+	}))
+	defer srv.Close()
+
+	cfg := config.Config{
+		SandboxMode:   true,
+		A30OllamaURL:  srv.URL,
+		GTXOllamaURL:  srv.URL,
+		GotenbergURL:  srv.URL,
+		IPIntelURL:    srv.URL,
+		NeuropetraURL: srv.URL,
+		IRISBaseURL:   srv.URL,
+	}
+
+	checker := NewChecker(nil, cfg, nil, nil)
+	report := checker.CheckAll(context.Background())
+
+	byKey := map[string]ServiceHealth{}
+	for _, s := range report.Services {
+		byKey[s.Service] = s
+	}
+
+	for _, req := range []string{"gpu_a30", "gpu_gtx", "gotenberg", "ip_intel", "neuropetra"} {
+		if byKey[req].Status != "ok" {
+			t.Fatalf("expected %s ok, got %+v", req, byKey[req])
+		}
+	}
+	if byKey["dfir_iris"].Status != "sandbox" {
+		t.Fatalf("expected dfir_iris sandbox, got %+v", byKey["dfir_iris"])
+	}
+}

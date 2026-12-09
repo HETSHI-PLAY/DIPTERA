@@ -16,14 +16,18 @@ import (
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/HETSHI-PLAY/diptera/internal/console"
 	"github.com/HETSHI-PLAY/diptera/internal/crypto"
 	"github.com/HETSHI-PLAY/diptera/internal/db"
 	"github.com/HETSHI-PLAY/diptera/internal/delivery"
 	"github.com/HETSHI-PLAY/diptera/internal/enrich"
+	"github.com/HETSHI-PLAY/diptera/internal/health"
 	"github.com/HETSHI-PLAY/diptera/internal/iris"
 	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
+	"github.com/HETSHI-PLAY/diptera/internal/retention"
 	"github.com/HETSHI-PLAY/diptera/internal/secrets"
 	"github.com/HETSHI-PLAY/diptera/internal/sse"
+	"github.com/HETSHI-PLAY/diptera/internal/studio"
 )
 
 func main() {
@@ -53,13 +57,18 @@ func main() {
 	authStore := auth.NewStore(pool, cfg.SessionTTLHours)
 	auditRec := audit.NewRecorder(pool)
 	sseHub := sse.NewHub()
+	consoleRing := console.NewRingBuffer(500, sseHub)
 	secretStore := secrets.NewStore(pool, cipher)
+	studioSvc := studio.NewService(pool)
 	gpuSched := ai.NewGPUScheduler()
 	ollamaClient := ai.NewOllamaClient(180 * time.Second)
 	enricher := enrich.NewEnricher(cfg.IPIntelURL, cfg.SandboxMode)
 	irisClient := iris.NewClient(cfg.IRISBaseURL, os.Getenv("IRIS_API_KEY"), cfg.SandboxMode)
 
 	googleOAuth := delivery.NewGoogleOAuthManager(secretStore)
+	healthChecker := health.NewChecker(pool, cfg, ollamaClient, googleOAuth)
+	pruner := retention.NewPruner(pool, auditRec, consoleRing)
+
 	delivOrch := delivery.NewOrchestrator(
 		pool,
 		cfg,
@@ -92,7 +101,9 @@ func main() {
 		}
 		worker.Start(ctx)
 		deadlineSched.Start(ctx)
-		log.Println("[INFO] PostgreSQL connected, migrations, bootstrap admin, pipeline worker & deadline scheduler started")
+		pruner.Start(ctx)
+		consoleRing.Log("info", "bootstrap", "Diptera v3 Standalone Engine started", map[string]any{"sandbox": cfg.SandboxMode})
+		log.Println("[INFO] PostgreSQL connected, migrations, bootstrap admin, pipeline worker, deadline scheduler & retention pruner started")
 	}
 
 	router := api.NewRouter(api.Dependencies{
@@ -103,11 +114,17 @@ func main() {
 		SSE:           sseHub,
 		GPUSched:      gpuSched,
 		Ollama:        ollamaClient,
+		Enricher:      enricher,
 		Worker:        worker,
 		Approvals:     approvalSvc,
 		DeadlineSched: deadlineSched,
 		Delivery:      delivOrch,
 		GoogleOAuth:   googleOAuth,
+		Secrets:       secretStore,
+		Studio:        studioSvc,
+		Console:       consoleRing,
+		HealthChecker: healthChecker,
+		Pruner:        pruner,
 	})
 
 	srv := &http.Server{
@@ -140,5 +157,6 @@ func main() {
 		worker.Wait()
 		approvalSvc.Wait()
 		deadlineSched.Wait()
+		pruner.Wait()
 	}
 }
