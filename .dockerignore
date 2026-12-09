@@ -1,4 +1,6 @@
 node_modules
+web/node_modules
+web/dist
 test
 .git
 .gitignore
@@ -9,6 +11,7 @@ pgdata
 postgres-data
 backups
 *.sql
+!migrations/*.sql
 *.dump
 *.bak
 *.log

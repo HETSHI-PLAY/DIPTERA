@@ -1,0 +1,54 @@
+services:
+  postgres-staging:
+    image: postgres:16-alpine
+    container_name: diptera-v3-postgres-staging
+    environment:
+      POSTGRES_DB: "${POSTGRES_DB:-diptera_v3_staging}"
+      POSTGRES_USER: "${POSTGRES_USER:-diptera}"
+      POSTGRES_PASSWORD: "${POSTGRES_PASSWORD:-diptera_v3_staging_secret}"
+    volumes:
+      - diptera_v3_staging_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-diptera} -d ${POSTGRES_DB:-diptera_v3_staging}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  gotenberg-staging:
+    image: gotenberg/gotenberg:8
+    container_name: diptera-v3-gotenberg-staging
+    restart: unless-stopped
+
+  diptera-v3-staging:
+    build:
+      context: .
+      dockerfile: Dockerfile.v3
+    image: diptera:v3-staging
+    container_name: diptera-v3-staging
+    depends_on:
+      postgres-staging:
+        condition: service_healthy
+    ports:
+      - "${APP_PORT:-8788}:8788"
+    environment:
+      HOST: "0.0.0.0"
+      PORT: "8788"
+      STATIC_DIR: "/app/web/dist"
+      SANDBOX_MODE: "${SANDBOX_MODE:-true}"
+      DIPTERA_MASTER_KEY: "${DIPTERA_MASTER_KEY:-diptera-v3-staging-dev-master-key-change-me}"
+      PGHOST: "postgres-staging"
+      PGPORT: "5432"
+      PGDATABASE: "${POSTGRES_DB:-diptera_v3_staging}"
+      PGUSER: "${POSTGRES_USER:-diptera}"
+      PGPASSWORD: "${POSTGRES_PASSWORD:-diptera_v3_staging_secret}"
+      A30_OLLAMA_URL: "${A30_OLLAMA_URL:-http://10.20.100.10:11434}"
+      GTX_OLLAMA_URL: "${GTX_OLLAMA_URL:-http://192.168.30.178:11434}"
+      IP_INTEL_URL: "${IP_INTEL_URL:-http://10.20.100.117:8899}"
+      NEUROPETRA_BASE_URL: "${NEUROPETRA_BASE_URL:-http://10.20.100.117:3000}"
+      GOTENBERG_URL: "${GOTENBERG_URL:-http://gotenberg-staging:3000}"
+      ASOC_IRIS_BASE_URL: "${ASOC_IRIS_BASE_URL:-https://10.20.100.66}"
+    restart: unless-stopped
+
+volumes:
+  diptera_v3_staging_pgdata:

@@ -1,0 +1,104 @@
+/* Glacier Sky Craft v3 Design Tokens (Light Glacier default + Dark Glacier toggle) */
+
+:root {
+  --bg: #f0f9ff;
+  --shell: #e0f2fe;
+  --topbar-bg: rgba(240, 249, 255, 0.9);
+  --surface: #ffffff;
+  --surface-2: #f4faff;
+  --surface-hover: #e8f5fe;
+  --control: #e0f2fe;
+  --control-hover: #bae6fd;
+
+  --line: rgba(2, 132, 199, 0.16);
+  --line-strong: rgba(2, 132, 199, 0.30);
+
+  --text: #082f49;
+  --text-2: #0c4a6e;
+  --muted: #3b6b88;
+
+  --primary-bg: #0369a1;
+  --primary-hover: #075985;
+  --primary-ink: #ffffff;
+
+  /* ASOC default accent (Glacier Sky) */
+  --ws-accent: #0ea5e9;
+  --ws-accent-text: #0369a1;
+  --ws-accent-soft: #e0f2fe;
+  --ws-accent-line: rgba(14, 165, 233, 0.42);
+
+  /* Semantic Status */
+  --green: #047857;
+  --green-bg: #ecfdf5;
+  --green-line: #6ee7b7;
+
+  --amber: #b45309;
+  --amber-bg: #fffbeb;
+  --amber-line: #fcd34d;
+
+  --rose: #be123c;
+  --rose-bg: #fff1f2;
+  --rose-line: #fda4af;
+
+  --radius-card: 12px;
+  --radius-control: 8px;
+  --radius-pill: 999px;
+  --topbar-h: 56px;
+  --sidebar-w: 224px;
+  --shadow: 0 12px 28px rgba(12, 74, 110, 0.08);
+}
+
+:root[data-theme="dark"] {
+  --bg: #061826;
+  --shell: #091e30;
+  --topbar-bg: rgba(9, 30, 48, 0.9);
+  --surface: #0b253a;
+  --surface-2: #0f304a;
+  --surface-hover: #143b59;
+  --control: #133956;
+  --control-hover: #1b4b70;
+
+  --line: rgba(125, 211, 252, 0.14);
+  --line-strong: rgba(125, 211, 252, 0.28);
+
+  --text: #f0f9ff;
+  --text-2: #bae6fd;
+  --muted: #7da8c7;
+
+  --primary-bg: #0ea5e9;
+  --primary-hover: #38bdf8;
+  --primary-ink: #041322;
+
+  --ws-accent: #38bdf8;
+  --ws-accent-text: #7dd3fc;
+  --ws-accent-soft: rgba(14, 165, 233, 0.16);
+  --ws-accent-line: rgba(56, 189, 248, 0.36);
+
+  --green: #34d399;
+  --green-bg: rgba(52, 211, 153, 0.14);
+  --green-line: rgba(52, 211, 153, 0.35);
+
+  --amber: #fbbf24;
+  --amber-bg: rgba(251, 191, 36, 0.14);
+  --amber-line: rgba(251, 191, 36, 0.35);
+
+  --rose: #fb7185;
+  --rose-bg: rgba(251, 113, 133, 0.14);
+  --rose-line: rgba(251, 113, 133, 0.35);
+
+  --shadow: 0 16px 36px rgba(2, 10, 19, 0.45);
+}
+
+:root[data-workspace="soc"] {
+  --ws-accent: #1d4ed8;
+  --ws-accent-text: #1e40af;
+  --ws-accent-soft: #dbeafe;
+  --ws-accent-line: rgba(29, 78, 216, 0.36);
+}
+
+:root[data-theme="dark"][data-workspace="soc"] {
+  --ws-accent: #60a5fa;
+  --ws-accent-text: #93c5fd;
+  --ws-accent-soft: rgba(37, 99, 235, 0.2);
+  --ws-accent-line: rgba(96, 165, 250, 0.38);
+}

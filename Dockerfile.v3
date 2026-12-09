@@ -1,0 +1,40 @@
+# Stage 1: Build React 19 + TS + Tailwind v4 SPA
+FROM node:22-alpine AS web-builder
+WORKDIR /web
+COPY web/package.json web/package-lock.json* ./
+RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
+COPY web/ ./
+RUN npm run build
+
+# Stage 2: Build Go binary
+FROM golang:alpine AS go-builder
+WORKDIR /src
+RUN apk add --no-cache ca-certificates tzdata
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd/ ./cmd/
+COPY internal/ ./internal/
+COPY migrations/ ./migrations/
+RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags="-s -w" -o /out/diptera ./cmd/diptera
+
+# Stage 3: Minimal non-root runtime
+FROM alpine:3.21
+WORKDIR /app
+RUN apk add --no-cache ca-certificates tzdata wget \
+  && adduser -D -H -u 10001 diptera
+COPY --from=go-builder /out/diptera /app/diptera
+COPY --from=web-builder /web/dist /app/web/dist
+RUN chown -R diptera:diptera /app
+
+ENV HOST=0.0.0.0 \
+    PORT=8788 \
+    STATIC_DIR=/app/web/dist \
+    TZ=Asia/Jakarta
+
+EXPOSE 8788
+
+HEALTHCHECK --interval=15s --timeout=3s --start-period=10s --retries=3 \
+  CMD wget -qO- http://127.0.0.1:8788/healthz >/dev/null || exit 1
+
+USER diptera
+CMD ["/app/diptera"]

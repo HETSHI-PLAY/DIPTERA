@@ -1,0 +1,289 @@
+package db
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+
+	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+type tenantSeed struct {
+	Key            string `json:"key"`
+	Label          string `json:"label"`
+	IrisCustomerID int    `json:"irisCustomerId"`
+	GdocFolderID   string `json:"gdocFolderId"`
+	RawFolderID    string `json:"rawFolderId"`
+}
+
+var defaultTenants = []tenantSeed{
+	{Key: "wicida", Label: "Wicida", IrisCustomerID: 6, GdocFolderID: "1ZmtDzLlfLO-B9sKoofBsynCiPYX0TYk9", RawFolderID: "1pTE3ltkZescxA2CxY5YyzLzxAqB14b00"},
+	{Key: "instikibali", Label: "InstikiBali", IrisCustomerID: 7, GdocFolderID: "1IvD3luau9YUUBR6Uz6P9dYXLKifINf6E", RawFolderID: "15iCgYl-i9J0H2C7j0mBQmlNOtJ271rwR"},
+	{Key: "petra", Label: "Petra", IrisCustomerID: 4, GdocFolderID: "12mxvhHej47CKfbLCgSd_SMP_JkAJUwls", RawFolderID: "1_pWUbIDLMIEUp8ehYweCdbZ5X1hZPtF7"},
+	{Key: "praditauniversity", Label: "Pradita", IrisCustomerID: 2, GdocFolderID: "1zXbroA-IoeY9QsEzGXffQ_Iu5cORN4K5", RawFolderID: "1Cp5bIaThmBdVMhmfuPxVTRTPl7rzdVrq"},
+	{Key: "sgu", Label: "SGU", IrisCustomerID: 5, GdocFolderID: "176jlUDM53qRTJZo9ffoc1nLtQVbCFGtI", RawFolderID: "1NSnrcWqynyJoJnKmFk3btdxp4cigk8su"},
+	{Key: "ikmicirebon", Label: "IKMI", IrisCustomerID: 3, GdocFolderID: "14XdacPogKPK_LJcwkn-hutmPz1zntTtf", RawFolderID: "1EVXbE0u9Jalwhj2jwSuYv3bq_rWuhoO3"},
+}
+
+// SeedDefaults inserts idempotent v3 baseline rows (GPUs, presets, workspace profiles, configs, prompts).
+func SeedDefaults(ctx context.Context, pool *pgxpool.Pool, cfg config.Config) error {
+	if pool == nil {
+		return nil
+	}
+
+	if err := seedGPUHosts(ctx, pool, cfg); err != nil {
+		return err
+	}
+	if err := seedAIPresets(ctx, pool); err != nil {
+		return err
+	}
+	if err := seedWorkspaces(ctx, pool); err != nil {
+		return err
+	}
+	if err := seedPipelineConfigs(ctx, pool, cfg); err != nil {
+		return err
+	}
+	return seedPrompts(ctx, pool)
+}
+
+func seedGPUHosts(ctx context.Context, pool *pgxpool.Pool, cfg config.Config) error {
+	const q = `
+		INSERT INTO gpu_hosts (id, name, base_url, concurrency_limit, is_active, is_default, auto_failover, fallback_gpu_id)
+		VALUES ($1, $2, $3, $4, TRUE, $5, FALSE, $6)
+		ON CONFLICT (id) DO NOTHING`
+	if _, err := pool.Exec(ctx, q, "a30", "GPU A30 (Primary)", cfg.A30OllamaURL, 1, true, "gtx"); err != nil {
+		return fmt.Errorf("seed gpu a30: %w", err)
+	}
+	if _, err := pool.Exec(ctx, q, "gtx", "GPU GTX (Secondary)", cfg.GTXOllamaURL, 1, false, "a30"); err != nil {
+		return fmt.Errorf("seed gpu gtx: %w", err)
+	}
+	return nil
+}
+
+func seedAIPresets(ctx context.Context, pool *pgxpool.Pool) error {
+	type stageSpec struct {
+		Enabled        bool    `json:"enabled"`
+		Model          string  `json:"model"`
+		Temperature    float64 `json:"temperature"`
+		NumCtx         int     `json:"numCtx"`
+		JsonMode       bool    `json:"jsonMode"`
+		StripThinkTags bool    `json:"stripThinkTags"`
+	}
+	presets := []struct {
+		id, name, gpu, desc string
+		isDefault           bool
+		stages              map[string]stageSpec
+	}{
+		{
+			id:        "a30-prod-3ai",
+			name:      "A30 Production 3-AI",
+			gpu:       "a30",
+			desc:      "Red Sage 8B (Intent) -> Foundation-Sec 8B (Synthesis) -> Qwen3.5 9B (Revision)",
+			isDefault: true,
+			stages: map[string]stageSpec{
+				"stage1": {Enabled: true, Model: "red-sage:8b", Temperature: 0.15, NumCtx: 8192, JsonMode: true},
+				"stage2": {Enabled: true, Model: "foundation-sec:8b", Temperature: 0.2, NumCtx: 16384, JsonMode: true, StripThinkTags: true},
+				"stage3": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true},
+			},
+		},
+		{
+			id:   "gtx-fast-2stage",
+			name: "GTX Fast 2-Stage",
+			gpu:  "gtx",
+			desc: "Bypass Stage 1 untuk triase cepat di GTX",
+			stages: map[string]stageSpec{
+				"stage1": {Enabled: false, Model: "red-sage:8b", Temperature: 0.15, NumCtx: 8192, JsonMode: true},
+				"stage2": {Enabled: true, Model: "foundation-sec:8b", Temperature: 0.2, NumCtx: 16384, JsonMode: true, StripThinkTags: true},
+				"stage3": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true},
+			},
+		},
+		{
+			id:   "qwen-full-exp",
+			name: "Eksperimen Qwen3.5 Full",
+			gpu:  "a30",
+			desc: "Preset eksperimen Qwen3.5 di seluruh tahap",
+			stages: map[string]stageSpec{
+				"stage1": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.15, NumCtx: 8192, JsonMode: true, StripThinkTags: true},
+				"stage2": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.2, NumCtx: 16384, JsonMode: true, StripThinkTags: true},
+				"stage3": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true},
+			},
+		},
+	}
+
+	const q = `
+		INSERT INTO ai_presets (id, name, gpu_host_id, description, stages_json, is_default)
+		VALUES ($1, $2, $3, $4, $5::jsonb, $6)
+		ON CONFLICT (id) DO NOTHING`
+	for _, p := range presets {
+		b, err := json.Marshal(p.stages)
+		if err != nil {
+			return fmt.Errorf("marshal preset %s: %w", p.id, err)
+		}
+		if _, err := pool.Exec(ctx, q, p.id, p.name, p.gpu, p.desc, string(b), p.isDefault); err != nil {
+			return fmt.Errorf("seed preset %s: %w", p.id, err)
+		}
+	}
+	return nil
+}
+
+func seedWorkspaces(ctx context.Context, pool *pgxpool.Pool) error {
+	tenantsBytes, _ := json.Marshal(defaultTenants)
+	sheetBytes, _ := json.Marshal(map[string]any{
+		"spreadsheetId": "1hYB0aQMPpHP6mkU6Jr0-uCHe6fhIWJQKS0EuWlwtPf4",
+		"sheetName":     "MTTD",
+		"columns": []string{
+			"Tanggal",
+			"Wazuh log _id atau elastic id",
+			"Tenant",
+			"Timestamp Wazuh (Afif)",
+			"Timestamp Detected (Ticket Maker)",
+			"IRIS ID",
+			"IRIS Closed",
+			"MTTD",
+			"MTTR",
+		},
+	})
+
+	asocDelivery, _ := json.Marshal(map[string]bool{
+		"createIrisCase": true, "updateIrisSummary": true, "requireApproval": true,
+		"sendEmailPdf": true, "uploadGdoc": true, "uploadRawAlert": true, "appendSheet": true, "notifyTelegram": true,
+	})
+	socDelivery, _ := json.Marshal(map[string]bool{
+		"createIrisCase": false, "updateIrisSummary": false, "requireApproval": false,
+		"sendEmailPdf": false, "uploadGdoc": true, "uploadRawAlert": false, "appendSheet": true, "notifyTelegram": false,
+	})
+
+	const q = `
+		INSERT INTO workspace_profiles (workspace, display_name, case_id_mode, has_repeating, header_template_key, tenants_json, delivery_defaults_json, sheet_config_json)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, $8::jsonb)
+		ON CONFLICT (workspace) DO NOTHING`
+	if _, err := pool.Exec(ctx, q, "asoc", "ASOC (Alpha Unified)", "auto_iris", true, "header_asoc", string(tenantsBytes), string(asocDelivery), string(sheetBytes)); err != nil {
+		return fmt.Errorf("seed workspace asoc: %w", err)
+	}
+	if _, err := pool.Exec(ctx, q, "soc", "SOC (Charlie Unified)", "manual", false, "header_soc", string(tenantsBytes), string(socDelivery), string(sheetBytes)); err != nil {
+		return fmt.Errorf("seed workspace soc: %w", err)
+	}
+	return nil
+}
+
+func seedPipelineConfigs(ctx context.Context, pool *pgxpool.Pool, cfg config.Config) error {
+	configs := map[string]any{
+		"runtime": map[string]any{
+			"sandboxMode":             cfg.SandboxMode,
+			"approvalDeadlineWib":     "18:00",
+			"stepPayloadRetentionDays": 30,
+			"ipIntelUrl":              cfg.IPIntelURL,
+			"neuropetraBaseUrl":       cfg.NeuropetraURL,
+			"gotenbergUrl":            cfg.GotenbergURL,
+			"irisBaseUrl":             cfg.IRISBaseURL,
+		},
+		"stages": []map[string]any{
+			{"key": "intake", "label": "Intake & Dedup", "enabled": true},
+			{"key": "enrich", "label": "Enrich IP/CVE", "enabled": true},
+			{"key": "ai1", "label": "AI 1: Threat Intent", "enabled": true},
+			{"key": "ai2", "label": "AI 2: Report Synthesis", "enabled": true},
+			{"key": "ai3", "label": "AI 3: Editor & Revisi", "enabled": true},
+			{"key": "guardrail", "label": "Guardrail & Raw IP", "enabled": true},
+			{"key": "iris", "label": "DFIR-IRIS Lifecycle", "enabled": true},
+			{"key": "approval", "label": "Approval 18:00 WIB", "enabled": true},
+		},
+		"delivery_channels": []map[string]any{
+			{"key": "pdf_gotenberg", "label": "PDF Gotenberg", "enabled": true, "order": 1},
+			{"key": "email_smtp", "label": "Email SMTP Klien", "enabled": true, "order": 2},
+			{"key": "gdoc_drive", "label": "Upload Google Doc", "enabled": true, "order": 3},
+			{"key": "raw_alert_drive", "label": "Upload Raw Alert JSON", "enabled": true, "order": 4},
+			{"key": "sheets_mttd", "label": "Google Sheets MTTD", "enabled": true, "order": 5},
+			{"key": "telegram_notif", "label": "Telegram Notification", "enabled": true, "order": 6},
+		},
+	}
+
+	const q = `
+		INSERT INTO pipeline_configs (key, value_json, updated_by)
+		VALUES ($1, $2::jsonb, 'system_seed')
+		ON CONFLICT (key) DO NOTHING`
+	for k, v := range configs {
+		b, _ := json.Marshal(v)
+		if _, err := pool.Exec(ctx, q, k, string(b)); err != nil {
+			return fmt.Errorf("seed pipeline config %s: %w", k, err)
+		}
+	}
+	return nil
+}
+
+func seedPrompts(ctx context.Context, pool *pgxpool.Pool) error {
+	prompts := []struct {
+		key, title, category, content string
+		vars                          []string
+	}{
+		{
+			key:      "stage1_red_sage",
+			title:    "Tahap 1 — Threat Intent (Red Sage)",
+			category: "ai_stage",
+			vars:     []string{"{{agent_name}}", "{{rule_description}}", "{{haproxy_endpoint}}", "{{raw_samples}}"},
+			content:  "Analisis niat taktis penyerang untuk {{agent_name}} ({{rule_description}}) berdasarkan sampel berikut:\n{{raw_samples}}\nKeluarkan JSON valid sesuai skema threat intent.",
+		},
+		{
+			key:      "stage2_report_synthesis",
+			title:    "Tahap 2 — Report Synthesis (SOC LAB)",
+			category: "ai_stage",
+			vars:     []string{"{{workspace_header}}", "{{ioc_table}}", "{{red_sage_intent}}", "{{locked_classification}}"},
+			content:  "{{workspace_header}}\n\nSusun laporan insiden DFIR-IRIS format SOC LAB (RAW IP tanpa defang).\nKlasifikasi Terkunci: {{locked_classification}}\nTabel IoC:\n{{ioc_table}}\nProfil Threat Intent:\n{{red_sage_intent}}",
+		},
+		{
+			key:      "stage3_qwen_revision",
+			title:    "Tahap 3 — Editor & Revisi Bahasa Indonesia",
+			category: "ai_stage",
+			vars:     []string{"{{draft_markdown}}", "{{locked_classification}}"},
+			content:  "Perbaiki tata bahasa Indonesia formal pada draft laporan berikut tanpa mengubah alamat IP mentah maupun klasifikasi ({{locked_classification}}):\n{{draft_markdown}}",
+		},
+		{
+			key:      "header_asoc",
+			title:    "Template Header ASOC",
+			category: "workspace_header",
+			vars:     []string{"{{ticket_number}}", "{{iris_case_id}}", "{{tenant}}", "{{severity}}", "{{classification}}"},
+			content:  "# Laporan Insiden ASOC — {{ticket_number}} (IRIS #{{iris_case_id}})\n| Tenant | {{tenant}} |\n| Severity | {{severity}} |\n| Klasifikasi | **{{classification}}** |",
+		},
+		{
+			key:      "header_soc",
+			title:    "Template Header SOC",
+			category: "workspace_header",
+			vars:     []string{"{{ticket_number}}", "{{case_id}}", "{{tenant}}", "{{severity}}", "{{classification}}"},
+			content:  "# Laporan Insiden SOC — {{ticket_number}} (#{{case_id}})\n| Tenant | {{tenant}} |\n| Severity | {{severity}} |\n| Klasifikasi | **{{classification}}** |",
+		},
+		{
+			key:      "email_html",
+			title:    "Template Email Notifikasi Klien",
+			category: "delivery",
+			vars:     []string{"{{case_name}}", "{{severity}}", "{{summary_html}}"},
+			content:  "<h2>{{case_name}}</h2><p>Severity: <strong>{{severity}}</strong></p><div>{{summary_html}}</div>",
+		},
+		{
+			key:      "pdf_css",
+			title:    "Stylesheet PDF Gotenberg (SOC LAB)",
+			category: "delivery",
+			vars:     []string{},
+			content:  "body{font-family:Inter,sans-serif;font-size:11pt;color:#0f172a}table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{border:1px solid #cbd5e1;padding:6px;word-break:break-word}",
+		},
+	}
+
+	const qTpl = `
+		INSERT INTO prompt_templates (key, title, category, current_version, content, variables_json, updated_by)
+		VALUES ($1, $2, $3, 1, $4, $5::jsonb, 'system_seed')
+		ON CONFLICT (key) DO NOTHING`
+	const qVer = `
+		INSERT INTO prompt_template_versions (template_key, version_num, content, change_note, updated_by)
+		VALUES ($1, 1, $2, 'Initial v3 seed', 'system_seed')
+		ON CONFLICT (template_key, version_num) DO NOTHING`
+
+	for _, p := range prompts {
+		vb, _ := json.Marshal(p.vars)
+		if _, err := pool.Exec(ctx, qTpl, p.key, p.title, p.category, p.content, string(vb)); err != nil {
+			return fmt.Errorf("seed prompt %s: %w", p.key, err)
+		}
+		if _, err := pool.Exec(ctx, qVer, p.key, p.content); err != nil {
+			return fmt.Errorf("seed prompt version %s: %w", p.key, err)
+		}
+	}
+	return nil
+}

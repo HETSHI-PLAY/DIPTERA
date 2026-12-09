@@ -2,6 +2,7 @@
 .env
 .env.*
 !.env.example
+!.env.staging.example
 *.secret
 *.key
 *.pem
@@ -39,10 +40,20 @@ pgdata/
 postgres-data/
 backups/
 *.sql
+!migrations/*.sql
 *.dump
 *.sqlite
 *.sqlite3
 *.db
+
+# Go & Frontend v3 Build Artifacts
+bin/
+/diptera
+*.test
+*.tsbuildinfo
+web/node_modules/
+web/dist/
+.env.staging
 
 # Dependencies & Logs
 node_modules/
