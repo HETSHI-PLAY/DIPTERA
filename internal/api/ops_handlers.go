@@ -136,6 +136,9 @@ func handleQueueEnqueue(deps Dependencies) http.HandlerFunc {
 				"actor":         user.DisplayName,
 			})
 		}
+		if deps.Worker != nil && res.EnqueuedCount > 0 {
+			deps.Worker.Kick()
+		}
 		if deps.Audit != nil && res.EnqueuedCount > 0 {
 			_ = deps.Audit.Record(r.Context(), audit.Entry{
 				ActorID:      user.ID,

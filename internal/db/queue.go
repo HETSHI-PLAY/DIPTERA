@@ -74,6 +74,9 @@ type PipelineRunSummary struct {
 	Tenant              string         `json:"tenant"`
 	TicketNumber        string         `json:"ticketNumber"`
 	IRISCaseID          string         `json:"irisCaseId"`
+	CaseName            string         `json:"caseName,omitempty"`
+	Classification      string         `json:"classification,omitempty"`
+	Severity            string         `json:"severity,omitempty"`
 	GPUHostID           string         `json:"gpuHostId"`
 	Status              string         `json:"status"`
 	CurrentStep         string         `json:"currentStep"`
@@ -220,13 +223,13 @@ func EnqueueBatch(ctx context.Context, pool *pgxpool.Pool, batch EnqueueBatchInp
 			INSERT INTO pipeline_runs (
 				id, workspace, mode, tenant, ticket_number, iris_case_id,
 				alert_fingerprint, gpu_host_id, stage_models_snapshot, repeat_options_json,
-				status, current_step, is_dry_run, created_by_user_id, created_by_name
+				raw_alert, status, current_step, is_dry_run, created_by_user_id, created_by_name
 			)
-			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, 'queued', 'queued', $11, $12, $13)`
+			VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9::jsonb, $10::jsonb, $11, 'queued', 'queued', $12, $13, $14)`
 		if _, err := pool.Exec(ctx, qInsert,
 			runID, ws, mode, tenant, nullIfEmptyStr(ticket), nullIfEmptyStr(caseID),
 			fingerprint, gpu, string(stageSnap), repJSON,
-			sandboxMode, nullIfEmptyStr(actorID), nullIfEmptyStr(actorName),
+			rawAlert, sandboxMode, nullIfEmptyStr(actorID), nullIfEmptyStr(actorName),
 		); err != nil {
 			res.FailedCount++
 			res.Items = append(res.Items, EnqueueItemOutcome{
@@ -295,6 +298,7 @@ func ListQueueRuns(ctx context.Context, pool *pgxpool.Pool, workspace, gpuHostID
 
 	q := fmt.Sprintf(`
 		SELECT id, workspace, mode, COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
+		       COALESCE(case_name,''), COALESCE(classification,''), COALESCE(severity,''),
 		       COALESCE(gpu_host_id,'a30'), status, COALESCE(current_step,''), is_dry_run,
 		       COALESCE(error_summary,''), stage_models_snapshot, COALESCE(created_by_user_id,''),
 		       COALESCE(created_by_name,''), created_at, updated_at
@@ -315,6 +319,7 @@ func ListQueueRuns(ctx context.Context, pool *pgxpool.Pool, workspace, gpuHostID
 		var snapRaw []byte
 		if err := rows.Scan(
 			&r.ID, &r.Workspace, &r.Mode, &r.Tenant, &r.TicketNumber, &r.IRISCaseID,
+			&r.CaseName, &r.Classification, &r.Severity,
 			&r.GPUHostID, &r.Status, &r.CurrentStep, &r.IsDryRun,
 			&r.ErrorSummary, &snapRaw, &r.CreatedByUserID, &r.CreatedByName, &r.CreatedAt, &r.UpdatedAt,
 		); err != nil {

@@ -82,8 +82,8 @@ func seedAIPresets(ctx context.Context, pool *pgxpool.Pool) error {
 			desc:      "Red Sage 8B (Intent) -> Foundation-Sec 8B (Synthesis) -> Qwen3.5 9B (Revision)",
 			isDefault: true,
 			stages: map[string]stageSpec{
-				"stage1": {Enabled: true, Model: "red-sage:8b", Temperature: 0.15, NumCtx: 8192, JsonMode: true},
-				"stage2": {Enabled: true, Model: "foundation-sec:8b", Temperature: 0.2, NumCtx: 16384, JsonMode: true, StripThinkTags: true},
+				"stage1": {Enabled: true, Model: "hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M", Temperature: 0.15, NumCtx: 8192, JsonMode: true},
+				"stage2": {Enabled: true, Model: "hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest", Temperature: 0.2, NumCtx: 16384, JsonMode: false, StripThinkTags: true},
 				"stage3": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true},
 			},
 		},
@@ -93,8 +93,8 @@ func seedAIPresets(ctx context.Context, pool *pgxpool.Pool) error {
 			gpu:  "gtx",
 			desc: "Bypass Stage 1 untuk triase cepat di GTX",
 			stages: map[string]stageSpec{
-				"stage1": {Enabled: false, Model: "red-sage:8b", Temperature: 0.15, NumCtx: 8192, JsonMode: true},
-				"stage2": {Enabled: true, Model: "foundation-sec:8b", Temperature: 0.2, NumCtx: 16384, JsonMode: true, StripThinkTags: true},
+				"stage1": {Enabled: false, Model: "hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M", Temperature: 0.15, NumCtx: 8192, JsonMode: true},
+				"stage2": {Enabled: true, Model: "hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest", Temperature: 0.2, NumCtx: 16384, JsonMode: false, StripThinkTags: true},
 				"stage3": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true},
 			},
 		},
@@ -105,7 +105,7 @@ func seedAIPresets(ctx context.Context, pool *pgxpool.Pool) error {
 			desc: "Preset eksperimen Qwen3.5 di seluruh tahap",
 			stages: map[string]stageSpec{
 				"stage1": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.15, NumCtx: 8192, JsonMode: true, StripThinkTags: true},
-				"stage2": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.2, NumCtx: 16384, JsonMode: true, StripThinkTags: true},
+				"stage2": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.2, NumCtx: 16384, JsonMode: false, StripThinkTags: true},
 				"stage3": {Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true},
 			},
 		},
@@ -114,7 +114,9 @@ func seedAIPresets(ctx context.Context, pool *pgxpool.Pool) error {
 	const q = `
 		INSERT INTO ai_presets (id, name, gpu_host_id, description, stages_json, is_default)
 		VALUES ($1, $2, $3, $4, $5::jsonb, $6)
-		ON CONFLICT (id) DO NOTHING`
+		ON CONFLICT (id) DO UPDATE
+		SET stages_json = EXCLUDED.stages_json
+		WHERE ai_presets.stages_json::text LIKE '%red-sage:8b%'`
 	for _, p := range presets {
 		b, err := json.Marshal(p.stages)
 		if err != nil {

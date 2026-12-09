@@ -10,12 +10,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/HETSHI-PLAY/diptera/internal/ai"
 	"github.com/HETSHI-PLAY/diptera/internal/api"
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
 	"github.com/HETSHI-PLAY/diptera/internal/crypto"
 	"github.com/HETSHI-PLAY/diptera/internal/db"
+	"github.com/HETSHI-PLAY/diptera/internal/enrich"
+	"github.com/HETSHI-PLAY/diptera/internal/iris"
+	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
 	"github.com/HETSHI-PLAY/diptera/internal/sse"
 )
 
@@ -45,6 +49,11 @@ func main() {
 	authStore := auth.NewStore(pool, cfg.SessionTTLHours)
 	auditRec := audit.NewRecorder(pool)
 	sseHub := sse.NewHub()
+	gpuSched := ai.NewGPUScheduler()
+	ollamaClient := ai.NewOllamaClient(180 * time.Second)
+	enricher := enrich.NewEnricher(cfg.IPIntelURL, cfg.SandboxMode)
+	irisClient := iris.NewClient(cfg.IRISBaseURL, os.Getenv("IRIS_API_KEY"), cfg.SandboxMode)
+	worker := pipeline.NewWorker(pool, cfg, gpuSched, ollamaClient, enricher, irisClient, sseHub)
 
 	if pool != nil {
 		defer pool.Close()
@@ -57,15 +66,19 @@ func main() {
 		if err := authStore.EnsureBootstrapAdmin(ctx, cfg); err != nil {
 			log.Fatalf("bootstrap admin: %v", err)
 		}
-		log.Println("[INFO] PostgreSQL connected, migrations, defaults & bootstrap admin verified")
+		worker.Start(ctx)
+		log.Println("[INFO] PostgreSQL connected, migrations, bootstrap admin & pipeline worker started")
 	}
 
 	router := api.NewRouter(api.Dependencies{
-		Config: cfg,
-		Pool:   pool,
-		Auth:   authStore,
-		Audit:  auditRec,
-		SSE:    sseHub,
+		Config:   cfg,
+		Pool:     pool,
+		Auth:     authStore,
+		Audit:    auditRec,
+		SSE:      sseHub,
+		GPUSched: gpuSched,
+		Ollama:   ollamaClient,
+		Worker:   worker,
 	})
 
 	srv := &http.Server{
@@ -89,11 +102,12 @@ func main() {
 			log.Fatalf("http server error: %v", err)
 		}
 	case <-ctx.Done():
-		log.Println("[INFO] shutting down Diptera v3 server...")
+		log.Println("[INFO] shutting down Diptera v3 server & pipeline worker...")
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		if err := srv.Shutdown(shutdownCtx); err != nil {
 			log.Printf("[WARN] graceful shutdown error: %v", err)
 		}
+		worker.Wait()
 	}
 }

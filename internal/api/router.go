@@ -9,9 +9,11 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HETSHI-PLAY/diptera/internal/ai"
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
 	"github.com/HETSHI-PLAY/diptera/internal/sse"
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
@@ -20,11 +22,14 @@ import (
 
 // Dependencies groups runtime components needed by the HTTP router.
 type Dependencies struct {
-	Config config.Config
-	Pool   *pgxpool.Pool
-	Auth   *auth.Store
-	Audit  *audit.Recorder
-	SSE    *sse.Hub
+	Config   config.Config
+	Pool     *pgxpool.Pool
+	Auth     *auth.Store
+	Audit    *audit.Recorder
+	SSE      *sse.Hub
+	GPUSched *ai.GPUScheduler
+	Ollama   *ai.OllamaClient
+	Worker   *pipeline.Worker
 }
 
 // NewRouter constructs the chi HTTP router with security headers, gzip, API routes, and SPA fallback.
@@ -76,6 +81,11 @@ func NewRouter(deps Dependencies) http.Handler {
 
 		pr.Get("/api/stats", handleStats(deps))
 		pr.Get("/api/audit", handleAuditList(deps))
+
+		pr.Get("/api/gpus", handleListGPUs(deps))
+		pr.Get("/api/gpus/{id}/models", handleDiscoverGPUModels(deps))
+		pr.Get("/api/presets", handleListPresets(deps))
+		pr.Get("/api/runs/{id}/steps", handleRunSteps(deps))
 
 		pr.Post("/api/wazuh/hits", handleWazuhHits(deps))
 		pr.Post("/api/wazuh/test", handleWazuhTest(deps))

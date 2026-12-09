@@ -1,0 +1,549 @@
+package pipeline
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"log"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/HETSHI-PLAY/diptera/internal/actor"
+	"github.com/HETSHI-PLAY/diptera/internal/ai"
+	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/HETSHI-PLAY/diptera/internal/crypto"
+	"github.com/HETSHI-PLAY/diptera/internal/db"
+	"github.com/HETSHI-PLAY/diptera/internal/enrich"
+	"github.com/HETSHI-PLAY/diptera/internal/iris"
+	"github.com/HETSHI-PLAY/diptera/internal/sse"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+)
+
+// Worker executes queued pipeline_runs in the background with per-GPU scheduling and crash recovery.
+type Worker struct {
+	pool     *pgxpool.Pool
+	cfg      config.Config
+	sched    *ai.GPUScheduler
+	ollama   *ai.OllamaClient
+	enricher *enrich.Enricher
+	iris     *iris.Client
+	sseHub   *sse.Hub
+	workerID string
+	kickCh   chan struct{}
+	wg       sync.WaitGroup
+}
+
+type claimedRun struct {
+	ID            string
+	Workspace     string
+	Mode          string
+	Tenant        string
+	TicketNumber  string
+	IRISCaseID    string
+	GPUHostID     string
+	IsDryRun      bool
+	RawAlert      string
+	CreatedByID   string
+	CreatedByName string
+	StageOverride map[string]any
+	RepeatRaw     map[string]any
+}
+
+// NewWorker constructs the background pipeline execution engine.
+func NewWorker(
+	pool *pgxpool.Pool,
+	cfg config.Config,
+	sched *ai.GPUScheduler,
+	ollama *ai.OllamaClient,
+	enricher *enrich.Enricher,
+	irisClient *iris.Client,
+	sseHub *sse.Hub,
+) *Worker {
+	buf := make([]byte, 4)
+	_, _ = rand.Read(buf)
+	return &Worker{
+		pool:     pool,
+		cfg:      cfg,
+		sched:    sched,
+		ollama:   ollama,
+		enricher: enricher,
+		iris:     irisClient,
+		sseHub:   sseHub,
+		workerID: "worker_" + hex.EncodeToString(buf),
+		kickCh:   make(chan struct{}, 16),
+	}
+}
+
+// Kick wakes the dispatcher immediately after a new run is enqueued.
+func (w *Worker) Kick() {
+	if w == nil {
+		return
+	}
+	select {
+	case w.kickCh <- struct{}{}:
+	default:
+	}
+}
+
+// Start runs crash recovery and the background job dispatcher until ctx is canceled.
+func (w *Worker) Start(ctx context.Context) {
+	if w == nil || w.pool == nil {
+		return
+	}
+	w.recoverExpiredLeases(ctx)
+
+	w.wg.Add(1)
+	go func() {
+		defer w.wg.Done()
+		dispatchTick := time.NewTicker(1 * time.Second)
+		recoveryTick := time.NewTicker(60 * time.Second)
+		defer dispatchTick.Stop()
+		defer recoveryTick.Stop()
+
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-w.kickCh:
+				w.drainQueue(ctx)
+			case <-dispatchTick.C:
+				w.drainQueue(ctx)
+			case <-recoveryTick.C:
+				w.recoverExpiredLeases(ctx)
+			}
+		}
+	}()
+}
+
+// Wait blocks until all in-flight worker goroutines finish during shutdown.
+func (w *Worker) Wait() {
+	if w != nil {
+		w.wg.Wait()
+	}
+}
+
+func (w *Worker) recoverExpiredLeases(ctx context.Context) {
+	tag, err := w.pool.Exec(ctx, `
+		UPDATE pipeline_runs
+		SET status = 'queued', locked_by = NULL, lease_expires_at = NULL, updated_at = NOW()
+		WHERE status = 'running' AND lease_expires_at IS NOT NULL AND lease_expires_at < NOW()`)
+	if err == nil && tag.RowsAffected() > 0 {
+		log.Printf("[WARN] recovered %d expired pipeline runs back to queue", tag.RowsAffected())
+	}
+}
+
+func (w *Worker) drainQueue(ctx context.Context) {
+	for i := 0; i < 8; i++ {
+		if ctx.Err() != nil {
+			return
+		}
+		run, err := w.claimNextRun(ctx)
+		if err != nil || run == nil {
+			return
+		}
+		w.wg.Add(1)
+		go func(job claimedRun) {
+			defer w.wg.Done()
+			w.executeRun(ctx, job)
+		}(*run)
+	}
+}
+
+func (w *Worker) claimNextRun(ctx context.Context) (*claimedRun, error) {
+	tx, err := w.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	var run claimedRun
+	var snapRaw, repRaw []byte
+	const qSelect = `
+		SELECT id, workspace, mode, COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
+		       COALESCE(gpu_host_id,'a30'), is_dry_run, COALESCE(raw_alert,''),
+		       COALESCE(created_by_user_id,''), COALESCE(created_by_name,''),
+		       stage_models_snapshot, repeat_options_json
+		FROM pipeline_runs
+		WHERE status = 'queued'
+		ORDER BY created_at ASC
+		FOR UPDATE SKIP LOCKED
+		LIMIT 1`
+	err = tx.QueryRow(ctx, qSelect).Scan(
+		&run.ID, &run.Workspace, &run.Mode, &run.Tenant, &run.TicketNumber, &run.IRISCaseID,
+		&run.GPUHostID, &run.IsDryRun, &run.RawAlert,
+		&run.CreatedByID, &run.CreatedByName, &snapRaw, &repRaw,
+	)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if len(snapRaw) > 0 {
+		_ = json.Unmarshal(snapRaw, &run.StageOverride)
+	}
+	if len(repRaw) > 0 {
+		_ = json.Unmarshal(repRaw, &run.RepeatRaw)
+	}
+
+	if _, err := tx.Exec(ctx, `
+		UPDATE pipeline_runs
+		SET status = 'running', current_step = 'parse_alert', locked_by = $1,
+		    lease_expires_at = NOW() + INTERVAL '5 minutes',
+		    started_at = COALESCE(started_at, NOW()), updated_at = NOW()
+		WHERE id = $2`, w.workerID, run.ID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return &run, nil
+}
+
+func (w *Worker) executeRun(ctx context.Context, run claimedRun) {
+	repeatOpts := ResolveRepeatOptions(run.Workspace, run.Mode, run.RepeatRaw)
+
+	// Step 1: Parse Raw Alerts
+	startParse := time.Now()
+	w.updateCurrentStep(ctx, run.ID, "parse_alert")
+	batch, err := ParseRawAlerts(run.RawAlert)
+	if err != nil {
+		w.recordStep(ctx, run.ID, "parse_alert", "failed", time.Since(startParse).Milliseconds(), "", "", 0, map[string]any{"rawBytes": len(run.RawAlert)}, "", "", err.Error())
+		w.failRun(ctx, run.ID, "Parse alert gagal: "+err.Error())
+		return
+	}
+	w.recordStep(ctx, run.ID, "parse_alert", "ok", time.Since(startParse).Milliseconds(), "", "", 0,
+		map[string]any{"totalInput": batch.TotalInput, "uniqueCount": batch.UniqueCount, "sourceIps": batch.SourceIPs}, "", "parsed", "")
+
+	// Step 2: Enrich IP-Intel & CVEs
+	startEnrich := time.Now()
+	w.updateCurrentStep(ctx, run.ID, "enrich_intel")
+	ipIntelMap, maxAbuseScore := w.enricher.EnrichIPs(ctx, batch.SourceIPs)
+	cveMap := w.enricher.EnrichCVEs(ctx, batch.CVEs)
+	w.recordStep(ctx, run.ID, "enrich_intel", "ok", time.Since(startEnrich).Milliseconds(), "", "", 0,
+		map[string]any{"ipsCount": len(ipIntelMap), "maxAbuseScore": maxAbuseScore, "cvesCount": len(cveMap)}, "", "enriched", "")
+
+	// Step 3: Classify & Build CaseContext
+	startCls := time.Now()
+	w.updateCurrentStep(ctx, run.ID, "classify_context")
+	caseCtx := ClassifyBatch(run.Tenant, batch, maxAbuseScore)
+	ctxBytes, _ := json.Marshal(caseCtx)
+	w.recordStep(ctx, run.ID, "classify_context", "ok", time.Since(startCls).Milliseconds(), "", "", 0,
+		map[string]any{"category": caseCtx.AlertCategory, "classification": caseCtx.Classification, "severity": caseCtx.Severity}, "", caseCtx.CaseName, "")
+
+	// Step 4: Create DFIR-IRIS Case (if enabled)
+	irisCaseID := strings.TrimSpace(run.IRISCaseID)
+	if repeatOpts.CreateIrisCase && irisCaseID == "" {
+		startIRIS := time.Now()
+		w.updateCurrentStep(ctx, run.ID, "iris_create")
+		createdID, err := w.iris.CreateCase(ctx, iris.CreateCaseInput{
+			CaseSocID:   nonEmptyStr(run.TicketNumber, run.ID),
+			CustomerID:  caseCtx.CustomerID,
+			CaseName:    caseCtx.CaseName,
+			Description: "Diproses otomatis oleh Diptera v3 Standalone Engine.",
+			SeverityID:  caseCtx.SeverityID,
+		})
+		if err != nil {
+			w.recordStep(ctx, run.ID, "iris_create", "failed", time.Since(startIRIS).Milliseconds(), "", "", 0, nil, "", "", err.Error())
+			w.failRun(ctx, run.ID, "Create DFIR-IRIS case gagal: "+err.Error())
+			return
+		}
+		irisCaseID = createdID
+		w.recordStep(ctx, run.ID, "iris_create", "ok", time.Since(startIRIS).Milliseconds(), "", "", 0,
+			map[string]any{"customerId": caseCtx.CustomerID}, "", "iris_case_id="+irisCaseID, "")
+	}
+
+	// Step 5: Index Source IPs into case_indicators (for Actor Search)
+	if _, idxErr := actor.IndexCaseIndicators(ctx, w.pool, actor.IndexParams{
+		RunID:           run.ID,
+		HistoryEntryID:  run.ID,
+		IRISCaseID:      irisCaseID,
+		Workspace:       run.Workspace,
+		Tenant:          run.Tenant,
+		Classification:  caseCtx.Classification,
+		Severity:        caseCtx.Severity,
+		RuleDescription: batch.Primary.RuleDescription,
+		IPs:             batch.SourceIPs,
+	}); idxErr != nil {
+		log.Printf("[WARN] index case_indicators for %s: %v", run.ID, idxErr)
+	}
+
+	// Step 6: Load prompts & GPU host config, execute 3-Stage AI under Per-GPU Scheduler
+	w.updateCurrentStep(ctx, run.ID, "ai_3stage")
+	primaryGPU, fallbackGPU := w.loadGPUHosts(ctx, run.GPUHostID)
+	prompts := w.loadPromptTemplates(ctx)
+
+	headerKey := "header_asoc"
+	if run.Workspace == "soc" {
+		headerKey = "header_soc"
+	}
+	renderedHeader := RenderTemplate(prompts[headerKey], map[string]string{
+		"ticket_number":  nonEmptyStr(run.TicketNumber, "-"),
+		"iris_case_id":   nonEmptyStr(irisCaseID, "-"),
+		"case_id":        nonEmptyStr(irisCaseID, "-"),
+		"tenant":         run.Tenant,
+		"severity":       caseCtx.Severity,
+		"classification": caseCtx.Classification,
+	})
+	iocTable := BuildIOCTable(batch.SourceIPs, ipIntelMap)
+	deterministicDraft := BuildDeterministicReport(renderedHeader, caseCtx, batch, iocTable)
+
+	prompt1 := RenderTemplate(prompts["stage1_red_sage"], map[string]string{
+		"agent_name":       caseCtx.Host,
+		"rule_description": batch.Primary.RuleDescription,
+		"haproxy_endpoint": caseCtx.Endpoint,
+		"raw_samples":      truncateStr(batch.Primary.FullLog, 1500),
+	})
+	prompt2 := RenderTemplate(prompts["stage2_report_synthesis"], map[string]string{
+		"workspace_header":      renderedHeader,
+		"ioc_table":             iocTable,
+		"locked_classification": caseCtx.Classification,
+	})
+
+	st1Cfg, st2Cfg, st3Cfg := resolveStageConfigs(run.StageOverride)
+	forceLiveAI, _ := run.StageOverride["forceLiveAi"].(bool)
+	aiRes, aiErr := ai.Run3Stage(ctx, w.sched, w.ollama, ai.Pipeline3StageInput{
+		PrimaryGPU:   primaryGPU,
+		FallbackGPU:  fallbackGPU,
+		AlertType:    caseCtx.AlertType,
+		SandboxMode:  run.IsDryRun || w.cfg.SandboxMode,
+		ForceLiveAI:  forceLiveAI,
+		Stage1:       st1Cfg,
+		Stage2:       st2Cfg,
+		Stage3:       st3Cfg,
+		Stage1Prompt: prompt1,
+		Stage2Prompt: prompt2,
+		Stage3Builder: func(draftMD string) string {
+			return RenderTemplate(prompts["stage3_qwen_revision"], map[string]string{
+				"draft_markdown":        draftMD,
+				"locked_classification": caseCtx.Classification,
+			})
+		},
+		SandboxDraft: deterministicDraft,
+		OnStage: func(st ai.StageOutcome) {
+			w.updateCurrentStep(ctx, run.ID, st.StepKey)
+			w.recordStep(ctx, run.ID, st.StepKey, st.Status, st.DurationMS, st.GPUUsed, st.ModelUsed, st.TokensPerSec,
+				map[string]any{"alertType": caseCtx.AlertType}, st.PromptSent, st.Output, st.Error)
+		},
+	})
+	if aiErr != nil {
+		w.failRun(ctx, run.ID, "AI pipeline gagal: "+aiErr.Error())
+		return
+	}
+
+	// Step 7: Guardrail & Raw IP Validation
+	startGuard := time.Now()
+	w.updateCurrentStep(ctx, run.ID, "guardrail_markdown")
+	cleanedMD, warnings := CleanAndValidateMarkdown(aiRes.FinalMarkdown, caseCtx, renderedHeader)
+	w.recordStep(ctx, run.ID, "guardrail_markdown", "ok", time.Since(startGuard).Milliseconds(), "", "", 0,
+		map[string]any{"warnings": warnings}, "", truncateStr(cleanedMD, 1200), "")
+
+	// Step 8: Update IRIS Summary (if enabled)
+	if repeatOpts.UpdateIrisSummary && irisCaseID != "" {
+		startUpd := time.Now()
+		w.updateCurrentStep(ctx, run.ID, "iris_update_summary")
+		if err := w.iris.UpdateCaseSummary(ctx, irisCaseID, cleanedMD); err != nil {
+			w.recordStep(ctx, run.ID, "iris_update_summary", "failed", time.Since(startUpd).Milliseconds(), "", "", 0, nil, "", "", err.Error())
+			w.failRun(ctx, run.ID, "Update DFIR-IRIS summary gagal: "+err.Error())
+			return
+		}
+		w.recordStep(ctx, run.ID, "iris_update_summary", "ok", time.Since(startUpd).Milliseconds(), "", "", 0, nil, "", "updated", "")
+	}
+
+	// Step 9: Save history_entries + optional Approval record
+	approvalStatus := "not_required"
+	finalRunStatus := "completed"
+	finalStep := "completed"
+	if repeatOpts.RequireApproval {
+		approvalStatus = "pending"
+		finalRunStatus = "waiting_approval"
+		finalStep = "waiting_approval"
+	}
+
+	_, _ = db.UpsertHistory(ctx, w.pool, db.HistoryEntry{
+		ID:              run.ID,
+		Workspace:       run.Workspace,
+		Mode:            run.Mode,
+		Tenant:          run.Tenant,
+		TicketNumber:    run.TicketNumber,
+		IRISCaseID:      irisCaseID,
+		CaseName:        caseCtx.CaseName,
+		Severity:        caseCtx.Severity,
+		Status:          finalRunStatus,
+		CreatedByUserID: run.CreatedByID,
+		CreatedByName:   run.CreatedByName,
+		ApprovalStatus:  approvalStatus,
+		Data: map[string]any{
+			"reportMarkdown":     cleanedMD,
+			"reportClassification": caseCtx.Classification,
+			"lockedClassification": caseCtx.Classification,
+			"caseContext":        caseCtx,
+			"warnings":           warnings,
+			"sourceIps":          batch.SourceIPs,
+			"gpuHostId":          run.GPUHostID,
+		},
+	})
+
+	if repeatOpts.RequireApproval {
+		approvalID := "apr_" + strings.TrimPrefix(run.ID, "run_")
+		apData, _ := json.Marshal(map[string]any{
+			"reportMarkdown":     cleanedMD,
+			"classification":     caseCtx.Classification,
+			"lockedClassification": caseCtx.Classification,
+			"ticketNumber":       run.TicketNumber,
+		})
+		_, _ = w.pool.Exec(ctx, `
+			INSERT INTO approvals (id, workspace, status, job_id, iris_case_id, case_name, tenant, severity, created_by_user_id, created_by_name, data)
+			VALUES ($1, $2, 'pending', $3, $4, $5, $6, $7, $8, $9, $10::jsonb)
+			ON CONFLICT (id) DO NOTHING`,
+			approvalID, run.Workspace, run.ID, irisCaseID, caseCtx.CaseName,
+			run.Tenant, caseCtx.Severity, nonEmptyStr(run.CreatedByID, "usr_admin"),
+			nonEmptyStr(run.CreatedByName, "Analis"), string(apData),
+		)
+		if w.sseHub != nil {
+			w.sseHub.Publish("approval.created", map[string]any{"approvalId": approvalID, "runId": run.ID, "irisCaseId": irisCaseID})
+		}
+	}
+
+	_, _ = w.pool.Exec(ctx, `
+		UPDATE pipeline_runs
+		SET status = $1, current_step = $2, iris_case_id = COALESCE(NULLIF($3,''), iris_case_id),
+		    report_markdown = $4, classification = $5, severity = $6, case_name = $7,
+		    parsed_context_json = $8::jsonb, locked_by = NULL, lease_expires_at = NULL,
+		    finished_at = NOW(), updated_at = NOW()
+		WHERE id = $9`,
+		finalRunStatus, finalStep, irisCaseID, cleanedMD, caseCtx.Classification,
+		caseCtx.Severity, caseCtx.CaseName, string(ctxBytes), run.ID,
+	)
+
+	if w.sseHub != nil {
+		w.sseHub.Publish("queue.updated", map[string]any{"runId": run.ID, "status": finalRunStatus, "irisCaseId": irisCaseID})
+	}
+}
+
+func (w *Worker) updateCurrentStep(ctx context.Context, runID, step string) {
+	_, _ = w.pool.Exec(ctx, `UPDATE pipeline_runs SET current_step = $1, lease_expires_at = NOW() + INTERVAL '5 minutes', updated_at = NOW() WHERE id = $2`, step, runID)
+	if w.sseHub != nil {
+		w.sseHub.Publish("run.step", map[string]any{"runId": runID, "step": step})
+	}
+}
+
+func (w *Worker) failRun(ctx context.Context, runID, msg string) {
+	_, _ = w.pool.Exec(ctx, `
+		UPDATE pipeline_runs
+		SET status = 'failed', error_summary = $1, locked_by = NULL, lease_expires_at = NULL, finished_at = NOW(), updated_at = NOW()
+		WHERE id = $2`, msg, runID)
+	if w.sseHub != nil {
+		w.sseHub.Publish("queue.updated", map[string]any{"runId": runID, "status": "failed", "error": msg})
+	}
+}
+
+func (w *Worker) recordStep(ctx context.Context, runID, stepKey, status string, durMS int64, gpuUsed, modelUsed string, tokPerSec float64, inputMap map[string]any, promptSent, rawOut, errMsg string) {
+	var inputJSON any
+	if inputMap != nil {
+		b, _ := json.Marshal(crypto.RedactMap(inputMap))
+		inputJSON = string(b)
+	}
+	_, _ = w.pool.Exec(ctx, `
+		INSERT INTO pipeline_step_logs (
+			run_id, step_key, attempt, status, duration_ms, gpu_used, model_used,
+			tokens_per_sec, input_redacted_json, prompt_sent, raw_output, error_message
+		)
+		VALUES ($1, $2, 1, $3, $4, NULLIF($5,''), NULLIF($6,''), $7, $8::jsonb, NULLIF($9,''), NULLIF($10,''), NULLIF($11,''))`,
+		runID, stepKey, status, durMS, gpuUsed, modelUsed, tokPerSec,
+		inputJSON, crypto.RedactString(promptSent), crypto.RedactString(rawOut), crypto.RedactString(errMsg),
+	)
+}
+
+func (w *Worker) loadGPUHosts(ctx context.Context, gpuID string) (ai.GPUHost, *ai.GPUHost) {
+	primary := ai.GPUHost{ID: "a30", Name: "GPU A30", BaseURL: w.cfg.A30OllamaURL, ConcurrencyLimit: 1}
+	if strings.EqualFold(gpuID, "gtx") {
+		primary = ai.GPUHost{ID: "gtx", Name: "GPU GTX", BaseURL: w.cfg.GTXOllamaURL, ConcurrencyLimit: 1}
+	}
+	rows, err := w.pool.Query(ctx, `SELECT id, name, base_url, concurrency_limit, auto_failover, COALESCE(fallback_gpu_id,'') FROM gpu_hosts WHERE is_active = TRUE`)
+	if err != nil {
+		return primary, nil
+	}
+	defer rows.Close()
+	byID := map[string]ai.GPUHost{}
+	for rows.Next() {
+		var g ai.GPUHost
+		if rows.Scan(&g.ID, &g.Name, &g.BaseURL, &g.ConcurrencyLimit, &g.AutoFailover, &g.FallbackGPUID) == nil {
+			byID[g.ID] = g
+		}
+	}
+	if found, ok := byID[strings.ToLower(strings.TrimSpace(gpuID))]; ok {
+		primary = found
+	}
+	if primary.FallbackGPUID != "" {
+		if fb, ok := byID[primary.FallbackGPUID]; ok {
+			return primary, &fb
+		}
+	}
+	return primary, nil
+}
+
+func (w *Worker) loadPromptTemplates(ctx context.Context) map[string]string {
+	out := map[string]string{
+		"header_asoc":             "# Laporan Insiden ASOC — {{ticket_number}} (IRIS #{{iris_case_id}})\n| Tenant | {{tenant}} |\n| Severity | {{severity}} |\n| Klasifikasi | **{{classification}}** |",
+		"header_soc":              "# Laporan Insiden SOC — {{ticket_number}} (#{{case_id}})\n| Tenant | {{tenant}} |\n| Severity | {{severity}} |\n| Klasifikasi | **{{classification}}** |",
+		"stage1_red_sage":         "Analisis niat taktis penyerang pada {{agent_name}}: {{raw_samples}}",
+		"stage2_report_synthesis": "{{workspace_header}}\n\n{{ioc_table}}\n\n{{red_sage_intent}}\nKlasifikasi: {{locked_classification}}",
+		"stage3_qwen_revision":    "Perbaiki bahasa Indonesia formal:\n{{draft_markdown}}",
+	}
+	rows, err := w.pool.Query(ctx, `SELECT key, content FROM prompt_templates`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var k, c string
+		if rows.Scan(&k, &c) == nil && strings.TrimSpace(c) != "" {
+			out[k] = c
+		}
+	}
+	return out
+}
+
+func resolveStageConfigs(override map[string]any) (ai.StageConfig, ai.StageConfig, ai.StageConfig) {
+	st1 := ai.StageConfig{Enabled: true, Model: "hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M", Temperature: 0.15, NumCtx: 8192, JSONMode: true}
+	st2 := ai.StageConfig{Enabled: true, Model: "hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest", Temperature: 0.2, NumCtx: 16384, StripThinkTags: true}
+	st3 := ai.StageConfig{Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true}
+	if override == nil {
+		return st1, st2, st3
+	}
+	applyStageOverride(&st1, override["stage1"])
+	applyStageOverride(&st2, override["stage2"])
+	applyStageOverride(&st3, override["stage3"])
+	return st1, st2, st3
+}
+
+func applyStageOverride(dst *ai.StageConfig, raw any) {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return
+	}
+	if v, ok := m["enabled"].(bool); ok {
+		dst.Enabled = v
+	}
+	if v, ok := m["model"].(string); ok && strings.TrimSpace(v) != "" {
+		dst.Model = strings.TrimSpace(v)
+	}
+	if v, ok := m["temperature"].(float64); ok {
+		dst.Temperature = v
+	}
+	if v, ok := m["numCtx"].(float64); ok && v > 0 {
+		dst.NumCtx = int(v)
+	}
+}
+
+func truncateStr(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max] + "..."
+}
