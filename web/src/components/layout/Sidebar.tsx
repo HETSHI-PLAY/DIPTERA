@@ -28,65 +28,92 @@ interface NavItem {
   key: NavKey;
   label: string;
   icon: ComponentType<{ className?: string }>;
-  badge?: string;
+  adminOnly?: boolean;
 }
 
 const OPS_ITEMS: NavItem[] = [
-  { key: 'queue', label: 'Antrian', icon: Inbox, badge: '0' },
+  { key: 'queue', label: 'Antrian', icon: Inbox },
   { key: 'history', label: 'Riwayat', icon: Clock },
-  { key: 'approvals', label: 'Approval', icon: CheckCircle2, badge: '0' },
+  { key: 'approvals', label: 'Approval', icon: CheckCircle2 },
   { key: 'actors', label: 'Cari Actor', icon: Search },
   { key: 'stats', label: 'Statistik', icon: BarChart3 },
   { key: 'wazuh', label: 'Wazuh Hit', icon: Activity },
 ];
 
 const SYS_ITEMS: NavItem[] = [
-  { key: 'studio', label: 'Pipeline Studio', icon: SlidersHorizontal },
+  { key: 'studio', label: 'Pipeline Studio', icon: SlidersHorizontal, adminOnly: true },
   { key: 'console', label: 'Troubleshooting', icon: Terminal },
   { key: 'settings', label: 'Pengaturan', icon: Settings2 },
-  { key: 'users', label: 'Manajemen User', icon: Users },
+  { key: 'users', label: 'Manajemen User', icon: Users, adminOnly: true },
 ];
 
 interface SidebarProps {
   activeNav: NavKey;
   onSelectNav: (key: NavKey) => void;
+  isAdmin: boolean;
+  queueCount: number;
+  pendingApprovalCount: number;
 }
 
-export function Sidebar({ activeNav, onSelectNav }: SidebarProps) {
-  const renderGroup = (title: string, items: NavItem[]) => (
-    <div className="space-y-1">
-      <div className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--muted)]">
-        {title}
-      </div>
-      {items.map((item) => {
-        const Icon = item.icon;
-        const active = activeNav === item.key;
-        return (
-          <button
-            key={item.key}
-            type="button"
-            onClick={() => onSelectNav(item.key)}
-            aria-current={active ? 'page' : undefined}
-            className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm transition-colors ${
-              active
-                ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] font-semibold border border-[var(--ws-accent-line)]'
-                : 'text-[var(--text-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] border border-transparent'
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <Icon className="w-4 h-4 shrink-0" />
-              <span>{item.label}</span>
-            </span>
-            {item.badge !== undefined && (
-              <span className="font-mono-tabular text-xs px-1.5 py-0.5 rounded-full bg-[var(--control)] text-[var(--text-2)]">
-                {item.badge}
+export function Sidebar({
+  activeNav,
+  onSelectNav,
+  isAdmin,
+  queueCount,
+  pendingApprovalCount,
+}: SidebarProps) {
+  const getBadge = (key: NavKey): string | undefined => {
+    if (key === 'queue') return String(queueCount);
+    if (key === 'approvals') return String(pendingApprovalCount);
+    return undefined;
+  };
+
+  const renderGroup = (title: string, items: NavItem[]) => {
+    const visible = items.filter((item) => !item.adminOnly || isAdmin);
+    if (visible.length === 0) return null;
+
+    return (
+      <div className="space-y-1">
+        <div className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+          {title}
+        </div>
+        {visible.map((item) => {
+          const Icon = item.icon;
+          const active = activeNav === item.key;
+          const badge = getBadge(item.key);
+          return (
+            <button
+              key={item.key}
+              type="button"
+              onClick={() => onSelectNav(item.key)}
+              aria-current={active ? 'page' : undefined}
+              className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm transition-colors ${
+                active
+                  ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] font-semibold border border-[var(--ws-accent-line)]'
+                  : 'text-[var(--text-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] border border-transparent'
+              }`}
+            >
+              <span className="flex items-center gap-2.5">
+                <Icon className="w-4 h-4 shrink-0" />
+                <span>{item.label}</span>
               </span>
-            )}
-          </button>
-        );
-      })}
-    </div>
-  );
+              {badge !== undefined && (
+                <span
+                  className={`font-mono-tabular text-xs px-1.5 py-0.5 rounded-full ${
+                    item.key === 'approvals' && pendingApprovalCount > 0
+                      ? 'bg-[var(--amber-bg)] text-[var(--amber)] border border-[var(--amber-line)]'
+                      : 'bg-[var(--control)] text-[var(--text-2)]'
+                  }`}
+                >
+                  {badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+    );
+  };
 
   return (
     <aside className="w-full lg:w-56 shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--line)] bg-[var(--shell)] p-3 space-y-5">

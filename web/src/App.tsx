@@ -1,9 +1,33 @@
-import { useQuery } from '@tanstack/react-query';
-import { Cpu, Database, Layers, Server } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useCallback, useEffect, useState } from 'react';
+import { LoginView } from './components/auth/LoginView';
+import { ActorQuickDrawer } from './components/drawers/ActorQuickDrawer';
+import { RunInspectorDrawer } from './components/drawers/RunInspectorDrawer';
+import { CommandPalette } from './components/layout/CommandPalette';
+import { RejectionBanner } from './components/layout/RejectionBanner';
 import { Sidebar, type NavKey } from './components/layout/Sidebar';
 import { Topbar, type ThemeMode, type WorkspaceKey } from './components/layout/Topbar';
-import { fetchHealthz, fetchMeta } from './lib/api';
+import { ToastStack, type ToastItem } from './components/ui/Primitives';
+import {
+  fetchHealthz,
+  fetchMeta,
+  getAuthMe,
+  listApprovals,
+  listQueue,
+  listRejections,
+  logout,
+} from './lib/api';
+import { useDipteraSSE, type SSEConsoleLogEvent } from './lib/sse';
+import { ActorSearchView } from './views/ActorSearchView';
+import { ApprovalView } from './views/ApprovalView';
+import { HistoryView } from './views/HistoryView';
+import { QueueView } from './views/QueueView';
+import { SettingsView } from './views/SettingsView';
+import { StatsView } from './views/StatsView';
+import { StudioView } from './views/StudioView';
+import { TroubleshootingView } from './views/TroubleshootingView';
+import { UsersView } from './views/UsersView';
+import { WazuhHitView } from './views/WazuhHitView';
 
 const THEME_STORAGE_KEY = 'diptera.theme.v1';
 
@@ -16,16 +40,31 @@ function readInitialTheme(): ThemeMode {
 }
 
 export function App() {
+  const qc = useQueryClient();
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [workspace, setWorkspace] = useState<WorkspaceKey>('asoc');
   const [activeNav, setActiveNav] = useState<NavKey>('queue');
+  const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [inspectRunId, setInspectRunId] = useState<string | null>(null);
+  const [inspectIP, setInspectIP] = useState<string | null>(null);
+  const [actorInitialQuery, setActorInitialQuery] = useState<string>('');
+  const [toasts, setToasts] = useState<ToastItem[]>([]);
+  const [liveConsoleEntries, setLiveConsoleEntries] = useState<SSEConsoleLogEvent[]>([]);
+
+  const pushToast = useCallback((tone: ToastItem['tone'], text: string) => {
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((x) => x.id !== id));
+    }, 4500);
+  }, []);
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     try {
       localStorage.setItem(THEME_STORAGE_KEY, theme);
     } catch {
-      // ignore storage errors
+      // ignore
     }
   }, [theme]);
 
@@ -33,19 +72,91 @@ export function App() {
     document.documentElement.dataset.workspace = workspace;
   }, [workspace]);
 
-  const healthQuery = useQuery({
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setQuickSearchOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const authQ = useQuery({
+    queryKey: ['auth-me'],
+    queryFn: getAuthMe,
+    retry: false,
+  });
+
+  const user = authQ.data?.user;
+  const isAuthenticated = Boolean(user);
+
+  const healthQ = useQuery({
     queryKey: ['healthz'],
     queryFn: fetchHealthz,
     refetchInterval: 15000,
   });
 
-  const metaQuery = useQuery({
+  const metaQ = useQuery({
     queryKey: ['v3-meta'],
     queryFn: fetchMeta,
   });
 
-  const health = healthQuery.data;
-  const meta = metaQuery.data;
+  const queueQ = useQuery({
+    queryKey: ['queue', 'all'],
+    queryFn: () => listQueue('all'),
+    enabled: isAuthenticated,
+    refetchInterval: 12000,
+  });
+
+  const approvalsQ = useQuery({
+    queryKey: ['approvals', 'all', 'pending'],
+    queryFn: () => listApprovals({ workspace: 'all', status: 'pending' }),
+    enabled: isAuthenticated,
+    refetchInterval: 12000,
+  });
+
+  const rejectionsQ = useQuery({
+    queryKey: ['rejections', 'open'],
+    queryFn: () => listRejections('open'),
+    enabled: isAuthenticated,
+    refetchInterval: 15000,
+  });
+
+  const handleConsoleEvent = useCallback((entry: SSEConsoleLogEvent) => {
+    setLiveConsoleEntries((prev) => [entry, ...prev].slice(0, 100));
+  }, []);
+
+  const { connected: sseConnected } = useDipteraSSE(isAuthenticated, handleConsoleEvent);
+
+  const handleLogout = async () => {
+    await logout();
+    qc.clear();
+    void qc.invalidateQueries({ queryKey: ['auth-me'] });
+  };
+
+  if (authQ.isLoading) {
+    return (
+      <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center text-xs font-mono-tabular text-[var(--muted)]">
+        Memuat sesi Diptera v3...
+      </div>
+    );
+  }
+
+  if (!user) {
+    return (
+      <LoginView
+        onSuccess={() => {
+          void qc.invalidateQueries({ queryKey: ['auth-me'] });
+        }}
+      />
+    );
+  }
+
+  const isAdmin = user.role === 'admin';
+  const activeQueueCount = (queueQ.data?.items ?? []).filter((r) => ['queued', 'running', 'delivering'].includes(r.status)).length;
+  const pendingApprovalCount = approvalsQ.data?.counts.pending ?? 0;
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--text)]">
@@ -54,124 +165,88 @@ export function App() {
         onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
         workspace={workspace}
         onSwitchWorkspace={setWorkspace}
-        sandboxMode={meta?.sandboxMode ?? health?.sandboxMode ?? true}
-        backendHealthy={Boolean(health?.ok)}
+        sandboxMode={metaQ.data?.sandboxMode ?? healthQ.data?.sandboxMode ?? true}
+        backendHealthy={Boolean(healthQ.data?.ok)}
+        sseConnected={sseConnected}
+        user={user}
+        onOpenQuickSearch={() => setQuickSearchOpen(true)}
+        onLogout={() => void handleLogout()}
       />
 
+      <RejectionBanner items={rejectionsQ.data?.items ?? []} onToast={pushToast} />
+
       <div className="flex-1 flex flex-col lg:flex-row">
-        <Sidebar activeNav={activeNav} onSelectNav={setActiveNav} />
+        <Sidebar
+          activeNav={activeNav}
+          onSelectNav={setActiveNav}
+          isAdmin={isAdmin}
+          queueCount={activeQueueCount}
+          pendingApprovalCount={pendingApprovalCount}
+        />
 
-        <main className="flex-1 p-5 lg:p-6">
-          <div className="max-w-6xl mx-auto space-y-6">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <h1 className="text-xl font-bold tracking-tight text-[var(--text)]">
-                  Diptera v3 Standalone — Fondasi Fase 0
-                </h1>
-                <p className="text-sm text-[var(--muted)] mt-0.5">
-                  Glacier Sky Craft v3 · Unified Go Engine · Branch{' '}
-                  <code className="font-mono-tabular text-[var(--ws-accent-text)]">v3-go-standalone</code>
-                </p>
-              </div>
-              <span className="font-mono-tabular text-xs px-3 py-1 rounded-full bg-[var(--surface)] border border-[var(--line)] text-[var(--text-2)]">
-                View aktif: {activeNav}
-              </span>
-            </div>
-
-            {/* KPI Status Grid */}
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-              <div className="rounded-xl bg-[var(--surface)] border border-[var(--line)] p-4 shadow-[var(--shadow)] space-y-1">
-                <div className="flex items-center justify-between text-xs text-[var(--muted)]">
-                  <span>Backend Go &amp; DB</span>
-                  <Database className="w-4 h-4 text-[var(--ws-accent-text)]" />
-                </div>
-                <div className="text-lg font-bold font-mono-tabular text-[var(--text)]">
-                  {health?.db ?? 'loading...'}
-                </div>
-                <div className="text-xs text-[var(--muted)]">PostgreSQL 16 + migrasi v2/v3</div>
-              </div>
-
-              <div className="rounded-xl bg-[var(--surface)] border border-[var(--line)] p-4 shadow-[var(--shadow)] space-y-1">
-                <div className="flex items-center justify-between text-xs text-[var(--muted)]">
-                  <span>GPU Terdaftar</span>
-                  <Cpu className="w-4 h-4 text-[var(--ws-accent-text)]" />
-                </div>
-                <div className="text-lg font-bold font-mono-tabular text-[var(--text)]">
-                  {meta?.gpuHosts.length ?? 0} Hosts
-                </div>
-                <div className="text-xs text-[var(--muted)]">A30 (.10) &amp; GTX (.178)</div>
-              </div>
-
-              <div className="rounded-xl bg-[var(--surface)] border border-[var(--line)] p-4 shadow-[var(--shadow)] space-y-1">
-                <div className="flex items-center justify-between text-xs text-[var(--muted)]">
-                  <span>Workspace Profiles</span>
-                  <Layers className="w-4 h-4 text-[var(--ws-accent-text)]" />
-                </div>
-                <div className="text-lg font-bold font-mono-tabular text-[var(--text)]">
-                  {meta?.workspaces.length ?? 0} Aktif
-                </div>
-                <div className="text-xs text-[var(--muted)]">ASOC &amp; SOC Unified Engine</div>
-              </div>
-
-              <div className="rounded-xl bg-[var(--surface)] border border-[var(--line)] p-4 shadow-[var(--shadow)] space-y-1">
-                <div className="flex items-center justify-between text-xs text-[var(--muted)]">
-                  <span>Versi Engine</span>
-                  <Server className="w-4 h-4 text-[var(--ws-accent-text)]" />
-                </div>
-                <div className="text-lg font-bold font-mono-tabular text-[var(--text)]">
-                  {meta?.version ?? '3.0.0'}
-                </div>
-                <div className="text-xs text-[var(--muted)]">Zero n8n runtime</div>
-              </div>
-            </div>
-
-            {/* Seeded GPU & Workspace Summary */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <section className="rounded-xl bg-[var(--surface)] border border-[var(--line)] p-4 shadow-[var(--shadow)] space-y-3">
-                <h2 className="text-sm font-bold text-[var(--text)]">Registri GPU Ollama (Seeded)</h2>
-                <div className="divide-y divide-[var(--line)]">
-                  {(meta?.gpuHosts ?? []).map((g) => (
-                    <div key={g.id} className="py-2.5 flex items-center justify-between gap-2 text-xs">
-                      <div>
-                        <div className="font-semibold text-[var(--text)]">{g.name}</div>
-                        <div className="font-mono-tabular text-[var(--muted)]">{g.baseUrl}</div>
-                      </div>
-                      <span className="font-mono-tabular px-2 py-0.5 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)]">
-                        Slot: {g.concurrencyLimit}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </section>
-
-              <section className="rounded-xl bg-[var(--surface)] border border-[var(--line)] p-4 shadow-[var(--shadow)] space-y-3">
-                <h2 className="text-sm font-bold text-[var(--text)]">Profil Workspace &amp; Integrasi</h2>
-                <div className="divide-y divide-[var(--line)]">
-                  {(meta?.workspaces ?? []).map((ws) => (
-                    <div key={ws.workspace} className="py-2.5 flex items-center justify-between gap-2 text-xs">
-                      <div>
-                        <div className="font-semibold text-[var(--text)]">{ws.displayName}</div>
-                        <div className="font-mono-tabular text-[var(--muted)]">
-                          Mode: {ws.caseIdMode} · Repeating: {ws.hasRepeating ? 'Ya' : 'Tidak'}
-                        </div>
-                      </div>
-                      <span className="font-mono-tabular px-2 py-0.5 rounded-full bg-[var(--control)] text-[var(--text-2)]">
-                        {ws.tenantCount} Tenants
-                      </span>
-                    </div>
-                  ))}
-                </div>
-                {meta && (
-                  <div className="pt-2 border-t border-[var(--line)] text-xs font-mono-tabular text-[var(--muted)] space-y-1">
-                    <div>IP-Intel: {meta.ipIntelUrl}</div>
-                    <div>Neuropetra: {meta.neuropetraBaseUrl}</div>
-                  </div>
-                )}
-              </section>
-            </div>
+        <main className="flex-1 p-4 sm:p-5 lg:p-6 min-w-0">
+          <div className="max-w-7xl mx-auto">
+            {activeNav === 'queue' && (
+              <QueueView
+                workspace={workspace}
+                isAdmin={isAdmin}
+                onInspectRun={setInspectRunId}
+                onInspectIP={setInspectIP}
+                onToast={pushToast}
+              />
+            )}
+            {activeNav === 'history' && (
+              <HistoryView
+                workspace={workspace}
+                onInspectRun={setInspectRunId}
+                onInspectIP={setInspectIP}
+                onToast={pushToast}
+              />
+            )}
+            {activeNav === 'approvals' && (
+              <ApprovalView workspace={workspace} onInspectIP={setInspectIP} onToast={pushToast} />
+            )}
+            {activeNav === 'actors' && (
+              <ActorSearchView initialQuery={actorInitialQuery} isAdmin={isAdmin} onToast={pushToast} />
+            )}
+            {activeNav === 'stats' && <StatsView workspace={workspace} />}
+            {activeNav === 'wazuh' && <WazuhHitView onToast={pushToast} />}
+            {activeNav === 'studio' && isAdmin && <StudioView onToast={pushToast} />}
+            {activeNav === 'console' && (
+              <TroubleshootingView
+                isAdmin={isAdmin}
+                liveConsoleEntries={liveConsoleEntries}
+                onInspectRun={setInspectRunId}
+                onToast={pushToast}
+              />
+            )}
+            {activeNav === 'settings' && (
+              <SettingsView
+                user={user}
+                sandboxMode={metaQ.data?.sandboxMode ?? true}
+                onUserRefreshed={() => void qc.invalidateQueries({ queryKey: ['auth-me'] })}
+                onToast={pushToast}
+              />
+            )}
+            {activeNav === 'users' && isAdmin && <UsersView currentUserId={user.id} onToast={pushToast} />}
           </div>
         </main>
       </div>
+
+      <CommandPalette
+        open={quickSearchOpen}
+        onClose={() => setQuickSearchOpen(false)}
+        isAdmin={isAdmin}
+        onNavigate={setActiveNav}
+        onLookupActor={(q) => {
+          setActorInitialQuery(q);
+          setActiveNav('actors');
+        }}
+      />
+
+      <ActorQuickDrawer ipQuery={inspectIP} onClose={() => setInspectIP(null)} />
+      <RunInspectorDrawer runId={inspectRunId} onClose={() => setInspectRunId(null)} onToast={pushToast} />
+      <ToastStack toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((x) => x.id !== id))} />
     </div>
   );
 }
