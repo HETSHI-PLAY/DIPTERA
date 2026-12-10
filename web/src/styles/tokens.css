@@ -50,6 +50,11 @@
   --topbar-h: 56px;
   --sidebar-w: 228px;
   --shadow: 0 10px 26px rgba(15, 23, 42, 0.06);
+
+  --mascot-screen-bg: radial-gradient(circle at 50% 35%, #ffffff 0%, #e0f2fe 70%, #bae6fd 100%);
+  --mascot-screen-grid: rgba(2, 132, 199, 0.09);
+  --mascot-bezel: #dbeafe;
+  --mascot-bezel-bar: rgba(255, 255, 255, 0.78);
 }
 
 :root[data-theme="dark"] {
@@ -95,6 +100,11 @@
   --rose-line: rgba(251, 113, 133, 0.35);
 
   --shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
+
+  --mascot-screen-bg: radial-gradient(circle at 50% 35%, #164063 0%, #0a2236 68%, #041320 100%);
+  --mascot-screen-grid: rgba(56, 189, 248, 0.10);
+  --mascot-bezel: #0d2b45;
+  --mascot-bezel-bar: rgba(6, 24, 38, 0.78);
 }
 
 :root[data-workspace="soc"] {

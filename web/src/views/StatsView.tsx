@@ -2,42 +2,11 @@ import { useQuery } from '@tanstack/react-query';
 import { Activity, BarChart3, CheckCircle2, FileText, ShieldAlert } from 'lucide-react';
 import { useMemo, useState } from 'react';
 import { avatarUrlForUser, getStats, type StatsUserRow } from '../lib/api';
-import { SectionCard, StatusPill, UserAvatar } from '../components/ui/Primitives';
+import { TeraChanStreakCard } from '../components/mascot/TeraChanStreakCard';
+import { SectionCard, UserAvatar } from '../components/ui/Primitives';
 
 type StatsPeriodKey = 'today' | 'week' | 'month' | 'year';
 type SortMetric = 'alerts' | 'cases' | 'reviews' | 'streak';
-
-function BurningShieldSVG({ lit }: { lit: boolean }) {
-  return (
-    <svg
-      viewBox="0 0 64 64"
-      className={`w-14 h-14 shrink-0 ${lit ? 'animate-burning-shield' : 'opacity-70'}`}
-      aria-hidden="true"
-    >
-      <defs>
-        <linearGradient id="shieldFlameGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={lit ? '#fbbf24' : '#94a3b8'} />
-          <stop offset="55%" stopColor={lit ? '#ea580c' : '#64748b'} />
-          <stop offset="100%" stopColor={lit ? '#be123c' : '#475569'} />
-        </linearGradient>
-        <linearGradient id="innerFlameGrad" x1="0" y1="0" x2="0" y2="1">
-          <stop offset="0%" stopColor={lit ? '#fef08a' : '#cbd5e1'} />
-          <stop offset="100%" stopColor={lit ? '#f97316' : '#94a3b8'} />
-        </linearGradient>
-      </defs>
-      <path
-        d="M32 4 L54 13 V31 C54 45.5 44.3 56.2 32 60 C19.7 56.2 10 45.5 10 31 V13 L32 4 Z"
-        fill="url(#shieldFlameGrad)"
-        stroke={lit ? '#fed7aa' : '#cbd5e1'}
-        strokeWidth="2"
-      />
-      <path
-        d="M32 17 C36 22 41 26 40 34 C40 40 36.5 44 32 44 C27.5 44 24 40 24 34 C24 29 27 25 29 23 C29 26 30.5 28 32 28 C30.5 24 31 20 32 17 Z"
-        fill="url(#innerFlameGrad)"
-      />
-    </svg>
-  );
-}
 
 function MiniShieldSVG({ lit }: { lit: boolean }) {
   return (
@@ -111,7 +80,6 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
   }, [data?.users, sortBy]);
 
   const personalStreak = personal?.streak ?? data?.users?.[0]?.streak;
-  const isStreakLit = personalStreak?.streakStatus === 'lit';
 
   return (
     <div className="space-y-4">
@@ -148,9 +116,9 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
         </div>
       </div>
 
-      {/* Diptera v2 7:5 Top Grid: Personal KPI + Burning Shield Streak */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-        <SectionCard className="lg:col-span-7" title="Performa Personal & Tim">
+      {/* Balanced 6:6 Top Grid: Personal KPI + Tera-Chan Streak Companion */}
+      <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
+        <SectionCard className="lg:col-span-6 h-full" title="Performa Personal & Tim">
           <div className="space-y-4">
             {personal?.user && (
               <div className="flex items-center justify-between gap-3 pb-3 border-b border-[var(--line)]">
@@ -242,64 +210,8 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
           </div>
         </SectionCard>
 
-        {/* Burning Shield Streak Card */}
-        <SectionCard className="lg:col-span-5" title="Weekday Streak (WIB)">
-          {personalStreak ? (
-            <div className="space-y-4">
-              <div className="flex items-center gap-4 p-3.5 rounded-xl border border-[var(--line)] bg-[var(--surface-2)]">
-                <BurningShieldSVG lit={isStreakLit} />
-                <div className="min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <span className="text-2xl font-bold font-mono-tabular text-[var(--text)]">
-                      {personalStreak.currentStreak} Hari
-                    </span>
-                    <StatusPill
-                      status={personalStreak.streakStatus === 'lit' ? 'completed' : personalStreak.streakStatus === 'pending_today' ? 'pending' : 'failed'}
-                      label={
-                        personalStreak.streakStatus === 'lit'
-                          ? 'Menyala'
-                          : personalStreak.streakStatus === 'pending_today'
-                            ? 'Belum Submit'
-                            : 'Terputus'
-                      }
-                    />
-                  </div>
-                  <div className="text-xs font-mono-tabular text-[var(--muted)] mt-1">
-                    Rekor terbaik: <strong className="text-[var(--text)]">{personalStreak.bestStreak} hari</strong> (Sabtu–Minggu aman)
-                  </div>
-                </div>
-              </div>
-
-              <div>
-                <div className="text-xs font-semibold text-[var(--text-2)] mb-2">Aktivitas Senin – Minggu (WIB)</div>
-                <div className="grid grid-cols-7 gap-1.5">
-                  {personalStreak.weekStrip.map((day) => (
-                    <div
-                      key={day.dateKey}
-                      title={`${day.label} (${day.dateKey})`}
-                      className={`rounded-lg border py-2 px-1 text-center space-y-1 ${
-                        day.active
-                          ? 'bg-[var(--green-bg)] border-[var(--green-line)] text-[var(--green)]'
-                          : day.isToday
-                            ? 'bg-[var(--ws-accent-soft)] border-[var(--ws-accent-line)] text-[var(--ws-accent-text)]'
-                            : day.isWeekend
-                              ? 'bg-[var(--control)] border-[var(--line)] text-[var(--muted)] opacity-75'
-                              : 'bg-[var(--surface-2)] border-[var(--line)] text-[var(--muted)]'
-                      }`}
-                    >
-                      <div className="text-xs font-mono-tabular font-semibold">{day.label}</div>
-                      <div className="flex justify-center">
-                        <MiniShieldSVG lit={day.active} />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            </div>
-          ) : (
-            <div className="py-8 text-center text-xs text-[var(--muted)]">Memuat data streak...</div>
-          )}
-        </SectionCard>
+        {/* Tera-Chan Streak Companion Card */}
+        <TeraChanStreakCard streak={personalStreak} displayName={personal?.user?.displayName} />
       </div>
 
       {/* Diptera v2 7:5 Bottom Grid: Team Leaderboard (with PP!) + Recent Activity */}

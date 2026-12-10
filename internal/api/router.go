@@ -336,6 +336,8 @@ func spaHandler(staticDir string) http.HandlerFunc {
 		if info, err := os.Stat(target); err == nil && !info.IsDir() {
 			if strings.HasPrefix(clean, "/assets/") {
 				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			} else if strings.HasPrefix(clean, "/mascot/") {
+				w.Header().Set("Cache-Control", "public, max-age=86400")
 			} else {
 				w.Header().Set("Cache-Control", "no-cache")
 			}
