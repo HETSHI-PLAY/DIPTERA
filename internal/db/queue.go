@@ -194,19 +194,16 @@ func EnqueueBatch(ctx context.Context, pool *pgxpool.Pool, batch EnqueueBatchInp
 		if job.AutoNumber != nil {
 			wantAuto = *job.AutoNumber
 		}
-		if mode == "reporting" && wantAuto && (ticket == "" || (ws == "soc" && caseID == "")) {
+		if mode == "reporting" && wantAuto && ticket == "" {
 			reserved, err := ReserveCounter(ctx, pool, ReserveCounterInput{
 				Workspace:  ws,
 				Tenant:     tenant,
-				WantTicket: ticket == "",
-				WantCaseID: ws == "soc" && caseID == "",
+				WantTicket: true,
+				WantCaseID: false,
 			}, actorName)
 			if err == nil {
 				if ticket == "" && reserved.ReservedTicket != "" {
 					ticket = reserved.ReservedTicket
-				}
-				if ws == "soc" && caseID == "" && reserved.ReservedCaseID != "" {
-					caseID = reserved.ReservedCaseID
 				}
 			}
 		}

@@ -247,6 +247,7 @@ func handleMeta(deps Dependencies) http.HandlerFunc {
 		ipIntelURL := deps.Config.IPIntelURL
 		gotenbergURL := deps.Config.GotenbergURL
 		irisBaseURL := deps.Config.IRISBaseURL
+		socIrisBaseURL := deps.Config.SOCIRISBaseURL
 
 		if deps.Pool != nil {
 			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
@@ -259,6 +260,7 @@ func handleMeta(deps Dependencies) http.HandlerFunc {
 					IPIntelURL        string `json:"ipIntelUrl"`
 					GotenbergURL      string `json:"gotenbergUrl"`
 					IRISBaseURL       string `json:"irisBaseUrl"`
+					SOCIRISBaseURL    string `json:"socIrisBaseUrl"`
 				}
 				if json.Unmarshal(rtRaw, &rt) == nil {
 					if v := strings.TrimRight(strings.TrimSpace(rt.NeuropetraBaseURL), "/"); v != "" {
@@ -272,6 +274,9 @@ func handleMeta(deps Dependencies) http.HandlerFunc {
 					}
 					if v := strings.TrimRight(strings.TrimSpace(rt.IRISBaseURL), "/"); v != "" {
 						irisBaseURL = v
+					}
+					if v := strings.TrimRight(strings.TrimSpace(rt.SOCIRISBaseURL), "/"); v != "" {
+						socIrisBaseURL = v
 					}
 				}
 			}
@@ -306,6 +311,7 @@ func handleMeta(deps Dependencies) http.HandlerFunc {
 			"ipIntelUrl":        ipIntelURL,
 			"gotenbergUrl":      gotenbergURL,
 			"irisBaseUrl":       irisBaseURL,
+			"socIrisBaseUrl":    socIrisBaseURL,
 			"gpuHosts":          gpus,
 			"workspaces":        workspaces,
 		})

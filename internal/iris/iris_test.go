@@ -60,3 +60,52 @@ func TestIRISClientLiveAndSandbox(t *testing.T) {
 		t.Fatalf("expected error when calling live IRIS without API key")
 	}
 }
+
+func TestIRISClientWorkspaceRouting(t *testing.T) {
+	var asocHits, socHits int
+	asocSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer key-asoc" {
+			t.Errorf("asoc expected key-asoc, got %q", r.Header.Get("Authorization"))
+		}
+		asocHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"case_id":101}}`))
+	}))
+	defer asocSrv.Close()
+
+	socSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer key-soc" {
+			t.Errorf("soc expected key-soc, got %q", r.Header.Get("Authorization"))
+		}
+		socHits++
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"data":{"case_id":202}}`))
+	}))
+	defer socSrv.Close()
+
+	c := NewClient(asocSrv.URL, "", false)
+	c.SetBaseURLResolver(func(_ context.Context, ws string) string {
+		if ws == "soc" {
+			return socSrv.URL
+		}
+		return asocSrv.URL
+	})
+	c.SetAPIKeyResolver(func(ctx context.Context) string {
+		if WorkspaceFromContext(ctx) == "soc" {
+			return "key-soc"
+		}
+		return "key-asoc"
+	})
+
+	idA, err := c.CreateCase(WithWorkspace(context.Background(), "asoc"), CreateCaseInput{CaseName: "ASOC Case"})
+	if err != nil || idA != "101" {
+		t.Fatalf("expected ASOC case ID 101, got %q err=%v", idA, err)
+	}
+	idS, err := c.CreateCase(WithWorkspace(context.Background(), "soc"), CreateCaseInput{CaseName: "SOC Case"})
+	if err != nil || idS != "202" {
+		t.Fatalf("expected SOC case ID 202, got %q err=%v", idS, err)
+	}
+	if asocHits != 1 || socHits != 1 {
+		t.Fatalf("expected 1 ASOC hit and 1 SOC hit, got asoc=%d soc=%d", asocHits, socHits)
+	}
+}

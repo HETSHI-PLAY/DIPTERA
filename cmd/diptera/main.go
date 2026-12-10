@@ -2,12 +2,14 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"log"
 	"net/http"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -80,7 +82,42 @@ func main() {
 
 	irisClient := iris.NewClient(cfg.IRISBaseURL, os.Getenv("IRIS_API_KEY"), cfg.SandboxMode)
 	irisClient.SetSandboxResolver(runtimeState.IsSandbox)
+	irisClient.SetBaseURLResolver(func(c context.Context, ws string) string {
+		target := cfg.IRISBaseURL
+		if ws == "soc" {
+			target = cfg.SOCIRISBaseURL
+		}
+		if pool != nil {
+			qCtx, cancel := context.WithTimeout(c, 1500*time.Millisecond)
+			defer cancel()
+			var raw []byte
+			if err := pool.QueryRow(qCtx, `SELECT value_json FROM pipeline_configs WHERE key = 'runtime'`).Scan(&raw); err == nil && len(raw) > 0 {
+				var rt struct {
+					IRISBaseURL    string `json:"irisBaseUrl"`
+					SOCIRISBaseURL string `json:"socIrisBaseUrl"`
+				}
+				if json.Unmarshal(raw, &rt) == nil {
+					if ws == "soc" {
+						if u := strings.TrimRight(strings.TrimSpace(rt.SOCIRISBaseURL), "/"); u != "" {
+							return u
+						}
+					} else {
+						if u := strings.TrimRight(strings.TrimSpace(rt.IRISBaseURL), "/"); u != "" {
+							return u
+						}
+					}
+				}
+			}
+		}
+		return target
+	})
 	irisClient.SetAPIKeyResolver(func(c context.Context) string {
+		if iris.WorkspaceFromContext(c) == "soc" {
+			if k, ok, err := secretStore.Get(c, "soc_iris_api_key"); err == nil && ok {
+				return k
+			}
+			return os.Getenv("SOC_IRIS_API_KEY")
+		}
 		if k, ok, err := secretStore.Get(c, "iris_api_key"); err == nil && ok {
 			return k
 		}

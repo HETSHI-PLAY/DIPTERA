@@ -72,7 +72,6 @@ export function recomputeDraftAutoNumbers(
 ): IntakeDraftCard[] {
   const tenantCursors = new Map<string, string>();
   const ticketsMap = counters?.ticketsByTenant ?? {};
-  let socCaseCursor = (counters?.lastIrisCaseId ?? '').trim();
 
   let changed = false;
   const nextDrafts = drafts.map((card) => {
@@ -108,23 +107,6 @@ export function recomputeDraftAutoNumbers(
               nextCard.autoNumber = true;
               changed = true;
             }
-          }
-        }
-      }
-    }
-
-    if (workspace === 'soc') {
-      if (card.id === skipCardId || card.caseIdAuto === false) {
-        const manualCid = card.irisCaseId.trim();
-        if (manualCid) socCaseCursor = manualCid;
-      } else if (socCaseCursor) {
-        const nextCid = nextNumericValue(socCaseCursor);
-        if (nextCid) {
-          socCaseCursor = nextCid;
-          if (card.irisCaseId !== nextCid || !card.caseIdAuto) {
-            nextCard.irisCaseId = nextCid;
-            nextCard.caseIdAuto = true;
-            changed = true;
           }
         }
       }

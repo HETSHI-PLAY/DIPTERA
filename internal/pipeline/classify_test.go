@@ -111,4 +111,8 @@ func TestResolveRepeatPresets(t *testing.T) {
 	if !reup.UploadGdoc || !reup.AppendSheet || reup.RequireApproval {
 		t.Fatalf("reupload_gdoc_sheets flags mismatch: %+v", reup)
 	}
+	socOpts := ResolveRepeatOptions("soc", "reporting", nil)
+	if !socOpts.CreateIrisCase || !socOpts.UpdateIrisSummary || !socOpts.RequireApproval || !socOpts.SendEmailPdf || socOpts.UploadGdoc || socOpts.AppendSheet {
+		t.Fatalf("soc workspace options mismatch: %+v", socOpts)
+	}
 }

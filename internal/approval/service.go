@@ -382,7 +382,7 @@ func (s *Service) UpdateInline(ctx context.Context, id string, in InlineUpdateIn
 	}
 
 	if cur.IRISCaseID != "" && s.iris != nil {
-		irisCtx := iris.WithDryRun(ctx, s.isRunDry(ctx, cur))
+		irisCtx := iris.WithWorkspace(iris.WithDryRun(ctx, s.isRunDry(ctx, cur)), cur.Workspace)
 		statusID := 3
 		if strings.EqualFold(newCls, "False Positive") {
 			statusID = 1
@@ -663,7 +663,8 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 	}, "")
 
 	if cur.IRISCaseID != "" && s.iris != nil {
-		if uErr := s.iris.UpdateCaseSummary(iris.WithDryRun(ctx, isDryRun), cur.IRISCaseID, cleanedMD); uErr != nil {
+		revIrisCtx := iris.WithWorkspace(iris.WithDryRun(ctx, isDryRun), cur.Workspace)
+		if uErr := s.iris.UpdateCaseSummary(revIrisCtx, cur.IRISCaseID, cleanedMD); uErr != nil {
 			return nil, &auth.APIError{Status: 502, Message: "Update summary DFIR-IRIS setelah revisi gagal: " + uErr.Error()}
 		}
 	}
@@ -742,7 +743,7 @@ func (s *Service) DeleteCase(ctx context.Context, id, confirmPhrase, actorID, ac
 	irisDeleted := false
 	irisPreserved := false
 	if cur.IRISCaseID != "" && s.iris != nil {
-		irisCtx := iris.WithDryRun(ctx, s.isRunDry(ctx, cur))
+		irisCtx := iris.WithWorkspace(iris.WithDryRun(ctx, s.isRunDry(ctx, cur)), cur.Workspace)
 		if det, gErr := s.iris.GetCaseDetails(irisCtx, cur.IRISCaseID); gErr == nil && ShouldPreserveClosedIRISCase(det) {
 			irisPreserved = true
 		} else {
@@ -810,19 +811,19 @@ func (s *Service) Purge(ctx context.Context, workspace, status, confirmPhrase, a
 		idx++
 	}
 
-	q := fmt.Sprintf(`SELECT id, COALESCE(job_id,''), COALESCE(iris_case_id,''), data FROM approvals WHERE %s`, strings.Join(where, " AND "))
+	q := fmt.Sprintf(`SELECT id, workspace, COALESCE(job_id,''), COALESCE(iris_case_id,''), data FROM approvals WHERE %s`, strings.Join(where, " AND "))
 	rows, err := s.pool.Query(ctx, q, args...)
 	if err != nil {
 		return res, err
 	}
 	type purgeRow struct {
-		id, jobID, irisID string
-		dataRaw           []byte
+		id, workspace, jobID, irisID string
+		dataRaw                      []byte
 	}
 	var list []purgeRow
 	for rows.Next() {
 		var r purgeRow
-		if rows.Scan(&r.id, &r.jobID, &r.irisID, &r.dataRaw) == nil {
+		if rows.Scan(&r.id, &r.workspace, &r.jobID, &r.irisID, &r.dataRaw) == nil {
 			list = append(list, r)
 		}
 	}
@@ -839,7 +840,7 @@ func (s *Service) Purge(ctx context.Context, workspace, status, confirmPhrase, a
 			var dm map[string]any
 			_ = json.Unmarshal(item.dataRaw, &dm)
 			cur := &ApprovalItem{JobID: item.jobID, IRISCaseID: item.irisID, Data: dm}
-			irisCtx := iris.WithDryRun(ctx, s.isRunDry(ctx, cur))
+			irisCtx := iris.WithWorkspace(iris.WithDryRun(ctx, s.isRunDry(ctx, cur)), item.workspace)
 			if det, gErr := s.iris.GetCaseDetails(irisCtx, item.irisID); gErr == nil && ShouldPreserveClosedIRISCase(det) {
 				res.IRISPreservedCount++
 			} else if dErr := s.iris.DeleteCase(irisCtx, item.irisID); dErr == nil {

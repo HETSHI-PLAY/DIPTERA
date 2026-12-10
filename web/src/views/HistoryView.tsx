@@ -31,22 +31,28 @@ export function HistoryView({
   const [pdfOpen, setPdfOpen] = useState(false);
 
   useEffect(() => {
+    setTenant('all');
+    setMode('all');
+    setPage(1);
+  }, [workspace]);
+
+  useEffect(() => {
     setPage(1);
   }, [workspace, tenant, mode, creator, search, range.from, range.to, pageSize]);
 
   const studioQ = useQuery({ queryKey: ['studio-overview'], queryFn: getStudioOverview });
   const tenants = useMemo(() => {
     const wp = studioQ.data?.workspaceProfiles.find((w) => w.workspace === workspace);
-    return (
-      wp?.tenants ?? [
-        { key: 'petra', label: 'Petra' },
-        { key: 'sgu', label: 'SGU' },
-        { key: 'praditauniversity', label: 'Pradita' },
-        { key: 'ikmicirebon', label: 'IKMI' },
-        { key: 'wicida', label: 'Wicida' },
-        { key: 'instikibali', label: 'InstikiBali' },
-      ]
-    );
+    if (wp) return wp.tenants ?? [];
+    if (workspace === 'soc') return [];
+    return [
+      { key: 'petra', label: 'Petra' },
+      { key: 'sgu', label: 'SGU' },
+      { key: 'praditauniversity', label: 'Pradita' },
+      { key: 'ikmicirebon', label: 'IKMI' },
+      { key: 'wicida', label: 'Wicida' },
+      { key: 'instikibali', label: 'InstikiBali' },
+    ];
   }, [studioQ.data, workspace]);
 
   const histQ = useQuery({

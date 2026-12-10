@@ -139,15 +139,15 @@ export function App() {
   });
 
   const queueQ = useQuery({
-    queryKey: ['queue', 'all'],
-    queryFn: () => listQueue('all'),
+    queryKey: ['queue', workspace],
+    queryFn: () => listQueue(workspace),
     enabled: isAuthenticated,
     refetchInterval: 12000,
   });
 
   const approvalsQ = useQuery({
-    queryKey: ['approvals', 'all', 'pending'],
-    queryFn: () => listApprovals({ workspace: 'all', status: 'pending' }),
+    queryKey: ['approvals', workspace, 'pending'],
+    queryFn: () => listApprovals({ workspace, status: 'pending' }),
     enabled: isAuthenticated,
     refetchInterval: 12000,
   });

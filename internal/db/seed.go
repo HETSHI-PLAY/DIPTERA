@@ -169,8 +169,8 @@ func seedWorkspaces(ctx context.Context, pool *pgxpool.Pool) error {
 		"sendEmailPdf": true, "uploadGdoc": true, "uploadRawAlert": true, "appendSheet": true, "notifyTelegram": true,
 	})
 	socDelivery, _ := json.Marshal(map[string]bool{
-		"createIrisCase": false, "updateIrisSummary": false, "requireApproval": false,
-		"sendEmailPdf": false, "uploadGdoc": true, "uploadRawAlert": false, "appendSheet": true, "notifyTelegram": false,
+		"createIrisCase": true, "updateIrisSummary": true, "requireApproval": true,
+		"sendEmailPdf": true, "uploadGdoc": false, "uploadRawAlert": false, "appendSheet": false, "notifyTelegram": true,
 	})
 
 	const q = `
@@ -180,7 +180,7 @@ func seedWorkspaces(ctx context.Context, pool *pgxpool.Pool) error {
 	if _, err := pool.Exec(ctx, q, "asoc", "ASOC (Alpha Unified)", "auto_iris", true, "header_asoc", string(tenantsBytes), string(asocDelivery), string(sheetBytes)); err != nil {
 		return fmt.Errorf("seed workspace asoc: %w", err)
 	}
-	if _, err := pool.Exec(ctx, q, "soc", "SOC (Charlie Unified)", "manual", false, "header_soc", string(tenantsBytes), string(socDelivery), string(sheetBytes)); err != nil {
+	if _, err := pool.Exec(ctx, q, "soc", "SOC (Charlie Unified)", "auto_iris", false, "header_soc", "[]", string(socDelivery), string(sheetBytes)); err != nil {
 		return fmt.Errorf("seed workspace soc: %w", err)
 	}
 	return nil
@@ -189,13 +189,14 @@ func seedWorkspaces(ctx context.Context, pool *pgxpool.Pool) error {
 func seedPipelineConfigs(ctx context.Context, pool *pgxpool.Pool, cfg config.Config) error {
 	configs := map[string]any{
 		"runtime": map[string]any{
-			"sandboxMode":             cfg.SandboxMode,
-			"approvalDeadlineWib":     "18:00",
+			"sandboxMode":              cfg.SandboxMode,
+			"approvalDeadlineWib":      "18:00",
 			"stepPayloadRetentionDays": 30,
-			"ipIntelUrl":              cfg.IPIntelURL,
-			"neuropetraBaseUrl":       cfg.NeuropetraURL,
-			"gotenbergUrl":            cfg.GotenbergURL,
-			"irisBaseUrl":             cfg.IRISBaseURL,
+			"ipIntelUrl":               cfg.IPIntelURL,
+			"neuropetraBaseUrl":        cfg.NeuropetraURL,
+			"gotenbergUrl":             cfg.GotenbergURL,
+			"irisBaseUrl":              cfg.IRISBaseURL,
+			"socIrisBaseUrl":           cfg.SOCIRISBaseURL,
 		},
 		"stages": []map[string]any{
 			{"key": "intake", "label": "Intake & Dedup", "enabled": true, "order": 1},

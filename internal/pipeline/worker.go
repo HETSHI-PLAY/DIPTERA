@@ -316,7 +316,7 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 	runDry := run.IsDryRun || w.isSandbox()
 	stageEnabled := w.loadStageEnabledMap(ctx)
 	enrichCtx := enrich.WithDryRun(ctx, runDry)
-	irisCtx := iris.WithDryRun(ctx, runDry)
+	irisCtx := iris.WithWorkspace(iris.WithDryRun(ctx, runDry), run.Workspace)
 
 	// Step 1: Parse Raw Alerts
 	startParse := time.Now()
@@ -358,6 +358,7 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 	startCls := time.Now()
 	w.updateCurrentStep(ctx, run.ID, "classify_context")
 	caseCtx := ClassifyBatch(run.Tenant, batch, maxAbuseScore)
+	caseCtx.CustomerID = w.resolveTenantCustomerID(ctx, run.Workspace, run.Tenant, caseCtx.CustomerID)
 	ctxBytes, _ := json.Marshal(caseCtx)
 	w.recordStep(ctx, run.ID, "classify_context", "ok", time.Since(startCls).Milliseconds(), "", "", 0,
 		map[string]any{"category": caseCtx.AlertCategory, "classification": caseCtx.Classification, "severity": caseCtx.Severity}, "", caseCtx.CaseName, "")
@@ -409,8 +410,15 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 		}
 		irisCaseID = createdID
 		_, _ = w.pool.Exec(ctx, `UPDATE pipeline_runs SET iris_case_id = $1, updated_at = NOW() WHERE id = $2`, irisCaseID, run.ID)
+		if !runDry {
+			var ticketsMap map[string]string
+			if strings.TrimSpace(run.Tenant) != "" && strings.TrimSpace(run.TicketNumber) != "" {
+				ticketsMap = map[string]string{strings.TrimSpace(run.Tenant): strings.TrimSpace(run.TicketNumber)}
+			}
+			_, _ = db.SyncCounter(ctx, w.pool, run.Workspace, irisCaseID, ticketsMap, nil, run.CreatedByName)
+		}
 		w.recordStep(ctx, run.ID, "iris_create", "ok", time.Since(startIRIS).Milliseconds(), "", "", 0,
-			map[string]any{"customerId": caseCtx.CustomerID}, "", "iris_case_id="+irisCaseID, "")
+			map[string]any{"customerId": caseCtx.CustomerID, "workspace": run.Workspace}, "", "iris_case_id="+irisCaseID, "")
 	}
 
 	// Step 5: Index Source IPs into case_indicators (for Actor Search)
@@ -1105,7 +1113,8 @@ func (w *Worker) RetryFromFailedStep(ctx context.Context, runID, requestedStep s
 
 	if targetStep == "iris_update_summary" && strings.TrimSpace(md) != "" && strings.TrimSpace(irisID) != "" && w.iris != nil {
 		start := time.Now()
-		if uErr := w.iris.UpdateCaseSummary(iris.WithDryRun(ctx, effectiveDry), irisID, md); uErr != nil {
+		retryIrisCtx := iris.WithWorkspace(iris.WithDryRun(ctx, effectiveDry), ws)
+		if uErr := w.iris.UpdateCaseSummary(retryIrisCtx, irisID, md); uErr != nil {
 			w.recordStep(ctx, runID, "iris_update_summary", "failed", time.Since(start).Milliseconds(), "", "", 0, nil, "", "", uErr.Error())
 			w.failRun(ctx, claimedRun{ID: runID, TicketNumber: ticket, Tenant: tenant, CreatedByName: createdByName}, "Retry DFIR-IRIS summary gagal: "+uErr.Error())
 			return RetryStepResult{}, uErr
@@ -1194,6 +1203,32 @@ func (w *Worker) RetryFromFailedStep(ctx context.Context, runID, requestedStep s
 		w.sseHub.Publish("queue.updated", map[string]any{"runId": runID, "status": "queued"})
 	}
 	return RetryStepResult{RunID: runID, RetriedStep: targetStep, Status: "queued", ResumedDirectly: false}, nil
+}
+
+func (w *Worker) resolveTenantCustomerID(ctx context.Context, workspace, tenant string, fallback int) int {
+	if w == nil || w.pool == nil || strings.TrimSpace(tenant) == "" {
+		return fallback
+	}
+	ws := db.NormalizeWorkspace(workspace)
+	var raw []byte
+	if err := w.pool.QueryRow(ctx, `SELECT tenants_json FROM workspace_profiles WHERE workspace = $1`, ws).Scan(&raw); err != nil || len(raw) == 0 {
+		return fallback
+	}
+	var tenants []struct {
+		Key            string `json:"key"`
+		Label          string `json:"label"`
+		IrisCustomerID int    `json:"irisCustomerId"`
+	}
+	if json.Unmarshal(raw, &tenants) != nil {
+		return fallback
+	}
+	want := strings.TrimSpace(tenant)
+	for _, t := range tenants {
+		if (strings.EqualFold(strings.TrimSpace(t.Key), want) || strings.EqualFold(strings.TrimSpace(t.Label), want)) && t.IrisCustomerID > 0 {
+			return t.IrisCustomerID
+		}
+	}
+	return fallback
 }
 
 func truncateStr(s string, max int) string {

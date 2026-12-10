@@ -126,6 +126,7 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 	ipIntelURL := c.cfg.IPIntelURL
 	neuropetraURL := c.cfg.NeuropetraURL
 	irisBaseURL := c.cfg.IRISBaseURL
+	socIrisBaseURL := c.cfg.SOCIRISBaseURL
 	wazuhURL := c.cfg.WazuhIndexerURL
 
 	if c.pool != nil {
@@ -136,6 +137,7 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 				IPIntelURL        string `json:"ipIntelUrl"`
 				NeuropetraBaseURL string `json:"neuropetraBaseUrl"`
 				IRISBaseURL       string `json:"irisBaseUrl"`
+				SOCIRISBaseURL    string `json:"socIrisBaseUrl"`
 			}
 			if json.Unmarshal(rtRaw, &rt) == nil {
 				if v := strings.TrimRight(strings.TrimSpace(rt.GotenbergURL), "/"); v != "" {
@@ -149,6 +151,9 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 				}
 				if v := strings.TrimRight(strings.TrimSpace(rt.IRISBaseURL), "/"); v != "" {
 					irisBaseURL = v
+				}
+				if v := strings.TrimRight(strings.TrimSpace(rt.SOCIRISBaseURL), "/"); v != "" {
+					socIrisBaseURL = v
 				}
 			}
 		}
@@ -248,40 +253,57 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 		add(c.probeHTTP(ctx, "neuropetra", "Neuropetra Threat Intel", "security", neuropetraURL, "/", false))
 	}()
 
-	// 6. DFIR-IRIS
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		if c.isSandbox() {
-			add(ServiceHealth{
-				Service:  "dfir_iris",
-				Label:    "DFIR-IRIS API",
-				Category: "security",
-				Status:   "sandbox",
-				Target:   irisBaseURL,
-				Details:  "SANDBOX_MODE aktif (eksekusi write/delete disimulasikan)",
-			})
-			return
-		}
-		if c.iris != nil && !c.iris.HasAPIKey(ctx) {
-			add(ServiceHealth{
-				Service:  "dfir_iris",
-				Label:    "DFIR-IRIS API",
-				Category: "security",
-				Status:   "unconfigured",
-				Target:   irisBaseURL,
-				Details:  "iris_api_key belum diisi (menu Pengaturan -> Encrypted Secrets)",
-			})
-			return
-		}
-		var headers map[string]string
-		if c.iris != nil {
-			if k := c.iris.CurrentAPIKey(ctx); k != "" {
-				headers = map[string]string{"Authorization": "Bearer " + k}
+	// 6. DFIR-IRIS (ASOC & SOC separate instances)
+	for _, irisSpec := range []struct {
+		ws, service, label, target, secretKey string
+	}{
+		{ws: "asoc", service: "dfir_iris_asoc", label: "DFIR-IRIS ASOC", target: irisBaseURL, secretKey: "iris_api_key"},
+		{ws: "soc", service: "dfir_iris_soc", label: "DFIR-IRIS SOC", target: socIrisBaseURL, secretKey: "soc_iris_api_key"},
+	} {
+		wg.Add(1)
+		go func(ws, svcID, lbl, base, secKey string) {
+			defer wg.Done()
+			if c.isSandbox() {
+				add(ServiceHealth{
+					Service:  svcID,
+					Label:    lbl,
+					Category: "security",
+					Status:   "sandbox",
+					Target:   base,
+					Details:  "SANDBOX_MODE aktif (eksekusi write/delete disimulasikan)",
+				})
+				return
 			}
-		}
-		add(c.probeHTTPWithHeaders(ctx, "dfir_iris", "DFIR-IRIS API", "security", irisBaseURL, "/manage/cases/filter", false, headers))
-	}()
+			if strings.TrimSpace(base) == "" {
+				add(ServiceHealth{
+					Service:  svcID,
+					Label:    lbl,
+					Category: "security",
+					Status:   "unconfigured",
+					Details:  "Base URL belum diatur (menu Pengaturan -> Workspace & Runtime)",
+				})
+				return
+			}
+			if c.iris != nil && !c.iris.HasAPIKeyForWorkspace(ctx, ws) {
+				add(ServiceHealth{
+					Service:  svcID,
+					Label:    lbl,
+					Category: "security",
+					Status:   "unconfigured",
+					Target:   base,
+					Details:  secKey + " belum diisi (menu Pengaturan -> Encrypted Secrets)",
+				})
+				return
+			}
+			var headers map[string]string
+			if c.iris != nil {
+				if k := c.iris.CurrentAPIKeyForWorkspace(ctx, ws); k != "" {
+					headers = map[string]string{"Authorization": "Bearer " + k}
+				}
+			}
+			add(c.probeHTTPWithHeaders(ctx, svcID, lbl, "security", base, "/manage/cases/filter", false, headers))
+		}(irisSpec.ws, irisSpec.service, irisSpec.label, irisSpec.target, irisSpec.secretKey)
+	}
 
 	// 7. Google OAuth2
 	wg.Add(1)
@@ -314,12 +336,13 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 		add(c.probeHTTP(ctx, "wazuh_indexer", "Wazuh OpenSearch Indexer", "security", wazuhURL, "/", true))
 	}()
 
-	// 9. Vault Secrets Readiness (SMTP & Telegram, non-secret EXISTS check)
+	// 9. Vault Secrets Readiness (SMTP ASOC/SOC & Telegram, non-secret EXISTS check)
 	if c.pool != nil {
 		for _, spec := range []struct {
 			key, service, label string
 		}{
-			{key: "smtp_config", service: "smtp_vault", label: "SMTP Email Klien"},
+			{key: "smtp_config", service: "smtp_vault", label: "SMTP Email ASOC"},
+			{key: "soc_smtp_config", service: "soc_smtp_vault", label: "SMTP Email SOC"},
 			{key: "telegram_config", service: "telegram_vault", label: "Telegram Bot Notifikasi"},
 		} {
 			wg.Add(1)

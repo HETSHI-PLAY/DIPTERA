@@ -118,7 +118,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
     queryFn: () => getCounters(workspace) as Promise<CounterSnapshot>,
     refetchInterval: 15000,
   });
-  const queueQ = useQuery({ queryKey: ['queue', 'all'], queryFn: () => listQueue('all'), refetchInterval: 6000 });
+  const queueQ = useQuery({ queryKey: ['queue', workspace], queryFn: () => listQueue(workspace), refetchInterval: 6000 });
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -131,16 +131,16 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
 
   const tenants = useMemo(() => {
     const wp = studioQ.data?.workspaceProfiles.find((w) => w.workspace === workspace);
-    return (
-      wp?.tenants ?? [
-        { key: 'petra', label: 'Petra', irisCustomerId: 4, gdocFolderId: '', rawFolderId: '' },
-        { key: 'sgu', label: 'SGU', irisCustomerId: 5, gdocFolderId: '', rawFolderId: '' },
-        { key: 'praditauniversity', label: 'Pradita', irisCustomerId: 2, gdocFolderId: '', rawFolderId: '' },
-        { key: 'ikmicirebon', label: 'IKMI', irisCustomerId: 3, gdocFolderId: '', rawFolderId: '' },
-        { key: 'wicida', label: 'Wicida', irisCustomerId: 6, gdocFolderId: '', rawFolderId: '' },
-        { key: 'instikibali', label: 'InstikiBali', irisCustomerId: 7, gdocFolderId: '', rawFolderId: '' },
-      ]
-    );
+    if (wp) return wp.tenants ?? [];
+    if (workspace === 'soc') return [];
+    return [
+      { key: 'petra', label: 'Petra', irisCustomerId: 4, gdocFolderId: '', rawFolderId: '' },
+      { key: 'sgu', label: 'SGU', irisCustomerId: 5, gdocFolderId: '', rawFolderId: '' },
+      { key: 'praditauniversity', label: 'Pradita', irisCustomerId: 2, gdocFolderId: '', rawFolderId: '' },
+      { key: 'ikmicirebon', label: 'IKMI', irisCustomerId: 3, gdocFolderId: '', rawFolderId: '' },
+      { key: 'wicida', label: 'Wicida', irisCustomerId: 6, gdocFolderId: '', rawFolderId: '' },
+      { key: 'instikibali', label: 'InstikiBali', irisCustomerId: 7, gdocFolderId: '', rawFolderId: '' },
+    ];
   }, [studioQ.data, workspace]);
 
   // Ensure selectedGPU matches an active GPU host cleanly
@@ -232,8 +232,9 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       ticketNumber: '',
       ticketAuto: true,
       autoNumber: true,
-      irisCaseId: workspace === 'soc' ? '' : card.irisCaseId,
-      caseIdAuto: workspace === 'soc',
+      irisCaseId: '',
+      caseIdAuto: false,
+      forceManualCaseId: false,
       statusNote: undefined,
       statusType: 'idle',
       savedAt: Date.now(),
@@ -436,7 +437,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       return;
     }
     try {
-      const r = await reserveCounter(workspace, draft.tenant, workspace === 'soc');
+      const r = await reserveCounter(workspace, draft.tenant, false);
       const nextTicket = r.reservedTicket || draft.ticketNumber;
       const nextCaseId = r.reservedCaseId || draft.irisCaseId;
       updateDraft(
@@ -680,21 +681,27 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <span className="font-mono-tabular font-semibold px-2.5 py-1 rounded-lg bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)]">
-            {workspace === 'asoc' ? 'IRIS' : 'Case'} {formatIrisID(counters?.lastIrisCaseId)}
+            IRIS {workspace.toUpperCase()} {formatIrisID(counters?.lastIrisCaseId)}
           </span>
           <span className="text-[var(--line-strong)]">|</span>
-          {tenants.map((t) => {
-            const latestTkt = lookupTenantLastTicket(counters?.ticketsByTenant, t.key, t.label);
-            return (
-              <span
-                key={t.key}
-                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] font-mono-tabular"
-              >
-                <span className="text-[var(--muted)]">{t.label}</span>
-                <strong className="text-[var(--text)]">{latestTkt || '-'}</strong>
-              </span>
-            );
-          })}
+          {tenants.length === 0 ? (
+            <span className="text-[var(--muted)]">
+              Belum ada tenant {workspace.toUpperCase()} — tambahkan di Pengaturan → Tenant &amp; Counter
+            </span>
+          ) : (
+            tenants.map((t) => {
+              const latestTkt = lookupTenantLastTicket(counters?.ticketsByTenant, t.key, t.label);
+              return (
+                <span
+                  key={t.key}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] font-mono-tabular"
+                >
+                  <span className="text-[var(--muted)]">{t.label}</span>
+                  <strong className="text-[var(--text)]">{latestTkt || '-'}</strong>
+                </span>
+              );
+            })
+          )}
         </div>
         <button
           type="button"
@@ -722,7 +729,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
             (repeatOpts.updateIrisSummary || repeatOpts.uploadGdoc || repeatOpts.appendSheet || repeatOpts.requireApproval);
           const markdownOnlyRepeat = isRepeating && !repeatOpts.createIrisCase && !needsExistingIris;
           const showAutoCaseBox =
-            workspace === 'asoc' && !card.forceManualCaseId && (!isRepeating || repeatOpts.createIrisCase || markdownOnlyRepeat);
+            !card.forceManualCaseId && (!isRepeating || repeatOpts.createIrisCase || markdownOnlyRepeat);
           const canSendCard = card.rawAlert.trim().length > 0 && card.tenant.trim().length > 0;
 
           return (
@@ -851,7 +858,11 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                         ))}
                       </select>
                       <div className="text-xs text-[var(--muted)] min-h-[16px]">
-                        {card.tenant ? `Riwayat terakhir: ${lookupTenantLastTicket(counters?.ticketsByTenant, card.tenant, tenantLabel) || 'belum ada'}` : 'Pilih tenant untuk mengisi tiket otomatis'}
+                        {tenants.length === 0 && workspace === 'soc'
+                          ? 'Belum ada tenant SOC — tambahkan di Pengaturan → Tenant & Counter (tab SOC)'
+                          : card.tenant
+                            ? `Riwayat terakhir: ${lookupTenantLastTicket(counters?.ticketsByTenant, card.tenant, tenantLabel) || 'belum ada'}`
+                            : 'Pilih tenant untuk mengisi tiket otomatis'}
                       </div>
                     </div>
 
@@ -899,10 +910,10 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                     <div className="space-y-1">
                       <div className="h-5 flex items-center justify-between">
                         <label htmlFor={`case-${card.id}`} className="text-xs font-semibold text-[var(--text-2)]">
-                          {workspace === 'asoc' ? 'IRIS Case ID' : 'Case ID Manual (#...)'}
+                          {`IRIS ${workspace.toUpperCase()} Case ID`}
                           {!showAutoCaseBox && <span className="text-[var(--rose)]"> *</span>}
                         </label>
-                        {workspace === 'asoc' && card.forceManualCaseId && (
+                        {card.forceManualCaseId && (
                           <button
                             type="button"
                             onClick={() => updateDraft(card.id, { forceManualCaseId: false, irisCaseId: '' })}
@@ -917,7 +928,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                         <div className="w-full h-[38px] px-3 rounded-lg border border-dashed border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] flex items-center justify-between gap-2 text-xs text-[var(--ws-accent-text)]">
                           <span className="inline-flex items-center gap-1.5 font-medium truncate">
                             <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                            {markdownOnlyRepeat ? 'Tidak diperlukan (Markdown saja)' : 'Otomatis dari IRIS'}
+                            {markdownOnlyRepeat ? 'Tidak diperlukan (Markdown saja)' : `Otomatis dari IRIS ${workspace.toUpperCase()}`}
                           </span>
                           <button
                             type="button"
@@ -933,19 +944,10 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                           type="text"
                           value={card.irisCaseId}
                           onChange={(e) =>
-                            updateDraft(
-                              card.id,
-                              { irisCaseId: e.target.value, caseIdAuto: false },
-                              workspace === 'soc',
-                              card.id,
-                            )
+                            updateDraft(card.id, { irisCaseId: e.target.value, caseIdAuto: false }, false, card.id)
                           }
-                          placeholder={workspace === 'soc' ? 'Contoh: #1042' : 'Contoh: 2912'}
-                          className={`w-full h-[38px] px-3 rounded-lg border font-mono-tabular text-xs text-[var(--text)] ${
-                            card.caseIdAuto && card.irisCaseId && workspace === 'soc'
-                              ? 'border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] font-semibold'
-                              : 'border-[var(--line-strong)] bg-[var(--surface-2)]'
-                          }`}
+                          placeholder={workspace === 'soc' ? 'Contoh: 1042' : 'Contoh: 2912'}
+                          className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular text-xs text-[var(--text)]"
                         />
                       )}
 
@@ -954,9 +956,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                           ? 'Wajib isi Case ID IRIS existing untuk target repeating'
                           : markdownOnlyRepeat
                             ? 'Tidak membuat/mengubah case di IRIS'
-                            : workspace === 'soc'
-                              ? 'Mode SOC — otomatis berurutan jika acuan tersedia'
-                              : ''}
+                            : ''}
                       </div>
                     </div>
                   </div>

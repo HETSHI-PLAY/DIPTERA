@@ -67,11 +67,12 @@ type runSnapshot struct {
 }
 
 type tenantMeta struct {
-	Key            string `json:"key"`
-	Label          string `json:"label"`
-	IrisCustomerID int    `json:"irisCustomerId"`
-	GdocFolderID   string `json:"gdocFolderId"`
-	RawFolderID    string `json:"rawFolderId"`
+	Key            string   `json:"key"`
+	Label          string   `json:"label"`
+	IrisCustomerID int      `json:"irisCustomerId"`
+	GdocFolderID   string   `json:"gdocFolderId"`
+	RawFolderID    string   `json:"rawFolderId"`
+	Emails         []string `json:"emails,omitempty"`
 }
 
 type channelOrderCfg struct {
@@ -333,12 +334,12 @@ func (o *Orchestrator) executeChannel(
 	var status, ref, errMsg string
 	skipReason := ""
 
-	irisCtx := iris.WithDryRun(ctx, sandbox)
+	irisCtx := iris.WithWorkspace(iris.WithDryRun(ctx, sandbox), snap.Workspace)
 
 	switch channel {
 	case "iris_closed":
-		if !isASOC || snap.IRISCaseID == "" {
-			skipReason = "Bukan workspace ASOC atau IRIS Case ID kosong"
+		if snap.IRISCaseID == "" {
+			skipReason = "IRIS Case ID kosong"
 		} else {
 			statusID := 3
 			if strings.EqualFold(strings.TrimSpace(snap.Classification), "False Positive") {
@@ -358,8 +359,8 @@ func (o *Orchestrator) executeChannel(
 
 	case "pdf_gotenberg":
 		sendPDF := repeatFlag(snap.RepeatOptions, "sendEmailPdf", wsp.DeliveryDefaults["sendEmailPdf"])
-		if !sendPDF && !isASOC {
-			skipReason = "PDF tidak diaktifkan untuk workspace SOC"
+		if !sendPDF {
+			skipReason = "PDF tidak diaktifkan pada mode ini"
 		} else {
 			pdfBytes, sim, err := o.ensurePDF(ctx, snap, sandbox, cachedPDF)
 			if err != nil {
@@ -373,8 +374,8 @@ func (o *Orchestrator) executeChannel(
 
 	case "email_smtp":
 		sendEmail := repeatFlag(snap.RepeatOptions, "sendEmailPdf", wsp.DeliveryDefaults["sendEmailPdf"])
-		if !isASOC || !sendEmail {
-			skipReason = "Email klien tidak diaktifkan pada mode/workspace ini"
+		if !sendEmail {
+			skipReason = "Email klien tidak diaktifkan pada mode ini"
 		} else if !strings.EqualFold(strings.TrimSpace(snap.Classification), "True Positive") {
 			skipReason = "Non-TP alert: email klien dilewati, notifikasi Telegram"
 		} else {
@@ -382,10 +383,22 @@ func (o *Orchestrator) executeChannel(
 			if pdfErr != nil {
 				status, errMsg = "failed", "gagal render lampiran PDF: "+pdfErr.Error()
 			} else {
-				smtpCfg := o.loadSMTPConfig(ctx)
-				recipients := smtpCfg.RecipientsByTenant[strings.ToLower(snap.Tenant)]
+				smtpCfg := o.loadSMTPConfig(ctx, snap.Workspace)
+				tm := findTenantMeta(wsp.Tenants, snap.Tenant)
+				var recipients []string
+				for _, em := range tm.Emails {
+					if trimmed := strings.TrimSpace(em); trimmed != "" {
+						recipients = append(recipients, trimmed)
+					}
+				}
+				if len(recipients) == 0 && smtpCfg.RecipientsByTenant != nil {
+					recipients = smtpCfg.RecipientsByTenant[strings.ToLower(strings.TrimSpace(snap.Tenant))]
+					if len(recipients) == 0 && tm.Key != "" {
+						recipients = smtpCfg.RecipientsByTenant[strings.ToLower(strings.TrimSpace(tm.Key))]
+					}
+				}
 				if len(recipients) == 0 && !sandbox && o.iris != nil {
-					custID := findTenantMeta(wsp.Tenants, snap.Tenant).IrisCustomerID
+					custID := tm.IrisCustomerID
 					if custID == 0 && snap.IRISCaseID != "" {
 						if det, dErr := o.iris.GetCaseDetails(irisCtx, snap.IRISCaseID); dErr == nil {
 							custID = det.CustomerID
@@ -421,8 +434,8 @@ func (o *Orchestrator) executeChannel(
 		}
 
 	case "gdoc_drive":
-		if !repeatFlag(snap.RepeatOptions, "uploadGdoc", wsp.DeliveryDefaults["uploadGdoc"]) {
-			skipReason = "Upload Google Doc dilewati oleh konfigurasi"
+		if !isASOC || !repeatFlag(snap.RepeatOptions, "uploadGdoc", wsp.DeliveryDefaults["uploadGdoc"]) {
+			skipReason = "Upload Google Doc dilewati oleh konfigurasi workspace"
 		} else {
 			tm := findTenantMeta(wsp.Tenants, snap.Tenant)
 			docTitle := nonEmptyDelivery(snap.TicketNumber, snap.ID) + " - " + nonEmptyDelivery(snap.CaseName, "Incident Report")
@@ -475,8 +488,8 @@ func (o *Orchestrator) executeChannel(
 		}
 
 	case "sheets_mttd":
-		if !repeatFlag(snap.RepeatOptions, "appendSheet", wsp.DeliveryDefaults["appendSheet"]) {
-			skipReason = "Append Google Sheets MTTD dilewati oleh konfigurasi"
+		if !isASOC || !repeatFlag(snap.RepeatOptions, "appendSheet", wsp.DeliveryDefaults["appendSheet"]) {
+			skipReason = "Append Google Sheets MTTD dilewati oleh konfigurasi workspace"
 		} else {
 			var token string
 			if !sandbox && o.oauth != nil {
@@ -717,20 +730,44 @@ func (o *Orchestrator) loadPromptContent(ctx context.Context, key string) string
 	return content
 }
 
-func (o *Orchestrator) loadSMTPConfig(ctx context.Context) SMTPConfig {
+func (o *Orchestrator) loadSMTPConfig(ctx context.Context, workspace string) SMTPConfig {
+	isSOC := strings.EqualFold(strings.TrimSpace(workspace), "soc")
+	secretKey := "smtp_config"
+	defaultFromName := "ASOC Diptera"
+	if isSOC {
+		secretKey = "soc_smtp_config"
+		defaultFromName = "SOC Diptera"
+	}
 	var cfg SMTPConfig
 	if o.secrets != nil {
-		if ok, err := o.secrets.GetJSON(ctx, "smtp_config", &cfg); err == nil && ok {
+		if ok, err := o.secrets.GetJSON(ctx, secretKey, &cfg); err == nil && ok {
+			if cfg.Port <= 0 {
+				cfg.Port = 587
+			}
+			if cfg.RecipientsByTenant == nil {
+				cfg.RecipientsByTenant = map[string][]string{}
+			}
 			return cfg
 		}
 	}
+	if isSOC {
+		return SMTPConfig{
+			Host:               strings.TrimSpace(os.Getenv("SOC_SMTP_HOST")),
+			Port:               587,
+			Username:           strings.TrimSpace(os.Getenv("SOC_SMTP_USER")),
+			Password:           os.Getenv("SOC_SMTP_PASS"),
+			FromAddress:        strings.TrimSpace(os.Getenv("SOC_SMTP_FROM")),
+			FromName:           defaultFromName,
+			RecipientsByTenant: map[string][]string{},
+		}
+	}
 	return SMTPConfig{
-		Host:        strings.TrimSpace(os.Getenv("SMTP_HOST")),
-		Port:        587,
-		Username:    strings.TrimSpace(os.Getenv("SMTP_USER")),
-		Password:    os.Getenv("SMTP_PASS"),
-		FromAddress: strings.TrimSpace(os.Getenv("SMTP_FROM")),
-		FromName:    "SOC Diptera",
+		Host:               strings.TrimSpace(os.Getenv("SMTP_HOST")),
+		Port:               587,
+		Username:           strings.TrimSpace(os.Getenv("SMTP_USER")),
+		Password:           os.Getenv("SMTP_PASS"),
+		FromAddress:        strings.TrimSpace(os.Getenv("SMTP_FROM")),
+		FromName:           defaultFromName,
 		RecipientsByTenant: map[string][]string{},
 	}
 }

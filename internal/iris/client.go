@@ -16,6 +16,7 @@ import (
 )
 
 type dryRunCtxKey struct{}
+type workspaceCtxKey struct{}
 
 // WithDryRun marks a context to execute DFIR-IRIS operations in dry-run simulation mode.
 func WithDryRun(ctx context.Context, dry bool) context.Context {
@@ -31,6 +32,26 @@ func IsDryRun(ctx context.Context) bool {
 	return v
 }
 
+// WithWorkspace tags a context with the target Diptera workspace ("asoc" or "soc").
+func WithWorkspace(ctx context.Context, workspace string) context.Context {
+	ws := "asoc"
+	if strings.EqualFold(strings.TrimSpace(workspace), "soc") {
+		ws = "soc"
+	}
+	return context.WithValue(ctx, workspaceCtxKey{}, ws)
+}
+
+// WorkspaceFromContext returns the normalized workspace ("asoc" or "soc") stored in ctx.
+func WorkspaceFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return "asoc"
+	}
+	if v, ok := ctx.Value(workspaceCtxKey{}).(string); ok && strings.EqualFold(v, "soc") {
+		return "soc"
+	}
+	return "asoc"
+}
+
 // Client calls DFIR-IRIS REST APIs or simulates responses cleanly in SandboxMode.
 type Client struct {
 	baseURL     string
@@ -38,6 +59,7 @@ type Client struct {
 	sandboxMode bool
 	sandboxFn   func() bool
 	apiKeyFn    func(context.Context) string
+	baseURLFn   func(context.Context, string) string
 	httpClient  *http.Client
 	simSeq      atomic.Int64
 }
@@ -97,6 +119,13 @@ func (c *Client) SetAPIKeyResolver(fn func(context.Context) string) {
 	}
 }
 
+// SetBaseURLResolver wires a dynamic DFIR-IRIS Base URL lookup per workspace ("asoc" | "soc").
+func (c *Client) SetBaseURLResolver(fn func(context.Context, string) string) {
+	if c != nil {
+		c.baseURLFn = fn
+	}
+}
+
 func (c *Client) isDry(ctx context.Context) bool {
 	if IsDryRun(ctx) {
 		return true
@@ -105,6 +134,15 @@ func (c *Client) isDry(ctx context.Context) bool {
 		return c.sandboxFn()
 	}
 	return c.sandboxMode
+}
+
+func (c *Client) resolveBaseURL(ctx context.Context) string {
+	if c.baseURLFn != nil {
+		if u := strings.TrimRight(strings.TrimSpace(c.baseURLFn(ctx, WorkspaceFromContext(ctx))), "/"); u != "" {
+			return u
+		}
+	}
+	return strings.TrimRight(strings.TrimSpace(c.baseURL), "/")
 }
 
 func (c *Client) resolveAPIKey(ctx context.Context) string {
@@ -124,12 +162,22 @@ func (c *Client) HasAPIKey(ctx context.Context) bool {
 	return c.resolveAPIKey(ctx) != ""
 }
 
+// HasAPIKeyForWorkspace reports whether an API key is configured for the specified workspace.
+func (c *Client) HasAPIKeyForWorkspace(ctx context.Context, workspace string) bool {
+	return c.HasAPIKey(WithWorkspace(ctx, workspace))
+}
+
 // CurrentAPIKey returns the resolved API key for health probe or diagnostics.
 func (c *Client) CurrentAPIKey(ctx context.Context) string {
 	if c == nil {
 		return ""
 	}
 	return c.resolveAPIKey(ctx)
+}
+
+// CurrentAPIKeyForWorkspace returns the resolved API key for the given workspace.
+func (c *Client) CurrentAPIKeyForWorkspace(ctx context.Context, workspace string) string {
+	return c.CurrentAPIKey(WithWorkspace(ctx, workspace))
 }
 
 // CreateCase creates a case in DFIR-IRIS and returns its numeric string case ID.
@@ -275,11 +323,16 @@ func (c *Client) GetCustomerContacts(ctx context.Context, customerID int) ([]str
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path string, body any, dst any) error {
-	if c.baseURL == "" {
+	baseURL := c.resolveBaseURL(ctx)
+	if baseURL == "" {
 		return fmt.Errorf("iris base URL empty")
 	}
+	ws := WorkspaceFromContext(ctx)
 	key := c.resolveAPIKey(ctx)
 	if !c.isDry(ctx) && key == "" {
+		if ws == "soc" {
+			return fmt.Errorf("SOC_IRIS_API_KEY belum dikonfigurasi (isi secret soc_iris_api_key di menu Pengaturan)")
+		}
 		return fmt.Errorf("IRIS_API_KEY belum dikonfigurasi (isi secret iris_api_key di menu Pengaturan)")
 	}
 	var reader io.Reader
@@ -290,7 +343,7 @@ func (c *Client) doJSON(ctx context.Context, method, path string, body any, dst 
 		}
 		reader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequestWithContext(ctx, method, c.baseURL+path, reader)
+	req, err := http.NewRequestWithContext(ctx, method, baseURL+path, reader)
 	if err != nil {
 		return err
 	}

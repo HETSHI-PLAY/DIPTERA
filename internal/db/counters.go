@@ -65,6 +65,15 @@ func GetCounters(ctx context.Context, pool *pgxpool.Pool, workspace string) (Cou
 	if lastCase != nil {
 		snap.LastIrisCaseID = *lastCase
 	}
+	if strings.TrimSpace(snap.LastIrisCaseID) == "" {
+		var histCase string
+		if err := pool.QueryRow(ctx, `
+			SELECT iris_case_id FROM history_entries
+			WHERE workspace = $1 AND COALESCE(iris_case_id,'') <> ''
+			ORDER BY created_at DESC LIMIT 1`, ws).Scan(&histCase); err == nil && strings.TrimSpace(histCase) != "" {
+			snap.LastIrisCaseID = strings.TrimSpace(histCase)
+		}
+	}
 	if updatedBy != nil {
 		snap.UpdatedBy = *updatedBy
 	}
@@ -200,9 +209,6 @@ func ReserveCounter(ctx context.Context, pool *pgxpool.Pool, in ReserveCounterIn
 	if lastCase != nil {
 		curCase = strings.TrimSpace(*lastCase)
 	}
-	if curCase == "" && ws == "soc" {
-		curCase = "#1000"
-	}
 
 	var res ReserveCounterResult
 	tenantKey := strings.TrimSpace(in.Tenant)
@@ -289,7 +295,7 @@ func SyncCounter(ctx context.Context, pool *pgxpool.Pool, workspace, lastCaseID 
 
 	var mergedTenants []string
 	_ = json.Unmarshal(curTenantsRaw, &mergedTenants)
-	if len(tenants) > 0 {
+	if tenants != nil {
 		mergedTenants = tenants
 	}
 
@@ -328,6 +334,9 @@ func SyncCounter(ctx context.Context, pool *pgxpool.Pool, workspace, lastCaseID 
 
 func ensureCounterRow(ctx context.Context, pool *pgxpool.Pool, ws string) error {
 	defaultTenants := `["wicida","instikibali","petra","praditauniversity","sgu","ikmicirebon"]`
+	if ws == "soc" {
+		defaultTenants = `[]`
+	}
 	const q = `
 		INSERT INTO workspace_counters (workspace, tickets_by_tenant, tenants)
 		VALUES ($1, '{}'::jsonb, $2::jsonb)

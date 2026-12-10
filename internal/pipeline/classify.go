@@ -21,12 +21,12 @@ type RepeatOptions struct {
 func ResolveRepeatOptions(workspace, mode string, raw map[string]any) RepeatOptions {
 	if strings.EqualFold(workspace, "soc") {
 		return RepeatOptions{
-			CreateIrisCase:    false,
-			UpdateIrisSummary: false,
-			RequireApproval:   false,
-			SendEmailPdf:      false,
-			UploadGdoc:        true,
-			AppendSheet:       true,
+			CreateIrisCase:    true,
+			UpdateIrisSummary: true,
+			RequireApproval:   true,
+			SendEmailPdf:      true,
+			UploadGdoc:        false,
+			AppendSheet:       false,
 		}
 	}
 	if !strings.EqualFold(mode, "repeating") {

@@ -33,13 +33,14 @@ func TestHealthMatrixProbesMockServices(t *testing.T) {
 	defer ipSrv.Close()
 
 	cfg := config.Config{
-		SandboxMode:   true,
-		A30OllamaURL:  srv.URL,
-		GTXOllamaURL:  srv.URL,
-		GotenbergURL:  srv.URL,
-		IPIntelURL:    ipSrv.URL,
-		NeuropetraURL: srv.URL,
-		IRISBaseURL:   srv.URL,
+		SandboxMode:    true,
+		A30OllamaURL:   srv.URL,
+		GTXOllamaURL:   srv.URL,
+		GotenbergURL:   srv.URL,
+		IPIntelURL:     ipSrv.URL,
+		NeuropetraURL:  srv.URL,
+		IRISBaseURL:    srv.URL,
+		SOCIRISBaseURL: srv.URL,
 	}
 
 	checker := NewChecker(nil, cfg, nil, nil)
@@ -55,7 +56,9 @@ func TestHealthMatrixProbesMockServices(t *testing.T) {
 			t.Fatalf("expected %s ok, got %+v", req, byKey[req])
 		}
 	}
-	if byKey["dfir_iris"].Status != "sandbox" {
-		t.Fatalf("expected dfir_iris sandbox, got %+v", byKey["dfir_iris"])
+	for _, irisKey := range []string{"dfir_iris_asoc", "dfir_iris_soc"} {
+		if byKey[irisKey].Status != "sandbox" {
+			t.Fatalf("expected %s sandbox, got %+v", irisKey, byKey[irisKey])
+		}
 	}
 }

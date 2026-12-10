@@ -85,9 +85,10 @@ export function SettingsView({
   const secretsQ = useQuery({ queryKey: ['studio-secrets'], queryFn: listStudioSecrets });
   const wazuhQ = useQuery({ queryKey: ['wazuh-config'], queryFn: getWazuhConfig });
   const usersQ = useQuery({ queryKey: ['users'], queryFn: listUsers });
-  const asocCountersQ = useQuery({
-    queryKey: ['counters', 'asoc'],
-    queryFn: () => getCounters('asoc') as Promise<CounterSnapshot>,
+  const [tenantWs, setTenantWs] = useState<'asoc' | 'soc'>('asoc');
+  const wsCountersQ = useQuery({
+    queryKey: ['counters', tenantWs],
+    queryFn: () => getCounters(tenantWs) as Promise<CounterSnapshot>,
   });
 
   // 1. Runtime & Workspace Profile
@@ -98,6 +99,7 @@ export function SettingsView({
     neuropetraBaseUrl: '',
     gotenbergUrl: '',
     irisBaseUrl: '',
+    socIrisBaseUrl: '',
   });
   const [sheetId, setSheetId] = useState('');
   const [sheetName, setSheetName] = useState('MTTD');
@@ -108,6 +110,7 @@ export function SettingsView({
   const [newTenIris, setNewTenIris] = useState(8);
   const [newTenGdoc, setNewTenGdoc] = useState('');
   const [newTenRaw, setNewTenRaw] = useState('');
+  const [newTenEmails, setNewTenEmails] = useState('');
   const [counterCaseID, setCounterCaseID] = useState('');
   const [counterTickets, setCounterTickets] = useState<Record<string, string>>({});
 
@@ -160,6 +163,7 @@ export function SettingsView({
         neuropetraBaseUrl: rt.neuropetraBaseUrl || '',
         gotenbergUrl: rt.gotenbergUrl || '',
         irisBaseUrl: rt.irisBaseUrl || '',
+        socIrisBaseUrl: rt.socIrisBaseUrl || '',
       });
     }
     const asocWs = studioQ.data?.workspaceProfiles.find((w) => w.workspace === 'asoc');
@@ -170,11 +174,11 @@ export function SettingsView({
   }, [studioQ.data]);
 
   useEffect(() => {
-    if (asocCountersQ.data) {
-      setCounterCaseID(asocCountersQ.data.lastIrisCaseId || '');
-      setCounterTickets(asocCountersQ.data.ticketsByTenant || {});
+    if (wsCountersQ.data) {
+      setCounterCaseID(wsCountersQ.data.lastIrisCaseId || '');
+      setCounterTickets(wsCountersQ.data.ticketsByTenant || {});
     }
-  }, [asocCountersQ.data]);
+  }, [wsCountersQ.data, tenantWs]);
 
   useEffect(() => {
     if (wazuhQ.data?.config) {
@@ -227,53 +231,70 @@ export function SettingsView({
     mutationFn: async () => {
       const key = newTenKey.trim().toLowerCase().replace(/[^a-z0-9_-]/g, '');
       if (!key || !newTenLabel.trim()) throw new Error('Key dan Label tenant wajib diisi');
-      for (const wp of studioQ.data?.workspaceProfiles ?? []) {
-        const exists = (wp.tenants ?? []).some((t) => t.key === key);
-        const nextTenants = exists
-          ? wp.tenants
-          : [
-              ...(wp.tenants ?? []),
-              {
-                key,
-                label: newTenLabel.trim(),
-                irisCustomerId: Number(newTenIris) || 1,
-                gdocFolderId: newTenGdoc.trim(),
-                rawFolderId: newTenRaw.trim(),
-              },
-            ];
-        await updateStudioWorkspace(wp.workspace, { ...wp, tenants: nextTenants });
-        const curKeys = nextTenants.map((t) => t.key);
-        await syncCounters({
-          workspace: wp.workspace,
-          tenants: curKeys,
-          ticketsByTenant: { [key]: `${key.toUpperCase()}-0000` },
-        });
-      }
+      const emails = newTenEmails
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const wp = studioQ.data?.workspaceProfiles.find((w) => w.workspace === tenantWs);
+      if (!wp) throw new Error(`Profil workspace ${tenantWs.toUpperCase()} tidak ditemukan`);
+      const exists = (wp.tenants ?? []).some((t) => t.key === key);
+      const nextTenants = exists
+        ? (wp.tenants ?? []).map((t) =>
+            t.key === key
+              ? {
+                  ...t,
+                  label: newTenLabel.trim(),
+                  irisCustomerId: Number(newTenIris) || 1,
+                  gdocFolderId: tenantWs === 'asoc' ? newTenGdoc.trim() : t.gdocFolderId,
+                  rawFolderId: tenantWs === 'asoc' ? newTenRaw.trim() : t.rawFolderId,
+                  emails,
+                }
+              : t,
+          )
+        : [
+            ...(wp.tenants ?? []),
+            {
+              key,
+              label: newTenLabel.trim(),
+              irisCustomerId: Number(newTenIris) || 1,
+              gdocFolderId: tenantWs === 'asoc' ? newTenGdoc.trim() : '',
+              rawFolderId: tenantWs === 'asoc' ? newTenRaw.trim() : '',
+              emails,
+            },
+          ];
+      await updateStudioWorkspace(tenantWs, { ...wp, tenants: nextTenants });
+      const curKeys = nextTenants.map((t) => t.key);
+      await syncCounters({
+        workspace: tenantWs,
+        tenants: curKeys,
+        ticketsByTenant: exists ? undefined : { [key]: `${key.toUpperCase()}-0000` },
+      });
     },
     onSuccess: () => {
       setNewTenKey('');
       setNewTenLabel('');
       setNewTenGdoc('');
       setNewTenRaw('');
+      setNewTenEmails('');
       void qc.invalidateQueries({ queryKey: ['studio-overview'] });
       void qc.invalidateQueries({ queryKey: ['counters'] });
-      onToast('success', 'Tenant baru ditambahkan ke Workspace & Counter');
+      onToast('success', `Tenant ditambahkan ke workspace ${tenantWs.toUpperCase()}`);
     },
     onError: (err) => onToast('error', (err as Error).message),
   });
 
   const removeTenantMut = useMutation({
     mutationFn: async (key: string) => {
-      for (const wp of studioQ.data?.workspaceProfiles ?? []) {
-        const nextTenants = (wp.tenants ?? []).filter((t) => t.key !== key);
-        await updateStudioWorkspace(wp.workspace, { ...wp, tenants: nextTenants });
-        await syncCounters({ workspace: wp.workspace, tenants: nextTenants.map((t) => t.key) });
-      }
+      const wp = studioQ.data?.workspaceProfiles.find((w) => w.workspace === tenantWs);
+      if (!wp) return;
+      const nextTenants = (wp.tenants ?? []).filter((t) => t.key !== key);
+      await updateStudioWorkspace(tenantWs, { ...wp, tenants: nextTenants });
+      await syncCounters({ workspace: tenantWs, tenants: nextTenants.map((t) => t.key) });
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['studio-overview'] });
       void qc.invalidateQueries({ queryKey: ['counters'] });
-      onToast('success', 'Tenant dihapus dari workspace');
+      onToast('success', `Tenant dihapus dari workspace ${tenantWs.toUpperCase()}`);
     },
     onError: (err) => onToast('error', (err as Error).message),
   });
@@ -281,13 +302,13 @@ export function SettingsView({
   const syncCounterMut = useMutation({
     mutationFn: () =>
       syncCounters({
-        workspace: 'asoc',
+        workspace: tenantWs,
         lastIrisCaseId: counterCaseID.trim(),
         ticketsByTenant: counterTickets,
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['counters'] });
-      onToast('success', 'Shared counter berhasil disinkronkan');
+      onToast('success', `Shared counter ${tenantWs.toUpperCase()} berhasil disinkronkan`);
     },
     onError: (err) => onToast('error', (err as Error).message),
   });
@@ -441,14 +462,39 @@ export function SettingsView({
   });
 
   const configuredKeys = new Set((secretsQ.data?.items ?? []).map((s) => s.key));
-  const fillSecretTemplate = (key: 'iris_api_key' | 'smtp_config' | 'telegram_config' | 'abuseipdb_api_key') => {
+  const fillSecretTemplate = (
+    key: 'iris_api_key' | 'soc_iris_api_key' | 'smtp_config' | 'soc_smtp_config' | 'telegram_config' | 'abuseipdb_api_key',
+  ) => {
     setSecKey(key);
     switch (key) {
       case 'iris_api_key':
         setSecVal('');
-        setSecDesc('DFIR-IRIS API Key (Bearer Token)');
+        setSecDesc('DFIR-IRIS ASOC API Key (Bearer Token)');
+        break;
+      case 'soc_iris_api_key':
+        setSecVal('');
+        setSecDesc('DFIR-IRIS SOC API Key (Bearer Token)');
         break;
       case 'smtp_config':
+        setSecVal(
+          JSON.stringify(
+            {
+              host: 'smtp.gmail.com',
+              port: 587,
+              username: 'asoc@example.com',
+              password: '',
+              fromAddress: 'asoc@example.com',
+              fromName: 'ASOC Diptera',
+              useTls: false,
+              recipientsByTenant: { petra: ['client-petra@example.com'], sgu: ['client-sgu@example.com'] },
+            },
+            null,
+            2,
+          ),
+        );
+        setSecDesc('Konfigurasi SMTP Email Klien ASOC');
+        break;
+      case 'soc_smtp_config':
         setSecVal(
           JSON.stringify(
             {
@@ -459,13 +505,13 @@ export function SettingsView({
               fromAddress: 'soc@example.com',
               fromName: 'SOC Diptera',
               useTls: false,
-              recipientsByTenant: { petra: ['client-petra@example.com'], sgu: ['client-sgu@example.com'] },
+              recipientsByTenant: {},
             },
             null,
             2,
           ),
         );
-        setSecDesc('Konfigurasi SMTP Pengiriman Email PDF');
+        setSecDesc('Konfigurasi SMTP Email Klien SOC');
         break;
       case 'telegram_config':
         setSecVal(JSON.stringify({ botToken: '', chatId: '' }, null, 2));
@@ -478,7 +524,7 @@ export function SettingsView({
     }
   };
 
-  const asocTenants = studioQ.data?.workspaceProfiles.find((w) => w.workspace === 'asoc')?.tenants ?? [];
+  const activeTenants = studioQ.data?.workspaceProfiles.find((w) => w.workspace === tenantWs)?.tenants ?? [];
   const gpuPresetsForSelected = (studioQ.data?.aiPresets ?? []).filter((p) => p.gpuHostId === selectedModelGPU);
   const activeDefaultForSelected = gpuPresetsForSelected.find((p) => p.isDefault) ?? gpuPresetsForSelected[0];
 
@@ -564,11 +610,22 @@ export function SettingsView({
                     />
                   </label>
                   <label className="space-y-1">
-                    <span className="font-semibold text-[var(--text-2)]">DFIR-IRIS Base URL</span>
+                    <span className="font-semibold text-[var(--text-2)]">DFIR-IRIS ASOC Base URL</span>
                     <input
                       type="text"
                       value={rtForm.irisBaseUrl}
                       onChange={(e) => setRtForm((p) => ({ ...p, irisBaseUrl: e.target.value }))}
+                      placeholder="https://10.20.100.66"
+                      className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="font-semibold text-[var(--text-2)]">DFIR-IRIS SOC Base URL</span>
+                    <input
+                      type="text"
+                      value={rtForm.socIrisBaseUrl}
+                      onChange={(e) => setRtForm((p) => ({ ...p, socIrisBaseUrl: e.target.value }))}
+                      placeholder="https://10.20.100.133"
                       className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
                     />
                   </label>
@@ -652,8 +709,34 @@ export function SettingsView({
           {/* TAB 2: TENANT & COUNTER */}
           {tab === 'tenants' && (
             <>
-              <SectionCard title="Daftar Tenant & Routing Drive / IRIS">
+              <SectionCard
+                title={`Daftar Tenant & Routing ${tenantWs.toUpperCase()}`}
+                action={
+                  <div className="inline-flex rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-0.5 text-xs">
+                    {(['asoc', 'soc'] as const).map((ws) => (
+                      <button
+                        key={ws}
+                        type="button"
+                        onClick={() => setTenantWs(ws)}
+                        className={`px-3 py-1 rounded-md font-semibold uppercase ${
+                          tenantWs === ws
+                            ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)]'
+                            : 'text-[var(--muted)] hover:text-[var(--text)]'
+                        }`}
+                      >
+                        {ws}
+                      </button>
+                    ))}
+                  </div>
+                }
+              >
                 <div className="space-y-4">
+                  {tenantWs === 'soc' && (
+                    <div className="px-3 py-2 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs text-[var(--ws-accent-text)]">
+                      Workspace SOC terhubung ke DFIR-IRIS SOC &amp; Email SMTP SOC (tidak mengirim ke Google Docs / Drive / Google Sheets).
+                    </div>
+                  )}
+
                   <div className="overflow-x-auto border border-[var(--line)] rounded-xl">
                     <table className="w-full text-xs border-collapse">
                       <thead>
@@ -661,38 +744,59 @@ export function SettingsView({
                           <th className="py-2.5 px-3">Key</th>
                           <th className="py-2.5 px-3">Label</th>
                           <th className="py-2.5 px-3">IRIS Customer</th>
-                          <th className="py-2.5 px-3">Folder GDoc / Raw</th>
+                          <th className="py-2.5 px-3">Email Penerima</th>
+                          {tenantWs === 'asoc' && <th className="py-2.5 px-3">Folder GDoc / Raw</th>}
                           <th className="py-2.5 px-3 text-right">Aksi</th>
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-[var(--line)]">
-                        {asocTenants.map((t) => (
-                          <tr key={t.key} className="hover:bg-[var(--surface-hover)]">
-                            <td className="py-2.5 px-3 font-mono-tabular font-bold">{t.key}</td>
-                            <td className="py-2.5 px-3 font-semibold">{t.label}</td>
-                            <td className="py-2.5 px-3 font-mono-tabular">#{t.irisCustomerId}</td>
-                            <td className="py-2.5 px-3 font-mono-tabular text-[var(--muted)] max-w-xs truncate">
-                              {t.gdocFolderId || '-'} / {t.rawFolderId || '-'}
-                            </td>
-                            <td className="py-2.5 px-3 text-right">
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  if (window.confirm(`Hapus tenant ${t.label}?`)) removeTenantMut.mutate(t.key);
-                                }}
-                                className="p-1.5 rounded-lg border border-[var(--rose-line)] text-[var(--rose)] hover:bg-[var(--rose-bg)]"
-                              >
-                                <Trash2 className="w-3.5 h-3.5" />
-                              </button>
+                        {activeTenants.length === 0 ? (
+                          <tr>
+                            <td
+                              colSpan={tenantWs === 'asoc' ? 6 : 5}
+                              className="py-5 px-3 text-center text-[var(--muted)]"
+                            >
+                              Belum ada tenant di workspace {tenantWs.toUpperCase()}. Tambahkan lewat form di bawah.
                             </td>
                           </tr>
-                        ))}
+                        ) : (
+                          activeTenants.map((t) => (
+                            <tr key={t.key} className="hover:bg-[var(--surface-hover)]">
+                              <td className="py-2.5 px-3 font-mono-tabular font-bold">{t.key}</td>
+                              <td className="py-2.5 px-3 font-semibold">{t.label}</td>
+                              <td className="py-2.5 px-3 font-mono-tabular">#{t.irisCustomerId}</td>
+                              <td className="py-2.5 px-3 font-mono-tabular text-[var(--muted)] max-w-xs truncate">
+                                {(t.emails ?? []).length > 0 ? (t.emails ?? []).join(', ') : '(dari IRIS Customer / SMTP Vault)'}
+                              </td>
+                              {tenantWs === 'asoc' && (
+                                <td className="py-2.5 px-3 font-mono-tabular text-[var(--muted)] max-w-xs truncate">
+                                  {t.gdocFolderId || '-'} / {t.rawFolderId || '-'}
+                                </td>
+                              )}
+                              <td className="py-2.5 px-3 text-right">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (window.confirm(`Hapus tenant ${t.label} dari ${tenantWs.toUpperCase()}?`)) {
+                                      removeTenantMut.mutate(t.key);
+                                    }
+                                  }}
+                                  className="p-1.5 rounded-lg border border-[var(--rose-line)] text-[var(--rose)] hover:bg-[var(--rose-bg)]"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </td>
+                            </tr>
+                          ))
+                        )}
                       </tbody>
                     </table>
                   </div>
 
                   <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-4 space-y-3 text-xs">
-                    <div className="font-bold text-[var(--text)]">Tambah Tenant Baru</div>
+                    <div className="font-bold text-[var(--text)]">
+                      Tambah / Perbarui Tenant {tenantWs.toUpperCase()}
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
                       <input
                         type="text"
@@ -712,23 +816,34 @@ export function SettingsView({
                         type="number"
                         value={newTenIris}
                         onChange={(e) => setNewTenIris(Number(e.target.value) || 1)}
-                        placeholder="IRIS Customer ID"
+                        placeholder={`IRIS ${tenantWs.toUpperCase()} Customer ID`}
                         className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular"
                       />
                       <input
                         type="text"
-                        value={newTenGdoc}
-                        onChange={(e) => setNewTenGdoc(e.target.value)}
-                        placeholder="Google Drive Folder GDoc ID"
+                        value={newTenEmails}
+                        onChange={(e) => setNewTenEmails(e.target.value)}
+                        placeholder="Email penerima (pisah koma, opsional)"
                         className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular"
                       />
-                      <input
-                        type="text"
-                        value={newTenRaw}
-                        onChange={(e) => setNewTenRaw(e.target.value)}
-                        placeholder="Google Drive Folder Raw Log ID"
-                        className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular"
-                      />
+                      {tenantWs === 'asoc' && (
+                        <>
+                          <input
+                            type="text"
+                            value={newTenGdoc}
+                            onChange={(e) => setNewTenGdoc(e.target.value)}
+                            placeholder="Google Drive Folder GDoc ID"
+                            className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular"
+                          />
+                          <input
+                            type="text"
+                            value={newTenRaw}
+                            onChange={(e) => setNewTenRaw(e.target.value)}
+                            placeholder="Google Drive Folder Raw Log ID"
+                            className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular"
+                          />
+                        </>
+                      )}
                       <button
                         type="button"
                         disabled={addTenantMut.isPending}
@@ -736,18 +851,18 @@ export function SettingsView({
                         className="h-[38px] inline-flex items-center justify-center gap-1.5 px-4 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] font-semibold"
                       >
                         <Plus className="w-3.5 h-3.5" />
-                        Tambah Tenant
+                        Simpan Tenant {tenantWs.toUpperCase()}
                       </button>
                     </div>
                   </div>
                 </div>
               </SectionCard>
 
-              <SectionCard title="Shared Counter (Baseline Nomor Tiket & IRIS)">
+              <SectionCard title={`Shared Counter ${tenantWs.toUpperCase()} (Baseline Nomor Tiket & IRIS)`}>
                 <div className="space-y-3 text-xs">
                   <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2.5">
                     <label className="space-y-1">
-                      <span className="font-semibold text-[var(--text-2)]">Last IRIS Case ID</span>
+                      <span className="font-semibold text-[var(--text-2)]">Last IRIS {tenantWs.toUpperCase()} Case ID</span>
                       <input
                         type="text"
                         value={counterCaseID}
@@ -755,7 +870,7 @@ export function SettingsView({
                         className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
                       />
                     </label>
-                    {asocTenants.map((t) => (
+                    {activeTenants.map((t) => (
                       <label key={t.key} className="space-y-1">
                         <span className="font-semibold text-[var(--text-2)]">{t.label}</span>
                         <input
@@ -774,7 +889,7 @@ export function SettingsView({
                     className="h-[38px] inline-flex items-center gap-1.5 px-4 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] font-semibold"
                   >
                     <Save className="w-3.5 h-3.5" />
-                    Simpan Counter
+                    Simpan Counter {tenantWs.toUpperCase()}
                   </button>
                 </div>
               </SectionCard>
@@ -1072,8 +1187,10 @@ export function SettingsView({
                     <div className="flex flex-wrap gap-2">
                       {(
                         [
-                          ['iris_api_key', 'IRIS Key'],
-                          ['smtp_config', 'SMTP JSON'],
+                          ['iris_api_key', 'IRIS ASOC Key'],
+                          ['soc_iris_api_key', 'IRIS SOC Key'],
+                          ['smtp_config', 'SMTP Email ASOC'],
+                          ['soc_smtp_config', 'SMTP Email SOC'],
                           ['telegram_config', 'Telegram JSON'],
                           ['abuseipdb_api_key', 'AbuseIPDB (Opsional)'],
                         ] as const
@@ -1131,10 +1248,13 @@ export function SettingsView({
                       type="text"
                       value={secKey}
                       onChange={(e) => setSecKey(e.target.value)}
-                      placeholder="Key (iris_api_key, smtp_config, telegram_config)"
+                      placeholder="Key (iris_api_key, soc_iris_api_key, smtp_config, soc_smtp_config, telegram_config)"
                       className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
                     />
-                    {secKey.trim() === 'smtp_config' || secKey.trim() === 'telegram_config' || secVal.trim().startsWith('{') ? (
+                    {secKey.trim() === 'smtp_config' ||
+                    secKey.trim() === 'soc_smtp_config' ||
+                    secKey.trim() === 'telegram_config' ||
+                    secVal.trim().startsWith('{') ? (
                       <textarea
                         rows={5}
                         value={secVal}

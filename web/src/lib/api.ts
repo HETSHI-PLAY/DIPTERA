@@ -97,6 +97,7 @@ export interface MetaResponse {
   ipIntelUrl: string;
   gotenbergUrl: string;
   irisBaseUrl: string;
+  socIrisBaseUrl?: string;
   gpuHosts: GpuHostSummary[];
   workspaces: WorkspaceSummary[];
 }
@@ -515,6 +516,7 @@ export interface StudioOverviewResponse {
       irisCustomerId: number;
       gdocFolderId: string;
       rawFolderId: string;
+      emails?: string[];
     }>;
     deliveryDefaults: Record<string, boolean>;
     sheetConfig: {
@@ -532,6 +534,7 @@ export interface StudioOverviewResponse {
       neuropetraBaseUrl?: string;
       gotenbergUrl?: string;
       irisBaseUrl?: string;
+      socIrisBaseUrl?: string;
     };
     stages?: Array<{ key: string; label: string; enabled: boolean; order?: number }>;
     delivery_channels?: Array<{ key: string; label: string; enabled: boolean; order: number }>;

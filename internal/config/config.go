@@ -29,7 +29,8 @@ type Config struct {
 	NeuropetraURL   string
 	GotenbergURL    string
 	IRISBaseURL     string
-	AuthEnabled       bool
+	SOCIRISBaseURL  string
+	AuthEnabled     bool
 	SessionTTLHours   int
 	CookieSecure      bool
 	AdminUsername     string
@@ -66,6 +67,7 @@ func Load() Config {
 		NeuropetraURL:     strings.TrimRight(envStr("NEUROPETRA_BASE_URL", "http://10.20.100.117:3000"), "/"),
 		GotenbergURL:      strings.TrimRight(envStr("GOTENBERG_URL", "http://gotenberg-staging:3000"), "/"),
 		IRISBaseURL:       strings.TrimRight(envStr("ASOC_IRIS_BASE_URL", "https://10.20.100.66"), "/"),
+		SOCIRISBaseURL:    strings.TrimRight(envStr("SOC_IRIS_BASE_URL", "https://10.20.100.133"), "/"),
 		AuthEnabled:       envBool("AUTH_ENABLED", true),
 		SessionTTLHours:   envInt("SESSION_TTL_HOURS", 168),
 		CookieSecure:      envBool("COOKIE_SECURE", false),

@@ -338,7 +338,7 @@ func handleQueuePurge(deps Dependencies) http.HandlerFunc {
 			return
 		}
 		ws := strings.ToLower(strings.TrimSpace(body.Workspace))
-		qRuns := `SELECT id, COALESCE(iris_case_id,''), is_dry_run FROM pipeline_runs`
+		qRuns := `SELECT id, workspace, COALESCE(iris_case_id,''), is_dry_run FROM pipeline_runs`
 		qArgs := []any{}
 		if ws != "" && ws != "all" {
 			qRuns += " WHERE workspace = $1"
@@ -348,13 +348,13 @@ func handleQueuePurge(deps Dependencies) http.HandlerFunc {
 		irisPreserved := 0
 		if rows, qErr := deps.Pool.Query(r.Context(), qRuns, qArgs...); qErr == nil {
 			type runRef struct {
-				id, irisID string
-				isDry      bool
+				id, workspace, irisID string
+				isDry                 bool
 			}
 			var refs []runRef
 			for rows.Next() {
 				var rr runRef
-				if rows.Scan(&rr.id, &rr.irisID, &rr.isDry) == nil {
+				if rows.Scan(&rr.id, &rr.workspace, &rr.irisID, &rr.isDry) == nil {
 					refs = append(refs, rr)
 				}
 			}
@@ -364,7 +364,7 @@ func handleQueuePurge(deps Dependencies) http.HandlerFunc {
 					deps.Worker.CancelActiveRun(rr.id)
 				}
 				if rr.irisID != "" && deps.IRIS != nil {
-					irisCtx := iris.WithDryRun(r.Context(), rr.isDry || deps.IsSandbox())
+					irisCtx := iris.WithWorkspace(iris.WithDryRun(r.Context(), rr.isDry || deps.IsSandbox()), rr.workspace)
 					if det, gErr := deps.IRIS.GetCaseDetails(irisCtx, rr.irisID); gErr == nil && approval.ShouldPreserveClosedIRISCase(det) {
 						irisPreserved++
 					} else if dErr := deps.IRIS.DeleteCase(irisCtx, rr.irisID); dErr == nil {
