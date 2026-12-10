@@ -1,7 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ChevronDown, ChevronRight, RefreshCw } from 'lucide-react';
+import { ChevronDown, ChevronRight, Download, FileText, RefreshCw } from 'lucide-react';
 import { useState } from 'react';
-import { getRunDetail, retryDeliveryChannel, retryRunStep } from '../../lib/api';
+import { getRunDetail, reportDocxUrl, reportPdfUrl, retryDeliveryChannel, retryRunStep } from '../../lib/api';
+import { formatIrisID } from '../../lib/numbering';
+import { ReportPreviewModal } from '../ui/ReportPreviewModal';
 import { SeverityBadge, SlideDrawer, StatusPill } from '../ui/Primitives';
 
 export function RunInspectorDrawer({
@@ -15,6 +17,7 @@ export function RunInspectorDrawer({
 }) {
   const qc = useQueryClient();
   const [expandedStep, setExpandedStep] = useState<number | null>(null);
+  const [pdfOpen, setPdfOpen] = useState(false);
 
   const detailQuery = useQuery({
     queryKey: ['run-detail', runId],
@@ -78,8 +81,28 @@ export function RunInspectorDrawer({
               <span>Workspace: {data.run.workspace.toUpperCase()}</span>
               <span>Tenant: {data.run.tenant || '-'}</span>
               <span>GPU: {data.run.gpuHostId?.toUpperCase() || '-'}</span>
-              <span>IRIS: #{data.run.irisCaseId || '-'}</span>
+              <span>IRIS: {formatIrisID(data.run.irisCaseId)}</span>
             </div>
+            {data.run.reportMarkdown && (
+              <div className="flex flex-wrap items-center gap-2 pt-1">
+                <button
+                  type="button"
+                  onClick={() => setPdfOpen(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
+                >
+                  <FileText className="w-3.5 h-3.5" />
+                  Lihat PDF
+                </button>
+                <a
+                  href={reportDocxUrl('run', data.run.id)}
+                  download
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Unduh DOCX
+                </a>
+              </div>
+            )}
             {data.run.errorSummary && (
               <div className="rounded-lg border border-[var(--rose-line)] bg-[var(--rose-bg)] px-2.5 py-1.5 text-xs text-[var(--rose)]">
                 {data.run.errorSummary}
@@ -205,6 +228,15 @@ export function RunInspectorDrawer({
             </div>
           )}
         </div>
+      )}
+      {data?.run.reportMarkdown && (
+        <ReportPreviewModal
+          open={pdfOpen}
+          onClose={() => setPdfOpen(false)}
+          title={data.run.caseName || data.run.ticketNumber || data.run.id}
+          pdfUrl={reportPdfUrl('run', data.run.id, false)}
+          docxUrl={reportDocxUrl('run', data.run.id)}
+        />
       )}
     </SlideDrawer>
   );

@@ -3,6 +3,7 @@ package health
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"sort"
@@ -121,6 +122,50 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 		}
 	}
 
+	gotenbergURL := c.cfg.GotenbergURL
+	ipIntelURL := c.cfg.IPIntelURL
+	neuropetraURL := c.cfg.NeuropetraURL
+	irisBaseURL := c.cfg.IRISBaseURL
+	wazuhURL := c.cfg.WazuhIndexerURL
+
+	if c.pool != nil {
+		var rtRaw []byte
+		if err := c.pool.QueryRow(ctx, `SELECT value_json FROM pipeline_configs WHERE key = 'runtime'`).Scan(&rtRaw); err == nil && len(rtRaw) > 0 {
+			var rt struct {
+				GotenbergURL      string `json:"gotenbergUrl"`
+				IPIntelURL        string `json:"ipIntelUrl"`
+				NeuropetraBaseURL string `json:"neuropetraBaseUrl"`
+				IRISBaseURL       string `json:"irisBaseUrl"`
+			}
+			if json.Unmarshal(rtRaw, &rt) == nil {
+				if v := strings.TrimRight(strings.TrimSpace(rt.GotenbergURL), "/"); v != "" {
+					gotenbergURL = v
+				}
+				if v := strings.TrimRight(strings.TrimSpace(rt.IPIntelURL), "/"); v != "" {
+					ipIntelURL = v
+				}
+				if v := strings.TrimRight(strings.TrimSpace(rt.NeuropetraBaseURL), "/"); v != "" {
+					neuropetraURL = v
+				}
+				if v := strings.TrimRight(strings.TrimSpace(rt.IRISBaseURL), "/"); v != "" {
+					irisBaseURL = v
+				}
+			}
+		}
+
+		var wzRaw []byte
+		if err := c.pool.QueryRow(ctx, `SELECT value_json FROM pipeline_configs WHERE key = 'wazuh_config'`).Scan(&wzRaw); err == nil && len(wzRaw) > 0 {
+			var wz struct {
+				IndexerURL string `json:"indexerUrl"`
+			}
+			if json.Unmarshal(wzRaw, &wz) == nil {
+				if v := strings.TrimRight(strings.TrimSpace(wz.IndexerURL), "/"); v != "" {
+					wazuhURL = v
+				}
+			}
+		}
+	}
+
 	var mu sync.Mutex
 	var results []ServiceHealth
 	var wg sync.WaitGroup
@@ -186,21 +231,21 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		add(c.probeHTTP(ctx, "gotenberg", "Gotenberg PDF Engine", "integration", c.cfg.GotenbergURL, "/health", false))
+		add(c.probeHTTP(ctx, "gotenberg", "Gotenberg PDF Engine", "integration", gotenbergURL, "/health", false))
 	}()
 
-	// 4. IP-Intel Sidecar
+	// 4. IP-Intel Sidecar (returns 404 JSON on unknown path /health when alive)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		add(c.probeHTTP(ctx, "ip_intel", "IP-Intel Sidecar (:8899)", "security", c.cfg.IPIntelURL, "/health", false))
+		add(c.probeHTTP(ctx, "ip_intel", "IP-Intel Sidecar (:8899)", "security", ipIntelURL, "/health", true))
 	}()
 
 	// 5. Neuropetra UI / API
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		add(c.probeHTTP(ctx, "neuropetra", "Neuropetra Threat Intel", "security", c.cfg.NeuropetraURL, "/", false))
+		add(c.probeHTTP(ctx, "neuropetra", "Neuropetra Threat Intel", "security", neuropetraURL, "/", false))
 	}()
 
 	// 6. DFIR-IRIS
@@ -213,7 +258,7 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 				Label:    "DFIR-IRIS API",
 				Category: "security",
 				Status:   "sandbox",
-				Target:   c.cfg.IRISBaseURL,
+				Target:   irisBaseURL,
 				Details:  "SANDBOX_MODE aktif (eksekusi write/delete disimulasikan)",
 			})
 			return
@@ -224,7 +269,7 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 				Label:    "DFIR-IRIS API",
 				Category: "security",
 				Status:   "unconfigured",
-				Target:   c.cfg.IRISBaseURL,
+				Target:   irisBaseURL,
 				Details:  "iris_api_key belum diisi (menu Pengaturan -> Encrypted Secrets)",
 			})
 			return
@@ -235,7 +280,7 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 				headers = map[string]string{"Authorization": "Bearer " + k}
 			}
 		}
-		add(c.probeHTTPWithHeaders(ctx, "dfir_iris", "DFIR-IRIS API", "security", c.cfg.IRISBaseURL, "/manage/cases/filter", false, headers))
+		add(c.probeHTTPWithHeaders(ctx, "dfir_iris", "DFIR-IRIS API", "security", irisBaseURL, "/manage/cases/filter", false, headers))
 	}()
 
 	// 7. Google OAuth2
@@ -262,12 +307,33 @@ func (c *Checker) CheckAll(ctx context.Context) MatrixReport {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if strings.TrimSpace(c.cfg.WazuhIndexerURL) == "" {
-			add(ServiceHealth{Service: "wazuh_indexer", Label: "Wazuh OpenSearch Indexer", Category: "security", Status: "unconfigured", Details: "WAZUH_INDEXER_URL kosong"})
+		if strings.TrimSpace(wazuhURL) == "" {
+			add(ServiceHealth{Service: "wazuh_indexer", Label: "Wazuh OpenSearch Indexer", Category: "security", Status: "unconfigured", Details: "Wazuh Indexer URL belum diatur"})
 			return
 		}
-		add(c.probeHTTP(ctx, "wazuh_indexer", "Wazuh OpenSearch Indexer", "security", c.cfg.WazuhIndexerURL, "/", true))
+		add(c.probeHTTP(ctx, "wazuh_indexer", "Wazuh OpenSearch Indexer", "security", wazuhURL, "/", true))
 	}()
+
+	// 9. Vault Secrets Readiness (SMTP & Telegram, non-secret EXISTS check)
+	if c.pool != nil {
+		for _, spec := range []struct {
+			key, service, label string
+		}{
+			{key: "smtp_config", service: "smtp_vault", label: "SMTP Email Klien"},
+			{key: "telegram_config", service: "telegram_vault", label: "Telegram Bot Notifikasi"},
+		} {
+			wg.Add(1)
+			go func(k, svcID, lbl string) {
+				defer wg.Done()
+				var exists bool
+				if err := c.pool.QueryRow(ctx, `SELECT EXISTS(SELECT 1 FROM encrypted_secrets WHERE key = $1)`, k).Scan(&exists); err == nil && exists {
+					add(ServiceHealth{Service: svcID, Label: lbl, Category: "integration", Status: "ok", Target: "Encrypted Vault", Details: "Konfigurasi tersimpan terenkripsi"})
+					return
+				}
+				add(ServiceHealth{Service: svcID, Label: lbl, Category: "integration", Status: "unconfigured", Target: "Encrypted Vault", Details: k + " belum diisi di Pengaturan -> Encrypted Secrets"})
+			}(spec.key, spec.service, spec.label)
+		}
+	}
 
 	wg.Wait()
 

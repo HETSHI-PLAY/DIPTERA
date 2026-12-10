@@ -49,17 +49,36 @@ import { SectionCard, StatusPill, UserAvatar } from '../components/ui/Primitives
 
 type SettingsTab = 'runtime' | 'tenants' | 'wazuh' | 'vault' | 'gpu' | 'users';
 
+const VALID_SETTINGS_TABS: SettingsTab[] = ['runtime', 'tenants', 'wazuh', 'vault', 'gpu', 'users'];
+
 export function SettingsView({
   currentUserId,
   sandboxMode,
+  activeTab,
+  onChangeTab,
   onToast,
 }: {
   currentUserId: string;
   sandboxMode: boolean;
+  activeTab?: string;
+  onChangeTab?: (tab: string) => void;
   onToast: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const qc = useQueryClient();
-  const [tab, setTab] = useState<SettingsTab>('runtime');
+  const initialTab: SettingsTab =
+    activeTab && VALID_SETTINGS_TABS.includes(activeTab as SettingsTab) ? (activeTab as SettingsTab) : 'runtime';
+  const [tab, setTabState] = useState<SettingsTab>(initialTab);
+
+  useEffect(() => {
+    if (activeTab && VALID_SETTINGS_TABS.includes(activeTab as SettingsTab)) {
+      setTabState(activeTab as SettingsTab);
+    }
+  }, [activeTab]);
+
+  const setTab = (next: SettingsTab) => {
+    setTabState(next);
+    onChangeTab?.(next);
+  };
 
   const studioQ = useQuery({ queryKey: ['studio-overview'], queryFn: getStudioOverview });
   const oauthQ = useQuery({ queryKey: ['google-oauth-status'], queryFn: getGoogleOAuthStatus });

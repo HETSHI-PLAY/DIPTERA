@@ -27,8 +27,8 @@ func TestHealthzAndSecurityHeaders(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
-	if rec.Header().Get("X-Frame-Options") != "DENY" {
-		t.Fatalf("missing X-Frame-Options DENY")
+	if rec.Header().Get("X-Frame-Options") != "SAMEORIGIN" {
+		t.Fatalf("missing X-Frame-Options SAMEORIGIN")
 	}
 	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
 		t.Fatalf("missing X-Content-Type-Options nosniff")

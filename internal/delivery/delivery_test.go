@@ -1,6 +1,8 @@
 package delivery
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"io"
@@ -165,5 +167,39 @@ func TestTelegramAndIdempotencyKey(t *testing.T) {
 	ref, sim, err := tg.SendMessage(context.Background(), "", "", "Alert Non-TP test", true)
 	if err != nil || !sim || !strings.Contains(ref, "sandbox:telegram:") {
 		t.Fatalf("unexpected sandbox Telegram result: ref=%q sim=%v err=%v", ref, sim, err)
+	}
+}
+
+func TestBuildReportDOCXPreservesRawIPAndTables(t *testing.T) {
+	md := "# Laporan Insiden ASOC\n\n| IP Sumber | Klasifikasi |\n| --- | --- |\n| 185.220.101.44 | **True Positive** |\n\n- Tindak lanjut `iptables` selesai."
+	docxBytes, err := BuildReportDOCX(md, "Fallback Title")
+	if err != nil {
+		t.Fatalf("BuildReportDOCX failed: %v", err)
+	}
+	if len(docxBytes) < 100 || string(docxBytes[:2]) != "PK" {
+		t.Fatalf("expected valid zip/docx header")
+	}
+
+	zr, err := zip.NewReader(bytes.NewReader(docxBytes), int64(len(docxBytes)))
+	if err != nil {
+		t.Fatalf("open docx zip failed: %v", err)
+	}
+	var docXML string
+	for _, f := range zr.File {
+		if f.Name == "word/document.xml" {
+			rc, err := f.Open()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b, _ := io.ReadAll(rc)
+			_ = rc.Close()
+			docXML = string(b)
+		}
+	}
+	if docXML == "" {
+		t.Fatalf("missing word/document.xml inside docx")
+	}
+	if !strings.Contains(docXML, "185.220.101.44") || !strings.Contains(docXML, "<w:tbl>") || !strings.Contains(docXML, "Laporan Insiden ASOC") {
+		t.Fatalf("expected table, heading, and raw IP in word/document.xml, got: %s", docXML)
 	}
 }

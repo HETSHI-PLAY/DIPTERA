@@ -1,6 +1,6 @@
-import { useMutation, useQuery } from '@tanstack/react-query';
-import { Activity, Eye, RefreshCw, ShieldCheck, Terminal, Trash2 } from 'lucide-react';
-import { useState } from 'react';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
+import { Activity, AlertTriangle, Eye, RefreshCw, ShieldCheck, Terminal, Trash2 } from 'lucide-react';
+import { useEffect, useState } from 'react';
 import {
   getAuditLogs,
   getConsoleRecent,
@@ -10,20 +10,45 @@ import {
   testHealthMatrix,
 } from '../lib/api';
 import { type SSEConsoleLogEvent } from '../lib/sse';
-import { SectionCard, StatusPill } from '../components/ui/Primitives';
+import { EmptyState, SectionCard, StatusPill } from '../components/ui/Primitives';
+
+type ConsoleTab = 'health' | 'steps' | 'console' | 'audit';
+const VALID_CONSOLE_TABS: ConsoleTab[] = ['health', 'steps', 'console', 'audit'];
 
 export function TroubleshootingView({
   isAdmin,
+  activeTab,
+  onChangeTab,
   liveConsoleEntries,
   onInspectRun,
   onToast,
 }: {
   isAdmin: boolean;
+  activeTab?: string;
+  onChangeTab?: (tab: string) => void;
   liveConsoleEntries: SSEConsoleLogEvent[];
   onInspectRun: (runId: string) => void;
   onToast: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
-  const [tab, setTab] = useState<'health' | 'steps' | 'console' | 'audit'>(isAdmin ? 'health' : 'steps');
+  const qc = useQueryClient();
+  const resolveTab = (raw?: string): ConsoleTab => {
+    if (raw && VALID_CONSOLE_TABS.includes(raw as ConsoleTab)) {
+      if (raw === 'console' && !isAdmin) return 'health';
+      return raw as ConsoleTab;
+    }
+    return 'health';
+  };
+  const [tab, setTabState] = useState<ConsoleTab>(() => resolveTab(activeTab));
+
+  useEffect(() => {
+    if (activeTab) setTabState(resolveTab(activeTab));
+  }, [activeTab, isAdmin]);
+
+  const setTab = (next: ConsoleTab) => {
+    setTabState(next);
+    onChangeTab?.(next);
+  };
+
   const [actionFilter, setActionFilter] = useState('');
   const [actorFilter, setActorFilter] = useState('');
   const [logLevel, setLogLevel] = useState<'all' | 'error' | 'warn' | 'info'>('all');
@@ -40,6 +65,7 @@ export function TroubleshootingView({
     queryKey: ['health-matrix'],
     queryFn: getHealthMatrix,
     enabled: tab === 'health',
+    retry: 1,
   });
   const recentQ = useQuery({
     queryKey: ['console-recent', logLevel],
@@ -49,10 +75,14 @@ export function TroubleshootingView({
   });
 
   const testMut = useMutation({
-    mutationFn: testHealthMatrix,
-    onSuccess: () => {
-      void healthQ.refetch();
-      onToast('success', 'Probe konektivitas selesai');
+    mutationFn: () => (isAdmin ? testHealthMatrix() : getHealthMatrix()),
+    onSuccess: (report) => {
+      qc.setQueryData(['health-matrix'], report);
+      const okCnt = (report.services ?? []).filter((s) => s.status === 'ok' || s.status === 'sandbox').length;
+      onToast('success', `Probe konektivitas selesai (${okCnt}/${report.services?.length ?? 0} layanan siap)`);
+    },
+    onError: (err) => {
+      onToast('error', err instanceof Error ? err.message : 'Probe Health Matrix gagal');
     },
   });
 
@@ -104,9 +134,14 @@ export function TroubleshootingView({
       {tab === 'health' && (
         <SectionCard
           title="Status Dependensi Infrastruktur"
+          subtitle={
+            healthQ.data
+              ? `Overall: ${healthQ.data.overall.toUpperCase()} · Terakhir dicek ${new Date(healthQ.data.checkedAt).toLocaleTimeString('id-ID')} WIB`
+              : undefined
+          }
           action={
-            isAdmin && (
-              <div className="flex flex-wrap items-center gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              {isAdmin && (
                 <div className="inline-flex items-center gap-1.5 text-xs">
                   <span className="text-[var(--muted)]">Retensi (hari):</span>
                   <input
@@ -127,37 +162,74 @@ export function TroubleshootingView({
                     Prune
                   </button>
                 </div>
-                <button
-                  type="button"
-                  disabled={testMut.isPending}
-                  onClick={() => testMut.mutate()}
-                  className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] text-xs font-semibold"
-                >
-                  <RefreshCw className={`w-3.5 h-3.5 ${testMut.isPending ? 'animate-spin' : ''}`} />
-                  Test Semua Koneksi
-                </button>
-              </div>
-            )
+              )}
+              <button
+                type="button"
+                disabled={testMut.isPending || healthQ.isFetching}
+                onClick={() => testMut.mutate()}
+                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] text-xs font-semibold disabled:opacity-60"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${testMut.isPending || healthQ.isFetching ? 'animate-spin' : ''}`} />
+                {testMut.isPending ? 'Menguji...' : 'Test Semua Koneksi'}
+              </button>
+            </div>
           }
         >
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-            {(healthQ.data?.services ?? []).map((svc) => (
-              <div key={svc.service} className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3.5 space-y-1.5">
-                <div className="flex items-center justify-between gap-2">
-                  <span className="text-xs font-bold text-[var(--text)] flex items-center gap-1.5">
-                    <Activity className="w-3.5 h-3.5 text-[var(--ws-accent-text)]" />
-                    {svc.label}
-                  </span>
-                  <StatusPill status={svc.status} />
+          {healthQ.isLoading && !healthQ.data ? (
+            <div className="py-10 text-center text-xs font-mono-tabular text-[var(--muted)] flex items-center justify-center gap-2">
+              <RefreshCw className="w-4 h-4 animate-spin text-[var(--ws-accent-text)]" />
+              Memeriksa konektivitas seluruh layanan Diptera...
+            </div>
+          ) : healthQ.isError ? (
+            <div className="rounded-xl border border-[var(--rose-line)] bg-[var(--rose-bg)] p-4 flex flex-wrap items-center justify-between gap-3 text-xs text-[var(--rose)]">
+              <span className="flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 shrink-0" />
+                {healthQ.error instanceof Error ? healthQ.error.message : 'Gagal memuat Health Matrix'}
+              </span>
+              <button
+                type="button"
+                onClick={() => void healthQ.refetch()}
+                className="h-[32px] px-3 rounded-lg bg-[var(--surface)] border border-[var(--rose-line)] text-xs font-semibold text-[var(--rose)]"
+              >
+                Coba Lagi
+              </button>
+            </div>
+          ) : (healthQ.data?.services ?? []).length === 0 ? (
+            <EmptyState
+              icon={<Activity className="w-5 h-5" />}
+              title="Belum ada data Health Matrix"
+              description="Klik Test Semua Koneksi untuk memindai status layanan infrastruktur secara paralel."
+              action={
+                <button
+                  type="button"
+                  onClick={() => testMut.mutate()}
+                  className="h-[34px] inline-flex items-center gap-1.5 px-3.5 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] text-xs font-semibold"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Test Semua Koneksi
+                </button>
+              }
+            />
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+              {(healthQ.data?.services ?? []).map((svc) => (
+                <div key={svc.service} className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3.5 space-y-1.5">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-bold text-[var(--text)] flex items-center gap-1.5">
+                      <Activity className="w-3.5 h-3.5 text-[var(--ws-accent-text)]" />
+                      {svc.label}
+                    </span>
+                    <StatusPill status={svc.status} />
+                  </div>
+                  <div className="flex items-center justify-between text-xs font-mono-tabular text-[var(--muted)]">
+                    <span className="truncate">{svc.target || svc.category}</span>
+                    <span className="shrink-0">{svc.latencyMs} ms</span>
+                  </div>
+                  {svc.details && <div className="text-xs text-[var(--text-2)] line-clamp-2">{svc.details}</div>}
                 </div>
-                <div className="flex items-center justify-between text-xs font-mono-tabular text-[var(--muted)]">
-                  <span className="truncate">{svc.target || svc.category}</span>
-                  <span className="shrink-0">{svc.latencyMs} ms</span>
-                </div>
-                {svc.details && <div className="text-xs text-[var(--text-2)] line-clamp-2">{svc.details}</div>}
-              </div>
-            ))}
-          </div>
+              ))}
+            </div>
+          )}
         </SectionCard>
       )}
 

@@ -1,5 +1,5 @@
-import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Info, X } from 'lucide-react';
-import { useEffect, type ReactNode } from 'react';
+import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Info, RefreshCw, X } from 'lucide-react';
+import { Component, useEffect, type ErrorInfo, type ReactNode } from 'react';
 
 export function SeverityBadge({ severity }: { severity?: string }) {
   const s = (severity || 'Medium').toLowerCase();
@@ -191,7 +191,11 @@ export function ToastStack({
 }) {
   if (toasts.length === 0) return null;
   return (
-    <div className="fixed bottom-4 right-4 z-50 space-y-2 max-w-sm w-full pointer-events-none">
+    <div
+      role="status"
+      aria-live="polite"
+      className="fixed bottom-4 right-4 z-50 space-y-2 max-w-sm w-full pointer-events-none"
+    >
       {toasts.map((t) => {
         const cls =
           t.tone === 'success'
@@ -203,6 +207,7 @@ export function ToastStack({
         return (
           <div
             key={t.id}
+            role={t.tone === 'error' ? 'alert' : undefined}
             className={`pointer-events-auto rounded-xl border px-3.5 py-2.5 shadow-lg flex items-start justify-between gap-2 text-xs ${cls}`}
           >
             <span className="flex items-start gap-2">
@@ -217,6 +222,41 @@ export function ToastStack({
       })}
     </div>
   );
+}
+
+export class ErrorBoundary extends Component<{ children: ReactNode }, { hasError: boolean; message: string }> {
+  constructor(props: { children: ReactNode }) {
+    super(props);
+    this.state = { hasError: false, message: '' };
+  }
+
+  static getDerivedStateFromError(error: Error) {
+    return { hasError: true, message: error.message || 'Terjadi kesalahan render halaman' };
+  }
+
+  componentDidCatch(_error: Error, _info: ErrorInfo) {
+    // Error captured cleanly by boundary UI
+  }
+
+  render() {
+    if (this.state.hasError) {
+      return (
+        <div className="rounded-xl border border-[var(--rose-line)] bg-[var(--rose-bg)] p-6 text-center space-y-3 my-6">
+          <div className="text-sm font-bold text-[var(--rose)]">Halaman mengalami gangguan render</div>
+          <div className="text-xs font-mono-tabular text-[var(--text-2)]">{this.state.message}</div>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="h-[36px] inline-flex items-center gap-1.5 px-4 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] text-xs font-semibold"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            Muat Ulang Halaman
+          </button>
+        </div>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export function PaginationBar({

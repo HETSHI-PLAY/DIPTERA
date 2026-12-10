@@ -133,6 +133,9 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Post("/api/approvals/{id}/decide", handleApprovalDecide(deps))
 		pr.Post("/api/approvals/check-deadlines", handleApprovalCheckDeadlines(deps))
 
+		pr.Get("/api/reports/{source}/{id}/pdf", handleReportPDF(deps))
+		pr.Get("/api/reports/{source}/{id}/docx", handleReportDOCX(deps))
+
 		pr.Get("/api/actors/search", handleActorSearch(deps))
 		pr.Get("/api/studio/overview", handleStudioOverview(deps))
 		pr.Get("/api/troubleshooting/health-matrix", handleHealthMatrix(deps))
@@ -240,10 +243,38 @@ func handleMeta(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		gpus := []gpuSummary{}
 		workspaces := []wsSummary{}
+		neuropetraURL := deps.Config.NeuropetraURL
+		ipIntelURL := deps.Config.IPIntelURL
+		gotenbergURL := deps.Config.GotenbergURL
+		irisBaseURL := deps.Config.IRISBaseURL
 
 		if deps.Pool != nil {
 			ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
 			defer cancel()
+
+			var rtRaw []byte
+			if err := deps.Pool.QueryRow(ctx, `SELECT value_json FROM pipeline_configs WHERE key = 'runtime'`).Scan(&rtRaw); err == nil && len(rtRaw) > 0 {
+				var rt struct {
+					NeuropetraBaseURL string `json:"neuropetraBaseUrl"`
+					IPIntelURL        string `json:"ipIntelUrl"`
+					GotenbergURL      string `json:"gotenbergUrl"`
+					IRISBaseURL       string `json:"irisBaseUrl"`
+				}
+				if json.Unmarshal(rtRaw, &rt) == nil {
+					if v := strings.TrimRight(strings.TrimSpace(rt.NeuropetraBaseURL), "/"); v != "" {
+						neuropetraURL = v
+					}
+					if v := strings.TrimRight(strings.TrimSpace(rt.IPIntelURL), "/"); v != "" {
+						ipIntelURL = v
+					}
+					if v := strings.TrimRight(strings.TrimSpace(rt.GotenbergURL), "/"); v != "" {
+						gotenbergURL = v
+					}
+					if v := strings.TrimRight(strings.TrimSpace(rt.IRISBaseURL), "/"); v != "" {
+						irisBaseURL = v
+					}
+				}
+			}
 
 			rows, err := deps.Pool.Query(ctx, `SELECT id, name, base_url, concurrency_limit, is_default, auto_failover FROM gpu_hosts ORDER BY is_default DESC, id ASC`)
 			if err == nil {
@@ -269,12 +300,12 @@ func handleMeta(deps Dependencies) http.HandlerFunc {
 		}
 
 		writeJSON(w, http.StatusOK, map[string]any{
-			"version":           "3.0.0-alpha.1",
+			"version":           "3.0.0",
 			"sandboxMode":       deps.IsSandbox(),
-			"neuropetraBaseUrl": deps.Config.NeuropetraURL,
-			"ipIntelUrl":        deps.Config.IPIntelURL,
-			"gotenbergUrl":      deps.Config.GotenbergURL,
-			"irisBaseUrl":       deps.Config.IRISBaseURL,
+			"neuropetraBaseUrl": neuropetraURL,
+			"ipIntelUrl":        ipIntelURL,
+			"gotenbergUrl":      gotenbergURL,
+			"irisBaseUrl":       irisBaseURL,
 			"gpuHosts":          gpus,
 			"workspaces":        workspaces,
 		})

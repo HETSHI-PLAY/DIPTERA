@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Clock, Copy, Eye, Search, Trash2 } from 'lucide-react';
+import { Clock, Copy, Download, Eye, FileText, Search, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { deleteHistory, getStudioOverview, listHistory, type HistoryEntry } from '../lib/api';
+import { deleteHistory, getStudioOverview, listHistory, reportDocxUrl, reportPdfUrl, type HistoryEntry } from '../lib/api';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
+import { formatIrisID } from '../lib/numbering';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
+import { ReportPreviewModal } from '../components/ui/ReportPreviewModal';
 import { EmptyState, PaginationBar, SectionCard, SeverityBadge, SlideDrawer, StatusPill } from '../components/ui/Primitives';
 
 export function HistoryView({
@@ -26,6 +28,7 @@ export function HistoryView({
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [drawerEntry, setDrawerEntry] = useState<HistoryEntry | null>(null);
+  const [pdfOpen, setPdfOpen] = useState(false);
 
   useEffect(() => {
     setPage(1);
@@ -86,14 +89,15 @@ export function HistoryView({
       </div>
 
       {/* Unified Filter Bar */}
-      <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 shadow-[var(--shadow)] flex flex-wrap items-center gap-2.5">
+      <search className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 shadow-[var(--shadow)] flex flex-wrap items-center gap-2.5">
         <div className="relative flex-1 min-w-[230px]">
           <Search className="w-4 h-4 text-[var(--muted)] absolute left-3 top-2.5" />
           <input
-            type="text"
+            type="search"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
             placeholder="Cari tiket, IRIS ID, nama case, atau isi konten laporan..."
+            aria-label="Cari riwayat"
             className="w-full h-[38px] pl-9 pr-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] text-xs text-[var(--text)]"
           />
         </div>
@@ -132,7 +136,7 @@ export function HistoryView({
           placeholder="Analis / Pembuat..."
           className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] text-xs text-[var(--text)] w-40"
         />
-      </div>
+      </search>
 
       {/* 9-Column Diptera v2 Table */}
       <SectionCard noPadding>
@@ -182,7 +186,7 @@ export function HistoryView({
                         {h.ticketNumber || '-'}
                       </td>
                       <td className="py-3 px-3 font-mono-tabular text-[var(--text-2)] whitespace-nowrap">
-                        #{h.irisCaseId || '-'}
+                        {formatIrisID(h.irisCaseId)}
                       </td>
                       <td className="py-3 px-3 max-w-md">
                         <div className="font-medium text-[var(--text)] line-clamp-1">{h.caseName || 'Incident Case'}</div>
@@ -244,11 +248,14 @@ export function HistoryView({
       {/* Slide-Over Report Markdown Drawer */}
       <SlideDrawer
         open={Boolean(drawerEntry)}
-        onClose={() => setDrawerEntry(null)}
+        onClose={() => {
+          setDrawerEntry(null);
+          setPdfOpen(false);
+        }}
         title={drawerEntry?.caseName || 'Detail Laporan'}
         subtitle={
           drawerEntry
-            ? `${drawerEntry.ticketNumber || drawerEntry.id} · IRIS #${drawerEntry.irisCaseId || '-'} · ${drawerCls}`
+            ? `${drawerEntry.ticketNumber || drawerEntry.id} · IRIS ${formatIrisID(drawerEntry.irisCaseId)} · ${drawerCls}`
             : undefined
         }
         wide
@@ -262,6 +269,26 @@ export function HistoryView({
                 <StatusPill status={drawerEntry.approvalStatus || drawerEntry.status} />
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {drawerMD && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => setPdfOpen(true)}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      Lihat PDF
+                    </button>
+                    <a
+                      href={reportDocxUrl('history', drawerEntry.id)}
+                      download
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      DOCX
+                    </a>
+                  </>
+                )}
                 <button
                   type="button"
                   onClick={() => {
@@ -326,6 +353,16 @@ export function HistoryView({
           </div>
         )}
       </SlideDrawer>
+
+      {drawerEntry && drawerMD && (
+        <ReportPreviewModal
+          open={pdfOpen}
+          onClose={() => setPdfOpen(false)}
+          title={drawerEntry.caseName || drawerEntry.ticketNumber || drawerEntry.id}
+          pdfUrl={reportPdfUrl('history', drawerEntry.id, false)}
+          docxUrl={reportDocxUrl('history', drawerEntry.id)}
+        />
+      )}
     </div>
   );
 }

@@ -24,12 +24,20 @@ func TestHealthMatrixProbesMockServices(t *testing.T) {
 	}))
 	defer srv.Close()
 
+	// IP-Intel sidecar responds 404 JSON on unknown routes such as /health when alive.
+	ipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"detail":"Not Found"}`))
+	}))
+	defer ipSrv.Close()
+
 	cfg := config.Config{
 		SandboxMode:   true,
 		A30OllamaURL:  srv.URL,
 		GTXOllamaURL:  srv.URL,
 		GotenbergURL:  srv.URL,
-		IPIntelURL:    srv.URL,
+		IPIntelURL:    ipSrv.URL,
 		NeuropetraURL: srv.URL,
 		IRISBaseURL:   srv.URL,
 	}

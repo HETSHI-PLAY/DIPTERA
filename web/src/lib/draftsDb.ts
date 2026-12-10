@@ -21,7 +21,10 @@ export interface IntakeDraftCard {
   mode: 'reporting' | 'repeating';
   tenant: string;
   ticketNumber: string;
+  ticketAuto?: boolean;
   irisCaseId: string;
+  caseIdAuto?: boolean;
+  forceManualCaseId?: boolean;
   rawAlert: string;
   autoNumber: boolean;
   forceDuplicate?: boolean;
@@ -37,14 +40,17 @@ const STORE_NAME = 'drafts';
 const FALLBACK_KEY = 'diptera_v3_drafts_fallback';
 const RAW_TTL_MS = 24 * 60 * 60 * 1000;
 
-export function createEmptyDraft(workspace: 'asoc' | 'soc', defaultTenant = 'petra'): IntakeDraftCard {
+export function createEmptyDraft(workspace: 'asoc' | 'soc', defaultTenant = ''): IntakeDraftCard {
   return {
     id: `draft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
     workspace,
     mode: 'reporting',
     tenant: defaultTenant,
     ticketNumber: '',
+    ticketAuto: true,
     irisCaseId: '',
+    caseIdAuto: workspace === 'soc',
+    forceManualCaseId: false,
     rawAlert: '',
     autoNumber: true,
     repeatOptions: {

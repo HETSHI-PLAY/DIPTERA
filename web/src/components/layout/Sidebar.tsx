@@ -9,7 +9,8 @@ import {
   SlidersHorizontal,
   Terminal,
 } from 'lucide-react';
-import type { ComponentType } from 'react';
+import type { ComponentType, MouseEvent } from 'react';
+import { navPath } from '../../lib/router';
 
 export type NavKey =
   | 'queue'
@@ -73,54 +74,68 @@ export function Sidebar({
     const visible = items.filter((item) => !item.adminOnly || isAdmin);
     if (visible.length === 0) return null;
 
+    const handleLinkClick = (e: MouseEvent<HTMLAnchorElement>, key: NavKey) => {
+      if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) {
+        return;
+      }
+      e.preventDefault();
+      onSelectNav(key);
+    };
+
     return (
       <div className="space-y-1">
         <div className="px-3 py-1 text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
           {title}
         </div>
-        {visible.map((item) => {
-          const Icon = item.icon;
-          const active = activeNav === item.key;
-          const badge = getBadge(item.key);
-          return (
-            <button
-              key={item.key}
-              type="button"
-              onClick={() => onSelectNav(item.key)}
-              aria-current={active ? 'page' : undefined}
-              className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm transition-colors ${
-                active
-                  ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] font-semibold border border-[var(--ws-accent-line)]'
-                  : 'text-[var(--text-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] border border-transparent'
-              }`}
-            >
-              <span className="flex items-center gap-2.5">
-                <Icon className="w-4 h-4 shrink-0" />
-                <span>{item.label}</span>
-              </span>
-              {badge !== undefined && (
-                <span
-                  className={`font-mono-tabular text-xs px-2 py-0.5 rounded-full ${
-                    item.key === 'approvals' && pendingApprovalCount > 0
-                      ? 'bg-[var(--amber-bg)] text-[var(--amber)] border border-[var(--amber-line)]'
-                      : 'bg-[var(--control)] text-[var(--text-2)]'
+        <ul className="space-y-1">
+          {visible.map((item) => {
+            const Icon = item.icon;
+            const active = activeNav === item.key;
+            const badge = getBadge(item.key);
+            const href = navPath(item.key);
+            return (
+              <li key={item.key}>
+                <a
+                  href={href}
+                  onClick={(e) => handleLinkClick(e, item.key)}
+                  aria-current={active ? 'page' : undefined}
+                  className={`w-full flex items-center justify-between px-3 py-2 rounded-lg text-sm transition-colors ${
+                    active
+                      ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] font-semibold border border-[var(--ws-accent-line)]'
+                      : 'text-[var(--text-2)] hover:bg-[var(--surface-hover)] hover:text-[var(--text)] border border-transparent'
                   }`}
                 >
-                  {badge}
-                </span>
-              )}
-            </button>
-          );
-        })}
+                  <span className="flex items-center gap-2.5">
+                    <Icon className="w-4 h-4 shrink-0" aria-hidden="true" />
+                    <span>{item.label}</span>
+                  </span>
+                  {badge !== undefined && (
+                    <span
+                      className={`font-mono-tabular text-xs px-2 py-0.5 rounded-full ${
+                        item.key === 'approvals' && pendingApprovalCount > 0
+                          ? 'bg-[var(--amber-bg)] text-[var(--amber)] border border-[var(--amber-line)]'
+                          : 'bg-[var(--control)] text-[var(--text-2)]'
+                      }`}
+                    >
+                      {badge}
+                    </span>
+                  )}
+                </a>
+              </li>
+            );
+          })}
+        </ul>
       </div>
     );
   };
 
   return (
-    <aside className="w-full lg:w-[228px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--line)] bg-[var(--shell)] p-3 space-y-5">
-      {renderGroup('Operasi', OPS_ITEMS)}
-      <div className="border-t border-[var(--line)]" />
-      {renderGroup('Intelijen & Sistem', SYS_ITEMS)}
+    <aside className="w-full lg:w-[228px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--line)] bg-[var(--shell)] p-3">
+      <nav aria-label="Navigasi utama" className="space-y-5">
+        {renderGroup('Operasi', OPS_ITEMS)}
+        <div className="border-t border-[var(--line)]" />
+        {renderGroup('Intelijen & Sistem', SYS_ITEMS)}
+      </nav>
     </aside>
   );
 }

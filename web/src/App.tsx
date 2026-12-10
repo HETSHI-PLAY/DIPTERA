@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
 import { AccountModal } from './components/auth/AccountModal';
 import { LoginView } from './components/auth/LoginView';
 import { ActorQuickDrawer } from './components/drawers/ActorQuickDrawer';
@@ -8,7 +8,7 @@ import { CommandPalette } from './components/layout/CommandPalette';
 import { RejectionBanner } from './components/layout/RejectionBanner';
 import { Sidebar, type NavKey } from './components/layout/Sidebar';
 import { Topbar, type ThemeMode, type WorkspaceKey } from './components/layout/Topbar';
-import { ToastStack, type ToastItem } from './components/ui/Primitives';
+import { ErrorBoundary, ToastStack, type ToastItem } from './components/ui/Primitives';
 import {
   fetchHealthz,
   fetchMeta,
@@ -18,16 +18,18 @@ import {
   listRejections,
   logout,
 } from './lib/api';
+import { useAppRouter } from './lib/router';
 import { useDipteraSSE, type SSEConsoleLogEvent } from './lib/sse';
-import { ActorSearchView } from './views/ActorSearchView';
-import { ApprovalView } from './views/ApprovalView';
-import { HistoryView } from './views/HistoryView';
-import { QueueView } from './views/QueueView';
-import { SettingsView } from './views/SettingsView';
-import { StatsView } from './views/StatsView';
-import { StudioView } from './views/StudioView';
-import { TroubleshootingView } from './views/TroubleshootingView';
-import { WazuhHitView } from './views/WazuhHitView';
+
+const QueueView = lazy(() => import('./views/QueueView').then((m) => ({ default: m.QueueView })));
+const HistoryView = lazy(() => import('./views/HistoryView').then((m) => ({ default: m.HistoryView })));
+const ApprovalView = lazy(() => import('./views/ApprovalView').then((m) => ({ default: m.ApprovalView })));
+const StatsView = lazy(() => import('./views/StatsView').then((m) => ({ default: m.StatsView })));
+const WazuhHitView = lazy(() => import('./views/WazuhHitView').then((m) => ({ default: m.WazuhHitView })));
+const ActorSearchView = lazy(() => import('./views/ActorSearchView').then((m) => ({ default: m.ActorSearchView })));
+const StudioView = lazy(() => import('./views/StudioView').then((m) => ({ default: m.StudioView })));
+const TroubleshootingView = lazy(() => import('./views/TroubleshootingView').then((m) => ({ default: m.TroubleshootingView })));
+const SettingsView = lazy(() => import('./views/SettingsView').then((m) => ({ default: m.SettingsView })));
 
 const THEME_STORAGE_KEY = 'diptera.theme.v1';
 const SIDEBAR_STORAGE_KEY = 'diptera.sidebar.open.v1';
@@ -51,17 +53,30 @@ function readInitialSidebar(): boolean {
 
 export function App() {
   const qc = useQueryClient();
+  const { route, navigate } = useAppRouter();
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
   const [sidebarOpen, setSidebarOpen] = useState<boolean>(readInitialSidebar);
   const [workspace, setWorkspace] = useState<WorkspaceKey>('asoc');
-  const [activeNav, setActiveNav] = useState<NavKey>('queue');
+  const activeNav: NavKey = route.nav;
+  const setActiveNav = useCallback(
+    (key: NavKey) => {
+      navigate(key);
+    },
+    [navigate],
+  );
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [inspectRunId, setInspectRunId] = useState<string | null>(null);
   const [inspectIP, setInspectIP] = useState<string | null>(null);
-  const [actorInitialQuery, setActorInitialQuery] = useState<string>('');
+  const [actorInitialQuery, setActorInitialQuery] = useState<string>(() => route.query ?? '');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [liveConsoleEntries, setLiveConsoleEntries] = useState<SSEConsoleLogEvent[]>([]);
+
+  useEffect(() => {
+    if (route.nav === 'actors' && route.query !== undefined) {
+      setActorInitialQuery(route.query);
+    }
+  }, [route.nav, route.query]);
 
   const pushToast = useCallback((tone: ToastItem['tone'], text: string) => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
@@ -181,6 +196,13 @@ export function App() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--text)]">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-lg focus:bg-[var(--primary-bg)] focus:text-[var(--primary-ink)] focus:text-xs focus:font-semibold"
+      >
+        Loncat ke konten utama
+      </a>
+
       <Topbar
         theme={theme}
         onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
@@ -207,60 +229,82 @@ export function App() {
           pendingApprovalCount={pendingApprovalCount}
         />
 
-        <main className="flex-1 p-4 sm:p-5 lg:p-6 min-w-0">
+        <main id="main-content" tabIndex={-1} className="flex-1 p-4 sm:p-5 lg:p-6 min-w-0 focus:outline-none">
           <div className="max-w-[1380px] mx-auto">
-            {activeNav === 'queue' && (
-              <QueueView
-                workspace={workspace}
-                isAdmin={isAdmin}
-                sandboxMode={sandboxMode}
-                onInspectRun={setInspectRunId}
-                onInspectIP={setInspectIP}
-                onToast={pushToast}
-              />
-            )}
-            {activeNav === 'history' && (
-              <HistoryView
-                workspace={workspace}
-                onInspectRun={setInspectRunId}
-                onInspectIP={setInspectIP}
-                onToast={pushToast}
-              />
-            )}
-            {activeNav === 'approvals' && (
-              <ApprovalView workspace={workspace} onInspectIP={setInspectIP} onToast={pushToast} />
-            )}
-            {activeNav === 'stats' && <StatsView workspace={workspace} />}
-            {activeNav === 'wazuh' && (
-              <WazuhHitView
-                onNavigateSettings={isAdmin ? () => setActiveNav('settings') : undefined}
-                onToast={pushToast}
-              />
-            )}
-            {activeNav === 'actors' && (
-              <ActorSearchView
-                initialQuery={actorInitialQuery}
-                isAdmin={isAdmin}
-                onInspectRun={setInspectRunId}
-                onToast={pushToast}
-              />
-            )}
-            {activeNav === 'studio' && isAdmin && <StudioView onToast={pushToast} />}
-            {activeNav === 'console' && (
-              <TroubleshootingView
-                isAdmin={isAdmin}
-                liveConsoleEntries={liveConsoleEntries}
-                onInspectRun={setInspectRunId}
-                onToast={pushToast}
-              />
-            )}
-            {activeNav === 'settings' && isAdmin && (
-              <SettingsView
-                currentUserId={user.id}
-                sandboxMode={sandboxMode}
-                onToast={pushToast}
-              />
-            )}
+            <ErrorBoundary>
+              <Suspense
+                fallback={
+                  <div className="py-12 text-center text-xs font-mono-tabular text-[var(--muted)]">
+                    Memuat halaman...
+                  </div>
+                }
+              >
+                {activeNav === 'queue' && (
+                  <QueueView
+                    workspace={workspace}
+                    isAdmin={isAdmin}
+                    sandboxMode={sandboxMode}
+                    onInspectRun={setInspectRunId}
+                    onInspectIP={setInspectIP}
+                    onToast={pushToast}
+                  />
+                )}
+                {activeNav === 'history' && (
+                  <HistoryView
+                    workspace={workspace}
+                    onInspectRun={setInspectRunId}
+                    onInspectIP={setInspectIP}
+                    onToast={pushToast}
+                  />
+                )}
+                {activeNav === 'approvals' && (
+                  <ApprovalView
+                    workspace={workspace}
+                    initialApprovalId={route.approvalId}
+                    onSelectApprovalId={(id) =>
+                      navigate('approvals', { approvalId: id ?? undefined, replace: true })
+                    }
+                    onInspectIP={setInspectIP}
+                    onToast={pushToast}
+                  />
+                )}
+                {activeNav === 'stats' && <StatsView workspace={workspace} />}
+                {activeNav === 'wazuh' && (
+                  <WazuhHitView
+                    onNavigateSettings={isAdmin ? () => navigate('settings', { tab: 'wazuh' }) : undefined}
+                    onToast={pushToast}
+                  />
+                )}
+                {activeNav === 'actors' && (
+                  <ActorSearchView
+                    initialQuery={actorInitialQuery}
+                    isAdmin={isAdmin}
+                    onInspectRun={setInspectRunId}
+                    onToast={pushToast}
+                  />
+                )}
+                {activeNav === 'studio' && isAdmin && <StudioView onToast={pushToast} />}
+                {activeNav === 'console' && (
+                  <TroubleshootingView
+                    isAdmin={isAdmin}
+                    activeTab={route.tab}
+                    onChangeTab={(t) => navigate('console', { tab: t })}
+                    liveConsoleEntries={liveConsoleEntries}
+                    onInspectRun={setInspectRunId}
+                    onToast={pushToast}
+                  />
+                )}
+                {activeNav === 'settings' && isAdmin && (
+                  <SettingsView
+                    currentUserId={user.id}
+                    sandboxMode={sandboxMode}
+                    activeTab={route.tab}
+                    onChangeTab={(t) => navigate('settings', { tab: t })}
+                    onToast={pushToast}
+                  />
+                )}
+              </Suspense>
+            </ErrorBoundary>
           </div>
         </main>
       </div>
@@ -280,7 +324,7 @@ export function App() {
         onNavigate={setActiveNav}
         onLookupActor={(q) => {
           setActorInitialQuery(q);
-          setActiveNav('actors');
+          navigate('actors', { query: q });
         }}
       />
 

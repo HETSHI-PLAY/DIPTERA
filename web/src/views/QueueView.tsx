@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ChevronDown,
   ChevronUp,
+  Copy,
   Cpu,
   Eye,
   MoreHorizontal,
@@ -11,6 +12,7 @@ import {
   Plus,
   RefreshCw,
   Send,
+  Sparkles,
   Trash2,
   XCircle,
 } from 'lucide-react';
@@ -40,6 +42,7 @@ import {
   type StageOverrideConfig,
 } from '../lib/draftsDb';
 import { extractIPsFromText } from '../lib/markdown';
+import { formatIrisID, lookupTenantLastTicket, recomputeDraftAutoNumbers } from '../lib/numbering';
 import { PurgeConfirmModal } from '../components/ui/PurgeConfirmModal';
 import { EmptyState, SectionCard, SeverityBadge, StatusPill } from '../components/ui/Primitives';
 
@@ -191,7 +194,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       if (stored.length > 0) {
         setDrafts(stored);
       } else {
-        setDrafts([createEmptyDraft(workspace, 'petra')]);
+        setDrafts([createEmptyDraft(workspace, '')]);
       }
       if (expiredCount > 0) {
         onToast('info', `${expiredCount} draft raw log kedaluwarsa (>24 jam) dibersihkan otomatis`);
@@ -199,6 +202,11 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       setDraftsLoaded(true);
     });
   }, []);
+
+  useEffect(() => {
+    if (!draftsLoaded) return;
+    setDrafts((prev) => recomputeDraftAutoNumbers(prev, countersQ.data, workspace, tenants));
+  }, [draftsLoaded, countersQ.data, workspace, tenants]);
 
   useEffect(() => {
     if (draftsLoaded) {
@@ -210,13 +218,44 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
     if (workspace === 'soc') setBatchMode('reporting');
   }, [workspace]);
 
-  const updateDraft = (id: string, patch: Partial<IntakeDraftCard>) => {
-    setDrafts((prev) => prev.map((d) => (d.id === id ? { ...d, ...patch, savedAt: Date.now() } : d)));
+  const updateDraft = (id: string, patch: Partial<IntakeDraftCard>, recompute = false, skipCardId?: string) => {
+    setDrafts((prev) => {
+      const updated = prev.map((d) => (d.id === id ? { ...d, ...patch, savedAt: Date.now() } : d));
+      return recompute ? recomputeDraftAutoNumbers(updated, countersQ.data, workspace, tenants, skipCardId) : updated;
+    });
+  };
+
+  const duplicateDraft = (card: IntakeDraftCard) => {
+    const clone: IntakeDraftCard = {
+      ...card,
+      id: `draft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`,
+      ticketNumber: '',
+      ticketAuto: true,
+      autoNumber: true,
+      irisCaseId: workspace === 'soc' ? '' : card.irisCaseId,
+      caseIdAuto: workspace === 'soc',
+      statusNote: undefined,
+      statusType: 'idle',
+      savedAt: Date.now(),
+    };
+    setDrafts((prev) => recomputeDraftAutoNumbers([...prev, clone], countersQ.data, workspace, tenants));
   };
 
   const switchGlobalMode = (nextMode: 'reporting' | 'repeating') => {
     setBatchMode(nextMode);
-    setDrafts((prev) => prev.map((d) => ({ ...d, mode: nextMode, savedAt: Date.now() })));
+    setDrafts((prev) =>
+      recomputeDraftAutoNumbers(
+        prev.map((d) => ({
+          ...d,
+          mode: nextMode,
+          ticketAuto: nextMode === 'reporting',
+          savedAt: Date.now(),
+        })),
+        countersQ.data,
+        workspace,
+        tenants,
+      ),
+    );
   };
 
   const applyRepeatPreset = (id: string, preset: 'markdown_only' | 'reupload_gdoc_sheets' | 'update_iris_existing') => {
@@ -309,9 +348,9 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
           }
         }
         if (remaining.length === 0) {
-          remaining.push(createEmptyDraft(workspace, tenants[0]?.key || 'petra'));
+          remaining.push(createEmptyDraft(workspace, ''));
         }
-        return remaining;
+        return recomputeDraftAutoNumbers(remaining, countersQ.data, workspace, tenants);
       });
 
       onToast(
@@ -328,6 +367,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       void qc.invalidateQueries({ queryKey: ['queue'] });
       onToast('info', 'Eksekusi job dihentikan');
     },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal membatalkan job'),
   });
 
   const retryMut = useMutation({
@@ -336,6 +376,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       void qc.invalidateQueries({ queryKey: ['queue'] });
       onToast('success', 'Job dimasukkan ulang ke antrean');
     },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal retry job'),
   });
 
   const resumeMut = useMutation({
@@ -366,6 +407,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       void qc.invalidateQueries({ queryKey: ['queue'] });
       onToast('info', 'Antrean dijeda manual — job queued berikutnya ditahan');
     },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal menjeda antrean'),
   });
 
   const failsafeMut = useMutation({
@@ -375,6 +417,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       void qc.invalidateQueries({ queryKey: ['queue'] });
       onToast('info', r.failsafe.haltOnFailure ? 'Failsafe auto-halt diaktifkan' : 'Failsafe auto-halt dinonaktifkan');
     },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal mengubah pengaturan failsafe'),
   });
 
   const purgeMut = useMutation({
@@ -388,15 +431,28 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
   });
 
   const handleReserveTicket = async (draft: IntakeDraftCard) => {
+    if (!draft.tenant.trim()) {
+      onToast('info', 'Pilih tenant terlebih dahulu sebelum Auto-Reserve nomor tiket');
+      return;
+    }
     try {
-      const r = await reserveCounter(workspace, draft.tenant, workspace === 'asoc');
-      updateDraft(draft.id, {
-        ticketNumber: r.ticketNumber,
-        irisCaseId: r.irisCaseId || draft.irisCaseId,
-        autoNumber: false,
-      });
+      const r = await reserveCounter(workspace, draft.tenant, workspace === 'soc');
+      const nextTicket = r.reservedTicket || draft.ticketNumber;
+      const nextCaseId = r.reservedCaseId || draft.irisCaseId;
+      updateDraft(
+        draft.id,
+        {
+          ticketNumber: nextTicket,
+          ticketAuto: false,
+          irisCaseId: nextCaseId,
+          caseIdAuto: false,
+          autoNumber: false,
+        },
+        true,
+        draft.id,
+      );
       void qc.invalidateQueries({ queryKey: ['counters'] });
-      onToast('success', `Nomor tiket dipesan: ${r.ticketNumber}`);
+      onToast('success', `Nomor tiket dipesan: ${nextTicket}`);
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Gagal reserve nomor tiket');
     }
@@ -536,9 +592,9 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
           <button
             type="button"
             onClick={() => {
-              const card = createEmptyDraft(workspace, tenants[0]?.key || 'petra');
+              const card = createEmptyDraft(workspace, '');
               card.mode = workspace === 'soc' ? 'reporting' : batchMode;
-              setDrafts((prev) => [...prev, card]);
+              setDrafts((prev) => recomputeDraftAutoNumbers([...prev, card], countersQ.data, workspace, tenants));
             }}
             className="h-[38px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
           >
@@ -624,18 +680,21 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       <div className="rounded-xl border border-[var(--line)] bg-[var(--surface)] px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <span className="font-mono-tabular font-semibold px-2.5 py-1 rounded-lg bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)]">
-            {workspace === 'asoc' ? 'IRIS' : 'Case'} {counters?.lastIrisCaseId || '#-'}
+            {workspace === 'asoc' ? 'IRIS' : 'Case'} {formatIrisID(counters?.lastIrisCaseId)}
           </span>
           <span className="text-[var(--line-strong)]">|</span>
-          {tenants.map((t) => (
-            <span
-              key={t.key}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] font-mono-tabular"
-            >
-              <span className="text-[var(--muted)]">{t.label}</span>
-              <strong className="text-[var(--text)]">{counters?.ticketsByTenant?.[t.key] || '-'}</strong>
-            </span>
-          ))}
+          {tenants.map((t) => {
+            const latestTkt = lookupTenantLastTicket(counters?.ticketsByTenant, t.key, t.label);
+            return (
+              <span
+                key={t.key}
+                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] font-mono-tabular"
+              >
+                <span className="text-[var(--muted)]">{t.label}</span>
+                <strong className="text-[var(--text)]">{latestTkt || '-'}</strong>
+              </span>
+            );
+          })}
         </div>
         <button
           type="button"
@@ -652,8 +711,19 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       <div className="space-y-3">
         {drafts.map((card, idx) => {
           const isCollapsed = Boolean(collapsedMap[card.id]);
-          const tenantLabel = tenants.find((t) => t.key === card.tenant)?.label || card.tenant || 'Tenant';
+          const tenantLabel = tenants.find((t) => t.key === card.tenant)?.label || card.tenant || 'Belum pilih tenant';
           const summary = summarizeRawAlert(card.rawAlert);
+          const effectiveMode = workspace === 'soc' ? 'reporting' : card.mode;
+          const isRepeating = effectiveMode === 'repeating';
+          const repeatOpts = card.repeatOptions;
+          const needsExistingIris =
+            isRepeating &&
+            !repeatOpts.createIrisCase &&
+            (repeatOpts.updateIrisSummary || repeatOpts.uploadGdoc || repeatOpts.appendSheet || repeatOpts.requireApproval);
+          const markdownOnlyRepeat = isRepeating && !repeatOpts.createIrisCase && !needsExistingIris;
+          const showAutoCaseBox =
+            workspace === 'asoc' && !card.forceManualCaseId && (!isRepeating || repeatOpts.createIrisCase || markdownOnlyRepeat);
+          const canSendCard = card.rawAlert.trim().length > 0 && card.tenant.trim().length > 0;
 
           return (
             <div key={card.id} className="rounded-xl border border-[var(--line)] bg-[var(--surface)] shadow-[var(--shadow)] overflow-hidden">
@@ -689,7 +759,17 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                         <button
                           key={m}
                           type="button"
-                          onClick={() => updateDraft(card.id, { mode: m })}
+                          onClick={() =>
+                            updateDraft(
+                              card.id,
+                              {
+                                mode: m,
+                                ticketAuto: m === 'reporting',
+                                forceManualCaseId: false,
+                              },
+                              true,
+                            )
+                          }
                           className={`px-2.5 py-0.5 rounded-md font-semibold ${
                             card.mode === m ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)]' : 'text-[var(--muted)]'
                           }`}
@@ -703,9 +783,12 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                     type="button"
                     onClick={() =>
                       setDrafts((prev) =>
-                        prev.length > 1
-                          ? prev.filter((x) => x.id !== card.id)
-                          : [createEmptyDraft(workspace, tenants[0]?.key || 'petra')],
+                        recomputeDraftAutoNumbers(
+                          prev.length > 1 ? prev.filter((x) => x.id !== card.id) : [createEmptyDraft(workspace, '')],
+                          countersQ.data,
+                          workspace,
+                          tenants,
+                        ),
                       )
                     }
                     aria-label="Hapus form"
@@ -737,54 +820,145 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                     </div>
                   )}
 
-                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                    <label className="space-y-1">
-                      <span className="text-xs font-semibold text-[var(--text-2)]">Tenant</span>
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-start">
+                    <div className="space-y-1">
+                      <div className="h-5 flex items-center justify-between">
+                        <label htmlFor={`tenant-${card.id}`} className="text-xs font-semibold text-[var(--text-2)]">
+                          Tenant <span className="text-[var(--rose)]">*</span>
+                        </label>
+                      </div>
                       <select
+                        id={`tenant-${card.id}`}
                         value={card.tenant}
-                        onChange={(e) => updateDraft(card.id, { tenant: e.target.value })}
+                        onChange={(e) =>
+                          updateDraft(
+                            card.id,
+                            {
+                              tenant: e.target.value,
+                              ticketAuto: effectiveMode === 'reporting',
+                              autoNumber: effectiveMode === 'reporting',
+                            },
+                            true,
+                          )
+                        }
                         className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] text-xs text-[var(--text)]"
                       >
+                        <option value="">— Pilih tenant —</option>
                         {tenants.map((t) => (
                           <option key={t.key} value={t.key}>
                             {t.label}
                           </option>
                         ))}
                       </select>
-                    </label>
+                      <div className="text-xs text-[var(--muted)] min-h-[16px]">
+                        {card.tenant ? `Riwayat terakhir: ${lookupTenantLastTicket(counters?.ticketsByTenant, card.tenant, tenantLabel) || 'belum ada'}` : 'Pilih tenant untuk mengisi tiket otomatis'}
+                      </div>
+                    </div>
 
                     <div className="space-y-1">
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-semibold text-[var(--text-2)]">Nomor Tiket</span>
+                      <div className="h-5 flex items-center justify-between">
+                        <label htmlFor={`ticket-${card.id}`} className="text-xs font-semibold text-[var(--text-2)]">
+                          Nomor Tiket <span className="text-[var(--rose)]">*</span>
+                        </label>
                         <button
                           type="button"
                           onClick={() => void handleReserveTicket(card)}
-                          className="text-xs text-[var(--ws-accent-text)] hover:underline"
+                          className="text-xs font-medium text-[var(--ws-accent-text)] hover:underline"
                         >
                           Auto-Reserve
                         </button>
                       </div>
                       <input
+                        id={`ticket-${card.id}`}
                         type="text"
                         value={card.ticketNumber}
-                        onChange={(e) => updateDraft(card.id, { ticketNumber: e.target.value })}
-                        placeholder="Auto saat kirim"
-                        className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular text-xs text-[var(--text)]"
+                        onChange={(e) =>
+                          updateDraft(
+                            card.id,
+                            { ticketNumber: e.target.value, ticketAuto: false, autoNumber: false },
+                            true,
+                            card.id,
+                          )
+                        }
+                        placeholder={isRepeating ? 'Tiket existing (opsional)...' : 'Pilih tenant dahulu...'}
+                        className={`w-full h-[38px] px-3 rounded-lg border font-mono-tabular text-xs text-[var(--text)] ${
+                          card.ticketAuto && card.ticketNumber && effectiveMode === 'reporting'
+                            ? 'border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] font-semibold'
+                            : 'border-[var(--line-strong)] bg-[var(--surface-2)]'
+                        }`}
                       />
+                      <div className="text-xs text-[var(--muted)] min-h-[16px]">
+                        {effectiveMode === 'reporting' && card.ticketAuto && card.ticketNumber
+                          ? `Otomatis lanjutan antrean (${tenantLabel}) — bisa diubah`
+                          : isRepeating
+                            ? 'Mode Repeating tidak auto-increment tiket baru'
+                            : ''}
+                      </div>
                     </div>
 
-                    <label className="space-y-1">
-                      <span className="text-xs font-semibold text-[var(--text-2)]">
-                        {workspace === 'asoc' ? 'IRIS Case ID (Opsional)' : 'Case ID Manual (#...)'}
-                      </span>
-                      <input
-                        type="text"
-                        value={card.irisCaseId}
-                        onChange={(e) => updateDraft(card.id, { irisCaseId: e.target.value })}
-                        placeholder={workspace === 'asoc' ? 'Otomatis jika baru' : 'Contoh: #1042'}
-                        className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular text-xs text-[var(--text)]"
-                      />
-                    </label>
+                    <div className="space-y-1">
+                      <div className="h-5 flex items-center justify-between">
+                        <label htmlFor={`case-${card.id}`} className="text-xs font-semibold text-[var(--text-2)]">
+                          {workspace === 'asoc' ? 'IRIS Case ID' : 'Case ID Manual (#...)'}
+                          {!showAutoCaseBox && <span className="text-[var(--rose)]"> *</span>}
+                        </label>
+                        {workspace === 'asoc' && card.forceManualCaseId && (
+                          <button
+                            type="button"
+                            onClick={() => updateDraft(card.id, { forceManualCaseId: false, irisCaseId: '' })}
+                            className="text-xs font-medium text-[var(--ws-accent-text)] hover:underline"
+                          >
+                            Kembali otomatis
+                          </button>
+                        )}
+                      </div>
+
+                      {showAutoCaseBox ? (
+                        <div className="w-full h-[38px] px-3 rounded-lg border border-dashed border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] flex items-center justify-between gap-2 text-xs text-[var(--ws-accent-text)]">
+                          <span className="inline-flex items-center gap-1.5 font-medium truncate">
+                            <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                            {markdownOnlyRepeat ? 'Tidak diperlukan (Markdown saja)' : 'Otomatis dari IRIS'}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => updateDraft(card.id, { forceManualCaseId: true })}
+                            className="text-xs font-semibold underline shrink-0"
+                          >
+                            Isi manual
+                          </button>
+                        </div>
+                      ) : (
+                        <input
+                          id={`case-${card.id}`}
+                          type="text"
+                          value={card.irisCaseId}
+                          onChange={(e) =>
+                            updateDraft(
+                              card.id,
+                              { irisCaseId: e.target.value, caseIdAuto: false },
+                              workspace === 'soc',
+                              card.id,
+                            )
+                          }
+                          placeholder={workspace === 'soc' ? 'Contoh: #1042' : 'Contoh: 2912'}
+                          className={`w-full h-[38px] px-3 rounded-lg border font-mono-tabular text-xs text-[var(--text)] ${
+                            card.caseIdAuto && card.irisCaseId && workspace === 'soc'
+                              ? 'border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] font-semibold'
+                              : 'border-[var(--line-strong)] bg-[var(--surface-2)]'
+                          }`}
+                        />
+                      )}
+
+                      <div className="text-xs text-[var(--muted)] min-h-[16px]">
+                        {needsExistingIris
+                          ? 'Wajib isi Case ID IRIS existing untuk target repeating'
+                          : markdownOnlyRepeat
+                            ? 'Tidak membuat/mengubah case di IRIS'
+                            : workspace === 'soc'
+                              ? 'Mode SOC — otomatis berurutan jika acuan tersedia'
+                              : ''}
+                      </div>
+                    </div>
                   </div>
 
                   {workspace === 'asoc' && card.mode === 'repeating' && (
@@ -866,6 +1040,35 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                       placeholder="Tempel JSON alert Wazuh (single object, hits.hits array, atau NDJSON)..."
                       className="w-full px-3 py-2 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular text-xs text-[var(--text)]"
                     />
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--line)]">
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={!canSendCard || enqueueMut.isPending}
+                        onClick={() => enqueueMut.mutate([card])}
+                        className={`h-[34px] inline-flex items-center gap-1.5 px-3.5 rounded-lg text-xs font-semibold disabled:opacity-45 ${
+                          effectiveDryRun
+                            ? 'bg-[var(--amber)] text-white hover:opacity-90'
+                            : 'bg-[var(--primary-bg)] hover:bg-[var(--primary-hover)] text-[var(--primary-ink)]'
+                        }`}
+                      >
+                        <Send className="w-3.5 h-3.5" />
+                        {isRepeating ? 'Jalankan Repeat' : 'Kirim'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => duplicateDraft(card)}
+                        className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        Duplikat
+                      </button>
+                    </div>
+                    <span className="text-xs font-mono-tabular text-[var(--muted)]">
+                      GPU {selectedGPU.toUpperCase()} · {effectiveDryRun ? 'Dry Run' : 'Live'}
+                    </span>
                   </div>
                 </div>
               )}
@@ -1009,7 +1212,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
 
                   <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs text-[var(--muted)]">
                     <span className="font-mono-tabular">
-                      {r.createdByName || 'Analis'} · IRIS #{r.irisCaseId || '-'}
+                      {r.createdByName || 'Analis'} · IRIS {formatIrisID(r.irisCaseId)}
                     </span>
                     <div className="flex items-center gap-1.5">
                       <button

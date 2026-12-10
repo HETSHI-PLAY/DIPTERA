@@ -628,9 +628,14 @@ export const deleteAvatar = () => request<{ ok: boolean }>('/api/auth/avatar', {
 export const getCounters = (workspace = 'all') =>
   request<Record<string, CounterSnapshot> | CounterSnapshot>(`/api/counters?workspace=${encodeURIComponent(workspace)}`);
 export const reserveCounter = (workspace: string, tenant: string, reserveIrisCase = false) =>
-  request<{ ticketNumber: string; irisCaseId?: string; counters: CounterSnapshot }>('/api/counters/reserve', {
+  request<{ reservedTicket?: string; reservedCaseId?: string; counters: CounterSnapshot }>('/api/counters/reserve', {
     method: 'POST',
-    body: JSON.stringify({ workspace, tenant, reserveIrisCase }),
+    body: JSON.stringify({
+      workspace,
+      tenant,
+      wantTicket: true,
+      wantCaseId: reserveIrisCase,
+    }),
   });
 export const syncCounters = (payload: {
   workspace: string;
@@ -736,12 +741,13 @@ export const listApprovals = (
   sp.set('offset', String(params.offset ?? 0));
   return request<ApprovalListResult>(`/api/approvals?${sp.toString()}`);
 };
-export const getApproval = (id: string) => request<{ ok: boolean; approval: ApprovalItem }>(`/api/approvals/${id}`);
+export const getApproval = (id: string) =>
+  request<{ ok: boolean; approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}`);
 export const updateApprovalInline = (
   id: string,
   payload: { reportMarkdown?: string; classification?: string; severity?: string },
 ) =>
-  request<{ ok: boolean; approval: ApprovalItem }>(`/api/approvals/${id}`, {
+  request<{ ok: boolean; approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}`, {
     method: 'PATCH',
     body: JSON.stringify(payload),
   });
@@ -749,10 +755,15 @@ export const decideApproval = (
   id: string,
   payload: { decision: 'approve' | 'reject' | 'revise'; reason?: string; reviseWithAi?: boolean; sync?: boolean },
 ) =>
-  request<{ ok: boolean; approval: ApprovalItem }>(`/api/approvals/${id}/decide`, {
+  request<{ ok: boolean; approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}/decide`, {
     method: 'POST',
     body: JSON.stringify(payload),
   });
+
+export const reportPdfUrl = (source: 'approval' | 'history' | 'run', id: string, download = false) =>
+  `/api/reports/${encodeURIComponent(source)}/${encodeURIComponent(id)}/pdf${download ? '?download=1' : ''}`;
+export const reportDocxUrl = (source: 'approval' | 'history' | 'run', id: string) =>
+  `/api/reports/${encodeURIComponent(source)}/${encodeURIComponent(id)}/docx`;
 export const checkApprovalDeadlines = () =>
   request<{ ok: boolean; result: { checked: number; expiredDeleted: number; expiredPreserved: number } }>(
     '/api/approvals/check-deadlines',

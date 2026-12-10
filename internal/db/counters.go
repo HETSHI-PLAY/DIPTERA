@@ -71,7 +71,100 @@ func GetCounters(ctx context.Context, pool *pgxpool.Pool, workspace string) (Cou
 	snap.TicketsByTenant = map[string]string{}
 	_ = json.Unmarshal(ticketsRaw, &snap.TicketsByTenant)
 	_ = json.Unmarshal(tenantsRaw, &snap.Tenants)
+	enrichCountersFromHistory(ctx, pool, ws, snap.TicketsByTenant, snap.Tenants)
 	return snap, nil
+}
+
+var tenantAliasMap = map[string][]string{
+	"praditauniversity": {"praditauniversity", "pradita", "pradita university", "pradita-university"},
+	"ikmicirebon":       {"ikmicirebon", "ikmi", "ikmi cirebon", "ikmi-cirebon"},
+	"instikibali":       {"instikibali", "instiki", "instiki bali", "instiki-bali"},
+	"petra":             {"petra"},
+	"sgu":               {"sgu"},
+	"wicida":            {"wicida"},
+}
+
+func canonicalTenantAliasKey(raw string) string {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	sCompact := strings.NewReplacer(" ", "", "-", "", "_", "").Replace(s)
+	for canon, aliases := range tenantAliasMap {
+		if sCompact == canon {
+			return canon
+		}
+		for _, al := range aliases {
+			if s == al || sCompact == strings.NewReplacer(" ", "", "-", "", "_", "").Replace(al) {
+				return canon
+			}
+		}
+	}
+	return sCompact
+}
+
+func lookupTenantTicketKey(tickets map[string]string, tenantKey string) (string, string) {
+	want := strings.TrimSpace(tenantKey)
+	if want == "" || len(tickets) == 0 {
+		return "", ""
+	}
+	if v := strings.TrimSpace(tickets[want]); v != "" {
+		return want, v
+	}
+	wantCanon := canonicalTenantAliasKey(want)
+	for k, v := range tickets {
+		val := strings.TrimSpace(v)
+		if val == "" {
+			continue
+		}
+		if strings.EqualFold(strings.TrimSpace(k), want) || canonicalTenantAliasKey(k) == wantCanon {
+			return k, val
+		}
+	}
+	return "", ""
+}
+
+func enrichCountersFromHistory(ctx context.Context, pool *pgxpool.Pool, ws string, tickets map[string]string, tenants []string) {
+	if pool == nil || tickets == nil {
+		return
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT DISTINCT ON (LOWER(tenant)) LOWER(tenant), ticket_number
+		FROM history_entries
+		WHERE workspace = $1 AND COALESCE(tenant,'') <> '' AND COALESCE(ticket_number,'') <> ''
+		ORDER BY LOWER(tenant), created_at DESC`, ws)
+	if err == nil {
+		for rows.Next() {
+			var ten, tkt string
+			if rows.Scan(&ten, &tkt) == nil {
+				ten = strings.TrimSpace(ten)
+				tkt = strings.TrimSpace(tkt)
+				if ten == "" || tkt == "" {
+					continue
+				}
+				if _, existing := lookupTenantTicketKey(tickets, ten); existing == "" {
+					tickets[ten] = tkt
+				}
+				canon := canonicalTenantAliasKey(ten)
+				if canon != "" {
+					if _, hasCanon := tickets[canon]; !hasCanon {
+						tickets[canon] = tkt
+					}
+				}
+			}
+		}
+		rows.Close()
+	}
+
+	// Ensure canonical lowercase tenant keys exist whenever an alias key was present.
+	for _, ten := range tenants {
+		k := strings.TrimSpace(ten)
+		if k == "" {
+			continue
+		}
+		if _, v := lookupTenantTicketKey(tickets, k); v != "" {
+			if _, ok := tickets[k]; !ok {
+				tickets[k] = v
+			}
+		}
+	}
 }
 
 // ReserveCounter atomically increments ticket and/or case ID counters under a PostgreSQL row lock.
@@ -114,7 +207,7 @@ func ReserveCounter(ctx context.Context, pool *pgxpool.Pool, in ReserveCounterIn
 	var res ReserveCounterResult
 	tenantKey := strings.TrimSpace(in.Tenant)
 	if in.WantTicket && tenantKey != "" {
-		base := strings.TrimSpace(tickets[tenantKey])
+		_, base := lookupTenantTicketKey(tickets, tenantKey)
 		if base == "" {
 			base = strings.ToUpper(tenantKey) + "-0000"
 		}

@@ -2,7 +2,9 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   CheckCircle2,
   Clock,
+  Download,
   Edit3,
+  FileText,
   Maximize2,
   Minimize2,
   RefreshCw,
@@ -20,19 +22,27 @@ import {
   getApproval,
   listApprovals,
   purgeApprovals,
+  reportDocxUrl,
+  reportPdfUrl,
   retryDeliveryChannel,
   updateApprovalInline,
 } from '../lib/api';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
+import { formatIrisID } from '../lib/numbering';
 import { PurgeConfirmModal } from '../components/ui/PurgeConfirmModal';
+import { ReportPreviewModal } from '../components/ui/ReportPreviewModal';
 import { EmptyState, PaginationBar, SectionCard, SeverityBadge, StatusPill } from '../components/ui/Primitives';
 
 export function ApprovalView({
   workspace,
+  initialApprovalId,
+  onSelectApprovalId,
   onInspectIP,
   onToast,
 }: {
   workspace: 'asoc' | 'soc';
+  initialApprovalId?: string;
+  onSelectApprovalId?: (id: string | null) => void;
   onInspectIP: (ip: string) => void;
   onToast: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
@@ -41,10 +51,11 @@ export function ApprovalView({
   const [searchQ, setSearchQ] = useState('');
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
+  const [selectedId, setSelectedId] = useState<string | null>(initialApprovalId ?? null);
 
   const [editing, setEditing] = useState(false);
   const [enlarged, setEnlarged] = useState(false);
+  const [pdfPreviewOpen, setPdfPreviewOpen] = useState(false);
   const [draftMD, setDraftMD] = useState('');
   const [draftCls, setDraftCls] = useState('True Positive');
   const [draftSev, setDraftSev] = useState('Medium');
@@ -52,6 +63,12 @@ export function ApprovalView({
 
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [purgeOpen, setPurgeOpen] = useState(false);
+
+  useEffect(() => {
+    if (initialApprovalId) {
+      setSelectedId(initialApprovalId);
+    }
+  }, [initialApprovalId]);
 
   useEffect(() => {
     setPage(1);
@@ -78,9 +95,10 @@ export function ApprovalView({
     queryKey: ['approvals', 'detail', activeId],
     queryFn: () => getApproval(activeId!),
     enabled: Boolean(activeId),
+    retry: 1,
   });
 
-  const detail = detailQ.data?.approval;
+  const detail = detailQ.data?.approval ?? items.find((x) => x.id === activeId) ?? null;
 
   useEffect(() => {
     if (detail) {
@@ -149,8 +167,16 @@ export function ApprovalView({
     mutationFn: checkApprovalDeadlines,
     onSuccess: (r) => {
       void qc.invalidateQueries({ queryKey: ['approvals'] });
-      onToast('info', `Sweep deadline: ${r.result.checked} dicek, ${r.result.expiredDeleted} expired dihapus, ${r.result.expiredPreserved} closed dipertahankan`);
+      if (r.result.checked === 0) {
+        onToast('info', 'Tidak ada case pending yang melewati batas deadline saat ini.');
+      } else {
+        onToast(
+          'info',
+          `Sweep deadline: ${r.result.checked} dicek, ${r.result.expiredDeleted} expired dihapus, ${r.result.expiredPreserved} closed dipertahankan`,
+        );
+      }
     },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal memeriksa deadline approval'),
   });
 
   const deleteMut = useMutation({
@@ -194,20 +220,51 @@ export function ApprovalView({
   const ips = extractIPsFromText(mdText);
 
   const renderDetailContent = () => {
+    if (detailQ.isLoading && !detail) {
+      return <div className="p-8 text-center text-xs font-mono-tabular text-[var(--muted)]">Memuat detail laporan...</div>;
+    }
     if (!detail) return null;
+    const pdfPreviewLink = reportPdfUrl('approval', detail.id, false);
+    const docxDownloadLink = reportDocxUrl('approval', detail.id);
+
     return (
       <>
+        {detailQ.isError && (
+          <div className="px-4 py-2 bg-[var(--amber-bg)] border-b border-[var(--amber-line)] text-xs text-[var(--amber)]">
+            {detailQ.error instanceof Error ? detailQ.error.message : 'Gagal sinkron detail terbaru — menampilkan cache daftar.'}
+          </div>
+        )}
         <div className="p-4 border-b border-[var(--line)] bg-[var(--surface-2)] space-y-3">
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0">
               <h2 className="text-base font-bold text-[var(--text)] font-display">{detail.caseName}</h2>
               <div className="text-xs font-mono-tabular text-[var(--muted)] mt-0.5">
-                {detail.tenant} · IRIS #{detail.irisCaseId || '-'} · Analis: {detail.createdByName || '-'}
+                {detail.tenant} · IRIS {formatIrisID(detail.irisCaseId)} · Analis: {detail.createdByName || '-'}
                 {detail.deadlineAt && ` · Deadline: ${new Date(detail.deadlineAt).toLocaleString('id-ID')}`}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setPdfPreviewOpen(true)}
+                title="Pratinjau PDF via Gotenberg"
+                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
+              >
+                <FileText className="w-3.5 h-3.5" />
+                Lihat PDF
+              </button>
+
+              <a
+                href={docxDownloadLink}
+                download
+                title="Unduh laporan format Microsoft Word (.docx)"
+                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
+              >
+                <Download className="w-3.5 h-3.5" />
+                DOCX
+              </a>
+
               <button
                 type="button"
                 onClick={() => setEnlarged((v) => !v)}
@@ -239,6 +296,14 @@ export function ApprovalView({
               </button>
             </div>
           </div>
+
+          <ReportPreviewModal
+            open={pdfPreviewOpen}
+            onClose={() => setPdfPreviewOpen(false)}
+            title={detail.caseName || `IRIS ${formatIrisID(detail.irisCaseId)}`}
+            pdfUrl={pdfPreviewLink}
+            docxUrl={docxDownloadLink}
+          />
 
           {editing && (
             <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
@@ -391,24 +456,27 @@ export function ApprovalView({
         <h1 className="text-[25px] font-bold tracking-tight text-[var(--text)] font-display">Approval</h1>
 
         <div className="flex flex-wrap items-center gap-2">
-          <div className="relative">
+          <search className="relative">
             <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-3 top-2.5" />
             <input
-              type="text"
+              type="search"
               value={searchQ}
               onChange={(e) => setSearchQ(e.target.value)}
               placeholder="Cari case atau IRIS..."
+              aria-label="Cari case atau IRIS"
               className="h-[36px] pl-8 pr-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs w-48"
             />
-          </div>
+          </search>
 
           <button
             type="button"
+            disabled={deadlineMut.isPending}
+            title="Periksa case pending yang sudah melewati batas deadline WIB lalu hapus case Open di IRIS (case Closed tetap dilindungi)."
             onClick={() => deadlineMut.mutate()}
-            className="h-[36px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium"
+            className="h-[36px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium disabled:opacity-60"
           >
-            <Clock className="w-3.5 h-3.5" />
-            Cek Deadline
+            <Clock className={`w-3.5 h-3.5 ${deadlineMut.isPending ? 'animate-spin' : ''}`} />
+            {deadlineMut.isPending ? 'Mengecek...' : 'Cek Deadline'}
           </button>
 
           <button
@@ -468,14 +536,17 @@ export function ApprovalView({
                     <button
                       key={a.id}
                       type="button"
-                      onClick={() => setSelectedId(a.id)}
+                      onClick={() => {
+                        setSelectedId(a.id);
+                        onSelectApprovalId?.(a.id);
+                      }}
                       className={`w-full text-left p-3.5 space-y-1.5 transition-colors ${
                         active ? 'bg-[var(--ws-accent-soft)]' : 'bg-[var(--surface)] hover:bg-[var(--surface-hover)]'
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="font-mono-tabular text-xs font-bold text-[var(--ws-accent-text)]">
-                          IRIS #{a.irisCaseId || '-'}
+                          IRIS {formatIrisID(a.irisCaseId)}
                         </span>
                         <div className="flex items-center gap-1">
                           <SeverityBadge severity={a.severity} />
