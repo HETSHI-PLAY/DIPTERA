@@ -1,4 +1,4 @@
-import { LogOut, Moon, PanelLeftClose, PanelLeftOpen, Search, ShieldCheck, Sun } from 'lucide-react';
+import { LogOut, Moon, Search, ShieldCheck, Sun } from 'lucide-react';
 import { avatarUrlForUser, type AuthUser } from '../../lib/api';
 import { UserAvatar } from '../ui/Primitives';
 
@@ -46,11 +46,6 @@ export function Topbar({
             <ShieldCheck className="w-4 h-4" />
           </span>
           <span className="text-base font-bold tracking-tight text-[var(--text)] font-display">Diptera</span>
-          {sidebarOpen ? (
-            <PanelLeftClose className="w-3.5 h-3.5 text-[var(--muted)] opacity-70 group-hover:opacity-100" />
-          ) : (
-            <PanelLeftOpen className="w-3.5 h-3.5 text-[var(--ws-accent-text)]" />
-          )}
         </button>
 
         {sandboxMode && (
@@ -76,7 +71,7 @@ export function Topbar({
         <div
           role="group"
           aria-label="Pilih Workspace"
-          className="inline-flex p-0.5 rounded-lg bg-[var(--control)] border border-[var(--line)]"
+          className="h-[36px] inline-flex items-center p-0.5 rounded-lg bg-[var(--control)] border border-[var(--line)]"
         >
           {(['asoc', 'soc'] as const).map((ws) => {
             const active = workspace === ws;
@@ -86,7 +81,7 @@ export function Topbar({
                 type="button"
                 aria-pressed={active}
                 onClick={() => onSwitchWorkspace(ws)}
-                className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors ${
+                className={`h-full px-3 inline-flex items-center justify-center rounded-md text-xs font-semibold transition-colors ${
                   active
                     ? 'bg-[var(--surface)] text-[var(--ws-accent-text)] shadow-xs'
                     : 'text-[var(--muted)] hover:text-[var(--text)]'
@@ -103,7 +98,7 @@ export function Topbar({
           onClick={onToggleTheme}
           aria-label="Ganti tema tampilan"
           title={theme === 'light' ? 'Mode Gelap' : 'Mode Terang'}
-          className="h-[36px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text-2)] transition-colors"
+          className="h-[36px] w-[36px] inline-flex items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text-2)] transition-colors"
         >
           {theme === 'light' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
         </button>
@@ -113,7 +108,7 @@ export function Topbar({
             type="button"
             onClick={onOpenAccount}
             title="Akun Saya (Foto Profil & Password)"
-            className="inline-flex items-center gap-2 px-2 py-1 rounded-lg hover:bg-[var(--surface-hover)] transition-colors text-left"
+            className="h-[36px] inline-flex items-center gap-2 px-2 rounded-lg hover:bg-[var(--surface-hover)] transition-colors text-left"
           >
             <UserAvatar displayName={user.displayName} avatarUrl={avatarUrlForUser(user)} size="sm" />
             <div className="hidden lg:block leading-tight">
@@ -126,7 +121,7 @@ export function Topbar({
             onClick={onLogout}
             title="Logout"
             aria-label="Logout"
-            className="p-2 rounded-lg border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--rose-bg)] hover:text-[var(--rose)] hover:border-[var(--rose-line)] text-[var(--text-2)] transition-colors"
+            className="h-[36px] w-[36px] inline-flex items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--rose-bg)] hover:text-[var(--rose)] hover:border-[var(--rose-line)] text-[var(--text-2)] transition-colors"
           >
             <LogOut className="w-3.5 h-3.5" />
           </button>

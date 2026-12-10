@@ -54,6 +54,7 @@ export function useDipteraSSE(enabled: boolean, onConsoleLog?: (entry: SSEConsol
     };
 
     es.addEventListener('queue.updated', refreshQueue);
+    es.addEventListener('queue.halted', refreshQueue);
     es.addEventListener('run.step', refreshQueue);
     es.addEventListener('counters.updated', () => void qc.invalidateQueries({ queryKey: ['counters'] }));
     es.addEventListener('history.updated', () => void qc.invalidateQueries({ queryKey: ['history'] }));

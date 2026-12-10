@@ -110,6 +110,17 @@ export interface CounterSnapshot {
   updatedBy: string;
 }
 
+export interface QueueFailsafeState {
+  haltOnFailure: boolean;
+  halted: boolean;
+  haltedAt?: string;
+  haltedByRunId?: string;
+  haltedTicket?: string;
+  haltedTenant?: string;
+  haltedReason?: string;
+  pausedBy?: string;
+}
+
 export interface PipelineRunSummary {
   id: string;
   workspace: 'asoc' | 'soc';
@@ -298,6 +309,8 @@ export interface ApprovalItem {
 export interface ApprovalListResult {
   items: ApprovalItem[];
   total: number;
+  limit?: number;
+  offset?: number;
   counts: {
     pending: number;
     approved: number;
@@ -453,6 +466,7 @@ export interface WazuhConfig {
   indexerUrl: string;
   username: string;
   password?: string;
+  clearPassword?: boolean;
   hasPassword?: boolean;
   indexPattern: string;
   verifyTls: boolean;
@@ -626,7 +640,9 @@ export const syncCounters = (payload: {
 }) => request<CounterSnapshot>('/api/counters/sync', { method: 'POST', body: JSON.stringify(payload) });
 
 export const listQueue = (workspace = 'all') =>
-  request<{ items: PipelineRunSummary[]; count: number }>(`/api/queue?workspace=${encodeURIComponent(workspace)}&limit=150`);
+  request<{ items: PipelineRunSummary[]; count: number; failsafe?: QueueFailsafeState }>(
+    `/api/queue?workspace=${encodeURIComponent(workspace)}&limit=150`,
+  );
 export const enqueueBatch = (payload: {
   workspace: string;
   gpuProfile: string;
@@ -634,6 +650,18 @@ export const enqueueBatch = (payload: {
   isDryRun?: boolean;
   jobs: Array<Record<string, unknown>>;
 }) => request<EnqueueBatchResult>('/api/queue/enqueue', { method: 'POST', body: JSON.stringify(payload) });
+export const resumeQueue = () =>
+  request<{ ok: boolean; failsafe: QueueFailsafeState }>('/api/queue/resume', { method: 'POST', body: JSON.stringify({}) });
+export const pauseQueue = (reason = '') =>
+  request<{ ok: boolean; failsafe: QueueFailsafeState }>('/api/queue/pause', {
+    method: 'POST',
+    body: JSON.stringify({ reason }),
+  });
+export const setQueueFailsafe = (haltOnFailure: boolean) =>
+  request<{ ok: boolean; failsafe: QueueFailsafeState }>('/api/queue/failsafe', {
+    method: 'PUT',
+    body: JSON.stringify({ haltOnFailure }),
+  });
 export const cancelRun = (id: string) => request<{ ok: boolean }>(`/api/queue/${id}/cancel`, { method: 'POST' });
 export const retryRun = (id: string) => request<{ ok: boolean }>(`/api/queue/${id}/retry`, { method: 'POST' });
 export const purgeQueue = (workspace: string, confirmPhrase: string) =>
@@ -672,6 +700,8 @@ export const listHistory = (
     q?: string;
     from?: string;
     to?: string;
+    limit?: number;
+    offset?: number;
   } = {},
 ) => {
   const sp = new URLSearchParams();
@@ -682,8 +712,9 @@ export const listHistory = (
   if (params.q) sp.set('q', params.q);
   if (params.from) sp.set('from', params.from);
   if (params.to) sp.set('to', params.to);
-  sp.set('limit', '150');
-  return request<{ items: HistoryEntry[] }>(`/api/history?${sp.toString()}`);
+  sp.set('limit', String(params.limit ?? 10));
+  sp.set('offset', String(params.offset ?? 0));
+  return request<{ items: HistoryEntry[]; total: number; limit: number; offset: number }>(`/api/history?${sp.toString()}`);
 };
 export const getHistory = (id: string) => request<HistoryEntry>(`/api/history/${id}`);
 export const deleteHistory = (id: string) => request<{ ok: boolean }>(`/api/history/${id}`, { method: 'DELETE' });
@@ -694,11 +725,15 @@ export const completeRejection = (id: string) =>
 
 // ---------- Approvals ----------
 
-export const listApprovals = (params: { workspace?: string; status?: string; q?: string } = {}) => {
+export const listApprovals = (
+  params: { workspace?: string; status?: string; q?: string; limit?: number; offset?: number } = {},
+) => {
   const sp = new URLSearchParams();
   if (params.workspace) sp.set('workspace', params.workspace);
   if (params.status) sp.set('status', params.status);
   if (params.q) sp.set('q', params.q);
+  sp.set('limit', String(params.limit ?? 10));
+  sp.set('offset', String(params.offset ?? 0));
   return request<ApprovalListResult>(`/api/approvals?${sp.toString()}`);
 };
 export const getApproval = (id: string) => request<{ ok: boolean; approval: ApprovalItem }>(`/api/approvals/${id}`);

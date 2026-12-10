@@ -230,7 +230,7 @@ func (c *Client) LogTimeline(ctx context.Context, caseID, title, rawDesc string)
 		"event_title":            title,
 		"event_raw":              rawDesc,
 		"event_content":          rawDesc,
-		"event_source":           "Diptera v3 Standalone",
+		"event_source":           "Diptera v3",
 		"event_assets":           []any{},
 		"event_iocs":             []any{},
 		"event_category_id":      "6",

@@ -1,4 +1,4 @@
-import { AlertTriangle, CheckCircle2, Info, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, ChevronLeft, ChevronRight, Info, X } from 'lucide-react';
 import { useEffect, type ReactNode } from 'react';
 
 export function SeverityBadge({ severity }: { severity?: string }) {
@@ -215,6 +215,119 @@ export function ToastStack({
           </div>
         );
       })}
+    </div>
+  );
+}
+
+export function PaginationBar({
+  total,
+  page,
+  pageSize,
+  onPageChange,
+  onPageSizeChange,
+  pageSizeOptions = [10, 25, 50, 100],
+  compact = false,
+}: {
+  total: number;
+  page: number;
+  pageSize: number;
+  onPageChange: (nextPage: number) => void;
+  onPageSizeChange: (nextSize: number) => void;
+  pageSizeOptions?: number[];
+  compact?: boolean;
+}) {
+  const totalPages = Math.max(1, Math.ceil(total / pageSize));
+  const safePage = Math.min(Math.max(1, page), totalPages);
+  const start = total === 0 ? 0 : (safePage - 1) * pageSize + 1;
+  const end = Math.min(total, safePage * pageSize);
+
+  const pageNumbers = (() => {
+    if (totalPages <= 5 || compact) {
+      const maxWin = compact ? 3 : 5;
+      let s = Math.max(1, safePage - Math.floor(maxWin / 2));
+      const e = Math.min(totalPages, s + maxWin - 1);
+      s = Math.max(1, e - maxWin + 1);
+      const arr: Array<number | 'ellipsis'> = [];
+      for (let i = s; i <= e; i++) arr.push(i);
+      return arr;
+    }
+    const arr: Array<number | 'ellipsis'> = [1];
+    if (safePage > 3) arr.push('ellipsis');
+    const midStart = Math.max(2, safePage - 1);
+    const midEnd = Math.min(totalPages - 1, safePage + 1);
+    for (let i = midStart; i <= midEnd; i++) arr.push(i);
+    if (safePage < totalPages - 2) arr.push('ellipsis');
+    if (totalPages > 1) arr.push(totalPages);
+    return arr;
+  })();
+
+  return (
+    <div
+      className={`flex flex-wrap items-center justify-between gap-2 border-t border-[var(--line)] bg-[var(--surface-2)] text-xs ${
+        compact ? 'px-3 py-2.5' : 'px-4 py-3'
+      }`}
+    >
+      <div className="flex items-center gap-2 font-mono-tabular text-[var(--muted)]">
+        <span>
+          {compact ? `${start}–${end} / ${total}` : `Menampilkan ${start}–${end} dari ${total} case`}
+        </span>
+        <select
+          aria-label="Jumlah item per halaman"
+          value={pageSize}
+          onChange={(e) => onPageSizeChange(Number(e.target.value))}
+          className="h-[30px] px-2 rounded-md border border-[var(--line-strong)] bg-[var(--surface)] text-xs text-[var(--text)] font-mono-tabular"
+        >
+          {pageSizeOptions.map((n) => (
+            <option key={n} value={n}>
+              {n} / hal
+            </option>
+          ))}
+        </select>
+      </div>
+
+      <div className="inline-flex items-center gap-1 font-mono-tabular">
+        <button
+          type="button"
+          disabled={safePage <= 1}
+          onClick={() => onPageChange(safePage - 1)}
+          aria-label="Halaman sebelumnya"
+          className="h-[30px] px-2 inline-flex items-center justify-center rounded-md border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[var(--text-2)] disabled:opacity-40"
+        >
+          <ChevronLeft className="w-3.5 h-3.5" />
+        </button>
+
+        {pageNumbers.map((item, idx) =>
+          item === 'ellipsis' ? (
+            <span key={`e-${idx}`} className="px-1.5 text-[var(--muted)]">
+              ...
+            </span>
+          ) : (
+            <button
+              key={item}
+              type="button"
+              onClick={() => onPageChange(item)}
+              aria-current={item === safePage ? 'page' : undefined}
+              className={`h-[30px] min-w-[30px] px-2 inline-flex items-center justify-center rounded-md border text-xs font-semibold transition-colors ${
+                item === safePage
+                  ? 'bg-[var(--primary-bg)] text-[var(--primary-ink)] border-[var(--primary-bg)]'
+                  : 'border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[var(--text-2)]'
+              }`}
+            >
+              {item}
+            </button>
+          ),
+        )}
+
+        <button
+          type="button"
+          disabled={safePage >= totalPages}
+          onClick={() => onPageChange(safePage + 1)}
+          aria-label="Halaman berikutnya"
+          className="h-[30px] px-2 inline-flex items-center justify-center rounded-md border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[var(--text-2)] disabled:opacity-40"
+        >
+          <ChevronRight className="w-3.5 h-3.5" />
+        </button>
+      </div>
     </div>
   );
 }

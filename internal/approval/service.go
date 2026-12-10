@@ -65,6 +65,8 @@ type ApprovalItem struct {
 type ApprovalListResult struct {
 	Items  []ApprovalItem `json:"items"`
 	Total  int            `json:"total"`
+	Limit  int            `json:"limit"`
+	Offset int            `json:"offset"`
 	Counts ApprovalCounts `json:"counts"`
 }
 
@@ -179,12 +181,20 @@ func (s *Service) Wait() {
 	}
 }
 
-// List queries approvals filtered by workspace, status, and search query, plus global status counts.
+// List queries approvals filtered by workspace, status, and search query, plus status counts.
 func (s *Service) List(ctx context.Context, workspace, status, qStr string, limit int) (ApprovalListResult, error) {
-	if limit <= 0 || limit > 300 {
-		limit = 100
+	return s.ListPaginated(ctx, workspace, status, qStr, limit, 0)
+}
+
+// ListPaginated queries approvals with server-side limit/offset pagination, filtered total count, and workspace status counts.
+func (s *Service) ListPaginated(ctx context.Context, workspace, status, qStr string, limit, offset int) (ApprovalListResult, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 10
 	}
-	res := ApprovalListResult{Items: []ApprovalItem{}}
+	if offset < 0 {
+		offset = 0
+	}
+	res := ApprovalListResult{Items: []ApprovalItem{}, Limit: limit, Offset: offset}
 
 	where := []string{"1=1"}
 	args := []any{}
@@ -208,7 +218,13 @@ func (s *Service) List(ctx context.Context, workspace, status, qStr string, limi
 		idx++
 	}
 
-	args = append(args, limit)
+	whereSQL := strings.Join(where, " AND ")
+	countQ := fmt.Sprintf(`SELECT COUNT(*) FROM approvals WHERE %s`, whereSQL)
+	if err := s.pool.QueryRow(ctx, countQ, args...).Scan(&res.Total); err != nil {
+		return res, err
+	}
+
+	queryArgs := append(append([]any(nil), args...), limit, offset)
 	sqlQ := fmt.Sprintf(`
 		SELECT id, workspace, status, COALESCE(job_id,''), COALESCE(iris_case_id,''), COALESCE(case_name,''),
 		       COALESCE(tenant,''), COALESCE(severity,''), COALESCE(created_by_user_id,''), COALESCE(created_by_name,''),
@@ -217,9 +233,9 @@ func (s *Service) List(ctx context.Context, workspace, status, qStr string, limi
 		FROM approvals
 		WHERE %s
 		ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
-		LIMIT $%d`, strings.Join(where, " AND "), idx)
+		LIMIT $%d OFFSET $%d`, whereSQL, idx, idx+1)
 
-	rows, err := s.pool.Query(ctx, sqlQ, args...)
+	rows, err := s.pool.Query(ctx, sqlQ, queryArgs...)
 	if err != nil {
 		return res, err
 	}
@@ -235,9 +251,14 @@ func (s *Service) List(ctx context.Context, workspace, status, qStr string, limi
 	if err := rows.Err(); err != nil {
 		return res, err
 	}
-	res.Total = len(res.Items)
 
-	cRows, err := s.pool.Query(ctx, `SELECT status, COUNT(*) FROM approvals GROUP BY status`)
+	countWhere := ""
+	countArgs := []any{}
+	if ws != "" && ws != "all" {
+		countWhere = " WHERE workspace = $1"
+		countArgs = append(countArgs, db.NormalizeWorkspace(ws))
+	}
+	cRows, err := s.pool.Query(ctx, `SELECT status, COUNT(*) FROM approvals`+countWhere+` GROUP BY status`, countArgs...)
 	if err == nil {
 		for cRows.Next() {
 			var k string

@@ -25,7 +25,7 @@ import {
 } from '../lib/api';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
 import { PurgeConfirmModal } from '../components/ui/PurgeConfirmModal';
-import { EmptyState, SectionCard, SeverityBadge, StatusPill } from '../components/ui/Primitives';
+import { EmptyState, PaginationBar, SectionCard, SeverityBadge, StatusPill } from '../components/ui/Primitives';
 
 export function ApprovalView({
   workspace,
@@ -39,6 +39,8 @@ export function ApprovalView({
   const qc = useQueryClient();
   const [statusFilter, setStatusFilter] = useState<'pending' | 'all' | 'approved' | 'rejected' | 'expired'>('pending');
   const [searchQ, setSearchQ] = useState('');
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const [editing, setEditing] = useState(false);
@@ -51,13 +53,25 @@ export function ApprovalView({
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [purgeOpen, setPurgeOpen] = useState(false);
 
+  useEffect(() => {
+    setPage(1);
+  }, [workspace, statusFilter, searchQ, pageSize]);
+
   const listQ = useQuery({
-    queryKey: ['approvals', workspace, statusFilter, searchQ],
-    queryFn: () => listApprovals({ workspace, status: statusFilter, q: searchQ }),
+    queryKey: ['approvals', workspace, statusFilter, searchQ, page, pageSize],
+    queryFn: () =>
+      listApprovals({
+        workspace,
+        status: statusFilter,
+        q: searchQ,
+        limit: pageSize,
+        offset: (page - 1) * pageSize,
+      }),
     refetchInterval: 10000,
   });
 
   const items = listQ.data?.items ?? [];
+  const total = listQ.data?.total ?? items.length;
   const activeId = selectedId && items.some((x) => x.id === selectedId) ? selectedId : items[0]?.id ?? null;
 
   const detailQ = useQuery({
@@ -446,39 +460,51 @@ export function ApprovalView({
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-12">
             {/* Master List */}
-            <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[var(--line)] divide-y divide-[var(--line)] max-h-[700px] overflow-y-auto bg-[var(--surface-2)]">
-              {items.map((a) => {
-                const active = activeId === a.id;
-                return (
-                  <button
-                    key={a.id}
-                    type="button"
-                    onClick={() => setSelectedId(a.id)}
-                    className={`w-full text-left p-3.5 space-y-1.5 transition-colors ${
-                      active ? 'bg-[var(--ws-accent-soft)]' : 'bg-[var(--surface)] hover:bg-[var(--surface-hover)]'
-                    }`}
-                  >
-                    <div className="flex items-center justify-between gap-2">
-                      <span className="font-mono-tabular text-xs font-bold text-[var(--ws-accent-text)]">
-                        IRIS #{a.irisCaseId || '-'}
-                      </span>
-                      <div className="flex items-center gap-1">
-                        <SeverityBadge severity={a.severity} />
-                        <StatusPill status={a.status} />
+            <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[var(--line)] bg-[var(--surface-2)] flex flex-col justify-between max-h-[700px]">
+              <div className="divide-y divide-[var(--line)] overflow-y-auto flex-1">
+                {items.map((a) => {
+                  const active = activeId === a.id;
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      onClick={() => setSelectedId(a.id)}
+                      className={`w-full text-left p-3.5 space-y-1.5 transition-colors ${
+                        active ? 'bg-[var(--ws-accent-soft)]' : 'bg-[var(--surface)] hover:bg-[var(--surface-hover)]'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="font-mono-tabular text-xs font-bold text-[var(--ws-accent-text)]">
+                          IRIS #{a.irisCaseId || '-'}
+                        </span>
+                        <div className="flex items-center gap-1">
+                          <SeverityBadge severity={a.severity} />
+                          <StatusPill status={a.status} />
+                        </div>
                       </div>
-                    </div>
-                    <div className="text-xs font-semibold text-[var(--text)] line-clamp-2">{a.caseName}</div>
-                    <div className="flex items-center justify-between text-xs font-mono-tabular text-[var(--muted)]">
-                      <span>
-                        {a.tenant || '-'} · Rev {a.revisionCount}
-                      </span>
-                      <span>
-                        {a.deadlineAt ? `${new Date(a.deadlineAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB` : '-'}
-                      </span>
-                    </div>
-                  </button>
-                );
-              })}
+                      <div className="text-xs font-semibold text-[var(--text)] line-clamp-2">{a.caseName}</div>
+                      <div className="flex items-center justify-between text-xs font-mono-tabular text-[var(--muted)]">
+                        <span>
+                          {a.tenant || '-'} · Rev {a.revisionCount}
+                        </span>
+                        <span>
+                          {a.deadlineAt ? `${new Date(a.deadlineAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB` : '-'}
+                        </span>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+              {total > 0 && (
+                <PaginationBar
+                  compact
+                  total={total}
+                  page={page}
+                  pageSize={pageSize}
+                  onPageChange={setPage}
+                  onPageSizeChange={(n) => setPageSize(n)}
+                />
+              )}
             </div>
 
             {/* Detail Pane */}

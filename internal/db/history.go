@@ -154,15 +154,11 @@ func ListHistory(ctx context.Context, pool *pgxpool.Pool, workspace, tenant, qSt
 
 // ListHistoryFiltered queries history_entries with full-text report body search, date/time range, mode, and creator filters.
 func ListHistoryFiltered(ctx context.Context, pool *pgxpool.Pool, f HistoryFilter) ([]HistoryEntry, error) {
-	limit := f.Limit
-	if limit <= 0 || limit > 500 {
-		limit = 100
-	}
-	offset := f.Offset
-	if offset < 0 {
-		offset = 0
-	}
+	items, _, err := ListHistoryPaginated(ctx, pool, f)
+	return items, err
+}
 
+func buildHistoryWhere(f HistoryFilter) (string, []any, int) {
 	where := []string{"1=1"}
 	args := []any{}
 	idx := 1
@@ -211,8 +207,29 @@ func ListHistoryFiltered(ctx context.Context, pool *pgxpool.Pool, f HistoryFilte
 		args = append(args, "%"+q+"%")
 		idx++
 	}
+	return strings.Join(where, " AND "), args, idx
+}
 
-	args = append(args, limit, offset)
+// ListHistoryPaginated queries history_entries with pagination and returns matching items alongside total filtered count.
+func ListHistoryPaginated(ctx context.Context, pool *pgxpool.Pool, f HistoryFilter) ([]HistoryEntry, int, error) {
+	limit := f.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 10
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+
+	whereSQL, baseArgs, idx := buildHistoryWhere(f)
+
+	var total int
+	countQ := fmt.Sprintf(`SELECT COUNT(*) FROM history_entries WHERE %s`, whereSQL)
+	if err := pool.QueryRow(ctx, countQ, baseArgs...).Scan(&total); err != nil {
+		return nil, 0, err
+	}
+
+	queryArgs := append(append([]any(nil), baseArgs...), limit, offset)
 	sqlQ := fmt.Sprintf(`
 		SELECT id, workspace, mode, COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
 		       COALESCE(case_name,''), COALESCE(severity,''), COALESCE(status,''),
@@ -221,14 +238,15 @@ func ListHistoryFiltered(ctx context.Context, pool *pgxpool.Pool, f HistoryFilte
 		FROM history_entries
 		WHERE %s
 		ORDER BY created_at DESC
-		LIMIT $%d OFFSET $%d`, strings.Join(where, " AND "), idx, idx+1)
+		LIMIT $%d OFFSET $%d`, whereSQL, idx, idx+1)
 
-	rows, err := pool.Query(ctx, sqlQ, args...)
+	rows, err := pool.Query(ctx, sqlQ, queryArgs...)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer rows.Close()
 
+	q := strings.TrimSpace(f.Query)
 	out := []HistoryEntry{}
 	for rows.Next() {
 		var h HistoryEntry
@@ -238,7 +256,7 @@ func ListHistoryFiltered(ctx context.Context, pool *pgxpool.Pool, f HistoryFilte
 			&h.CaseName, &h.Severity, &h.Status, &h.CreatedByUserID, &h.CreatedByName,
 			&h.ReviewedByName, &h.ApprovalStatus, &dataRaw, &h.CreatedAt, &h.UpdatedAt,
 		); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		h.Data = map[string]any{}
 		if len(dataRaw) > 0 {
@@ -252,7 +270,7 @@ func ListHistoryFiltered(ctx context.Context, pool *pgxpool.Pool, f HistoryFilte
 		}
 		out = append(out, h)
 	}
-	return out, rows.Err()
+	return out, total, rows.Err()
 }
 
 // GetHistory fetches a single history entry by ID.

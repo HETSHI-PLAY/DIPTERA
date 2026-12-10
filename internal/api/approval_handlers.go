@@ -21,7 +21,14 @@ func handleApprovalsList(deps Dependencies) http.HandlerFunc {
 		}
 		q := r.URL.Query()
 		limit, _ := strconv.Atoi(q.Get("limit"))
-		res, err := deps.Approvals.List(r.Context(), q.Get("workspace"), q.Get("status"), q.Get("q"), limit)
+		offset, _ := strconv.Atoi(q.Get("offset"))
+		if limit <= 0 {
+			limit = 10
+		}
+		if offset < 0 {
+			offset = 0
+		}
+		res, err := deps.Approvals.ListPaginated(r.Context(), q.Get("workspace"), q.Get("status"), q.Get("q"), limit, offset)
 		if err != nil {
 			writeError(w, err)
 			return

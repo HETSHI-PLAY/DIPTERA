@@ -341,7 +341,7 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
               {sortedLeaderboard.map((u, idx) => (
                 <div
                   key={u.userId}
-                  className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3 flex flex-wrap items-center justify-between gap-3"
+                  className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3"
                 >
                   <div className="flex items-center gap-3 min-w-0">
                     <RankMedalSVG rank={idx + 1} />
@@ -354,19 +354,22 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center gap-3 text-xs font-mono-tabular">
-                    <span className="px-2 py-1 rounded-lg bg-[var(--surface)] border border-[var(--line)]">
-                      <strong>{u.alertsSubmitted}</strong> <span className="text-[var(--muted)]">Alert</span>
+                  <div className="grid grid-cols-2 sm:grid-cols-[116px_86px_80px_76px] gap-2 shrink-0 text-xs font-mono-tabular">
+                    <span className="w-full inline-flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--surface)] border border-[var(--line)] tabular-nums">
+                      <strong>{u.alertsSubmitted}</strong>
+                      <span className="text-[var(--muted)]">Alert</span>
                     </span>
-                    <span className="px-2 py-1 rounded-lg bg-[var(--surface)] border border-[var(--line)]">
-                      <strong>{u.casesCreated}</strong> <span className="text-[var(--muted)]">Case</span>
+                    <span className="w-full inline-flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--surface)] border border-[var(--line)] tabular-nums">
+                      <strong>{u.casesCreated}</strong>
+                      <span className="text-[var(--muted)]">Case</span>
                     </span>
-                    <span className="px-2 py-1 rounded-lg bg-[var(--surface)] border border-[var(--line)]">
-                      <strong>{u.reviewsCompleted}</strong> <span className="text-[var(--muted)]">Rev</span>
+                    <span className="w-full inline-flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-lg bg-[var(--surface)] border border-[var(--line)] tabular-nums">
+                      <strong>{u.reviewsCompleted}</strong>
+                      <span className="text-[var(--muted)]">Rev</span>
                     </span>
-                    <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-[var(--amber-bg)] text-[var(--amber)] border border-[var(--amber-line)] font-semibold">
+                    <span className="w-full inline-flex items-center justify-between gap-1.5 px-2.5 py-1 rounded-full bg-[var(--amber-bg)] text-[var(--amber)] border border-[var(--amber-line)] font-semibold tabular-nums">
                       <MiniShieldSVG lit={u.streak.streakStatus === 'lit'} />
-                      {u.streak.currentStreak}d
+                      <span>{u.streak.currentStreak}d</span>
                     </span>
                   </div>
                 </div>

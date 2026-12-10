@@ -32,23 +32,38 @@ type DeliveryTrigger interface {
 	DeliverRun(ctx context.Context, runID string) error
 }
 
+// QueueFailsafeState controls automatic halt-on-failure and manual pause/resume for the worker dispatcher.
+type QueueFailsafeState struct {
+	HaltOnFailure bool   `json:"haltOnFailure"`
+	Halted        bool   `json:"halted"`
+	HaltedAt      string `json:"haltedAt,omitempty"`
+	HaltedByRunID string `json:"haltedByRunId,omitempty"`
+	HaltedTicket  string `json:"haltedTicket,omitempty"`
+	HaltedTenant  string `json:"haltedTenant,omitempty"`
+	HaltedReason  string `json:"haltedReason,omitempty"`
+	PausedBy      string `json:"pausedBy,omitempty"`
+}
+
 // Worker executes queued pipeline_runs in the background with per-GPU scheduling and crash recovery.
 type Worker struct {
-	pool       *pgxpool.Pool
-	cfg        config.Config
-	sandboxFn  func() bool
-	sched      *ai.GPUScheduler
-	ollama     *ai.OllamaClient
-	enricher   *enrich.Enricher
-	iris       *iris.Client
-	sseHub     *sse.Hub
-	console    *console.RingBuffer
-	delivery   DeliveryTrigger
-	workerID   string
-	kickCh     chan struct{}
-	wg         sync.WaitGroup
-	activeMu   sync.Mutex
-	activeRuns map[string]context.CancelFunc
+	pool           *pgxpool.Pool
+	cfg            config.Config
+	sandboxFn      func() bool
+	sched          *ai.GPUScheduler
+	ollama         *ai.OllamaClient
+	enricher       *enrich.Enricher
+	iris           *iris.Client
+	sseHub         *sse.Hub
+	console        *console.RingBuffer
+	delivery       DeliveryTrigger
+	workerID       string
+	kickCh         chan struct{}
+	wg             sync.WaitGroup
+	activeMu       sync.Mutex
+	activeRuns     map[string]context.CancelFunc
+	failsafeMu     sync.Mutex
+	failsafeLoaded bool
+	failsafeState  QueueFailsafeState
 }
 
 // SetConsole wires the Console RingBuffer for live error and lifecycle visibility.
@@ -111,16 +126,17 @@ func NewWorker(
 	buf := make([]byte, 4)
 	_, _ = rand.Read(buf)
 	return &Worker{
-		pool:       pool,
-		cfg:        cfg,
-		sched:      sched,
-		ollama:     ollama,
-		enricher:   enricher,
-		iris:       irisClient,
-		sseHub:     sseHub,
-		workerID:   "worker_" + hex.EncodeToString(buf),
-		kickCh:     make(chan struct{}, 16),
-		activeRuns: make(map[string]context.CancelFunc),
+		pool:          pool,
+		cfg:           cfg,
+		sched:         sched,
+		ollama:        ollama,
+		enricher:      enricher,
+		iris:          irisClient,
+		sseHub:        sseHub,
+		workerID:      "worker_" + hex.EncodeToString(buf),
+		kickCh:        make(chan struct{}, 16),
+		activeRuns:    make(map[string]context.CancelFunc),
+		failsafeState: QueueFailsafeState{HaltOnFailure: true},
 	}
 }
 
@@ -212,8 +228,11 @@ func (w *Worker) recoverExpiredLeases(ctx context.Context) {
 }
 
 func (w *Worker) drainQueue(ctx context.Context) {
+	if w.GetFailsafeState(ctx).Halted {
+		return
+	}
 	for i := 0; i < 8; i++ {
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || w.GetFailsafeState(ctx).Halted {
 			return
 		}
 		run, err := w.claimNextRun(ctx)
@@ -376,7 +395,7 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 			CaseSocID:   nonEmptyStr(run.TicketNumber, run.ID),
 			CustomerID:  caseCtx.CustomerID,
 			CaseName:    caseCtx.CaseName,
-			Description: "Diproses otomatis oleh Diptera v3 Standalone Engine.",
+			Description: "Diproses otomatis oleh Diptera v3 Engine.",
 			SeverityID:  caseCtx.SeverityID,
 		})
 		if err != nil {
@@ -678,9 +697,163 @@ func (w *Worker) failRun(ctx context.Context, run claimedRun, msg string) {
 			"cause":  msg,
 		})
 	}
+	w.haltOnRunFailure(bg, run, msg)
 	if w.sseHub != nil {
 		w.sseHub.Publish("queue.updated", map[string]any{"runId": run.ID, "status": "failed", "error": msg})
 	}
+}
+
+func (w *Worker) loadFailsafeLocked(ctx context.Context) {
+	if w.failsafeLoaded {
+		return
+	}
+	w.failsafeState = QueueFailsafeState{HaltOnFailure: true}
+	if w.pool != nil {
+		var raw []byte
+		if err := w.pool.QueryRow(ctx, `SELECT value_json FROM pipeline_configs WHERE key = 'queue_failsafe'`).Scan(&raw); err == nil && len(raw) > 0 {
+			var saved QueueFailsafeState
+			if json.Unmarshal(raw, &saved) == nil {
+				w.failsafeState = saved
+			}
+		}
+	}
+	w.failsafeLoaded = true
+}
+
+func (w *Worker) persistFailsafeLocked(ctx context.Context, actor string) error {
+	if w.pool == nil {
+		return nil
+	}
+	b, err := json.Marshal(w.failsafeState)
+	if err != nil {
+		return err
+	}
+	_, err = w.pool.Exec(ctx, `
+		INSERT INTO pipeline_configs (key, value_json, updated_by, updated_at)
+		VALUES ('queue_failsafe', $1::jsonb, NULLIF($2,''), NOW())
+		ON CONFLICT (key) DO UPDATE SET
+			value_json = EXCLUDED.value_json,
+			updated_by = EXCLUDED.updated_by,
+			updated_at = NOW()`, string(b), strings.TrimSpace(actor))
+	return err
+}
+
+// GetFailsafeState returns the current queue failsafe configuration and halt state.
+func (w *Worker) GetFailsafeState(ctx context.Context) QueueFailsafeState {
+	if w == nil {
+		return QueueFailsafeState{HaltOnFailure: true}
+	}
+	w.failsafeMu.Lock()
+	defer w.failsafeMu.Unlock()
+	w.loadFailsafeLocked(ctx)
+	return w.failsafeState
+}
+
+func (w *Worker) haltOnRunFailure(ctx context.Context, run claimedRun, msg string) {
+	if w == nil {
+		return
+	}
+	w.failsafeMu.Lock()
+	w.loadFailsafeLocked(ctx)
+	if !w.failsafeState.HaltOnFailure {
+		w.failsafeMu.Unlock()
+		return
+	}
+	w.failsafeState.Halted = true
+	w.failsafeState.HaltedAt = time.Now().UTC().Format(time.RFC3339)
+	w.failsafeState.HaltedByRunID = run.ID
+	w.failsafeState.HaltedTicket = run.TicketNumber
+	w.failsafeState.HaltedTenant = run.Tenant
+	w.failsafeState.HaltedReason = msg
+	w.failsafeState.PausedBy = "failsafe"
+	state := w.failsafeState
+	_ = w.persistFailsafeLocked(ctx, "failsafe")
+	w.failsafeMu.Unlock()
+
+	if w.console != nil {
+		w.console.Log("warn", "queue", "Failsafe menghentikan antrean otomatis karena job gagal", map[string]any{
+			"runId":  run.ID,
+			"ticket": run.TicketNumber,
+			"tenant": run.Tenant,
+			"reason": msg,
+		})
+	}
+	if w.sseHub != nil {
+		w.sseHub.Publish("queue.halted", state)
+	}
+}
+
+// ResumeQueue clears any failsafe or manual pause state and kicks the worker dispatcher.
+func (w *Worker) ResumeQueue(ctx context.Context, actor string) (QueueFailsafeState, error) {
+	if w == nil {
+		return QueueFailsafeState{HaltOnFailure: true}, nil
+	}
+	w.failsafeMu.Lock()
+	w.loadFailsafeLocked(ctx)
+	w.failsafeState.Halted = false
+	w.failsafeState.HaltedAt = ""
+	w.failsafeState.HaltedByRunID = ""
+	w.failsafeState.HaltedTicket = ""
+	w.failsafeState.HaltedTenant = ""
+	w.failsafeState.HaltedReason = ""
+	w.failsafeState.PausedBy = ""
+	err := w.persistFailsafeLocked(ctx, actor)
+	state := w.failsafeState
+	w.failsafeMu.Unlock()
+	if err == nil {
+		w.Kick()
+		if w.console != nil {
+			w.console.Log("info", "queue", "Antrean dilanjutkan oleh operator", map[string]any{"actor": actor})
+		}
+		if w.sseHub != nil {
+			w.sseHub.Publish("queue.updated", map[string]any{"resumed": true, "actor": actor})
+		}
+	}
+	return state, err
+}
+
+// PauseQueue manually pauses claiming of subsequent queued jobs until resumed.
+func (w *Worker) PauseQueue(ctx context.Context, actor, reason string) (QueueFailsafeState, error) {
+	if w == nil {
+		return QueueFailsafeState{HaltOnFailure: true}, nil
+	}
+	r := strings.TrimSpace(reason)
+	if r == "" {
+		r = "Antrean dijeda manual oleh operator"
+	}
+	w.failsafeMu.Lock()
+	w.loadFailsafeLocked(ctx)
+	w.failsafeState.Halted = true
+	w.failsafeState.HaltedAt = time.Now().UTC().Format(time.RFC3339)
+	w.failsafeState.HaltedByRunID = ""
+	w.failsafeState.HaltedTicket = ""
+	w.failsafeState.HaltedTenant = ""
+	w.failsafeState.HaltedReason = r
+	w.failsafeState.PausedBy = actor
+	err := w.persistFailsafeLocked(ctx, actor)
+	state := w.failsafeState
+	w.failsafeMu.Unlock()
+	if err == nil && w.sseHub != nil {
+		w.sseHub.Publish("queue.halted", state)
+	}
+	return state, err
+}
+
+// SetHaltOnFailure toggles automatic queue halting when a job fails.
+func (w *Worker) SetHaltOnFailure(ctx context.Context, enabled bool, actor string) (QueueFailsafeState, error) {
+	if w == nil {
+		return QueueFailsafeState{HaltOnFailure: enabled}, nil
+	}
+	w.failsafeMu.Lock()
+	w.loadFailsafeLocked(ctx)
+	w.failsafeState.HaltOnFailure = enabled
+	err := w.persistFailsafeLocked(ctx, actor)
+	state := w.failsafeState
+	w.failsafeMu.Unlock()
+	if err == nil && w.sseHub != nil {
+		w.sseHub.Publish("queue.updated", map[string]any{"haltOnFailure": enabled})
+	}
+	return state, err
 }
 
 func (w *Worker) recordStep(ctx context.Context, runID, stepKey, status string, durMS int64, gpuUsed, modelUsed string, tokPerSec float64, inputMap map[string]any, promptSent, rawOut, errMsg string) {

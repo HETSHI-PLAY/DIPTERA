@@ -274,17 +274,64 @@ func BuildHitQuery(req HitsRequest) (map[string]any, string, error) {
 	return body, sevSummary, nil
 }
 
-// TestConnection checks OpenSearch cluster reachability via a size=0 query.
+// TestConnection checks OpenSearch cluster reachability via a lightweight _count query (matching Diptera v2/Arbiter).
 func (c *Client) TestConnection(ctx context.Context) (int64, error) {
 	if err := c.validateURL(); err != nil {
 		return 0, err
 	}
-	body := map[string]any{"size": 0, "track_total_hits": true, "query": map[string]any{"match_all": map[string]any{}}}
-	res, err := c.queryIndexAggs(ctx, c.cfg.IndexPattern, body)
+	pattern := strings.TrimSpace(c.cfg.IndexPattern)
+	if pattern == "" {
+		pattern = "wazuh-alerts-*"
+	}
+	if !indexPatternRe.MatchString(pattern) {
+		return 0, fmt.Errorf("pola indeks tidak valid: %s", pattern)
+	}
+	body := map[string]any{"query": map[string]any{"match_all": map[string]any{}}}
+	payload, err := json.Marshal(body)
 	if err != nil {
 		return 0, err
 	}
-	return res.total, nil
+	endpoint := strings.TrimRight(c.cfg.IndexerURL, "/") + "/" + encodeIndexPattern(pattern) + "/_count?ignore_unavailable=true&allow_no_indices=true"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Accept", "application/json")
+	if c.cfg.Username != "" {
+		req.SetBasicAuth(c.cfg.Username, c.cfg.Password)
+	}
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("koneksi wazuh gagal: %w", err)
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
+	if err != nil {
+		return 0, err
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		return 0, errors.New("autentikasi wazuh ditolak")
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if reason := extractOpenSearchError(raw); reason != "" {
+			return 0, fmt.Errorf("wazuh HTTP %d (%s)", resp.StatusCode, reason)
+		}
+		return 0, fmt.Errorf("wazuh HTTP %d", resp.StatusCode)
+	}
+
+	var parsed struct {
+		Count *int64 `json:"count"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil || parsed.Count == nil {
+		return 0, errors.New("respons wazuh _count bukan JSON yang valid")
+	}
+	if *parsed.Count < 0 {
+		return 0, nil
+	}
+	return *parsed.Count, nil
 }
 
 // QueryHits aggregates total alert hits, severity breakdown, top 5 agents, and top 5 rules across selected tenant indices (strictly size=0).
@@ -457,7 +504,7 @@ func (c *Client) queryIndexAggs(ctx context.Context, pattern string, body map[st
 	if err != nil {
 		return out, err
 	}
-	endpoint := strings.TrimRight(c.cfg.IndexerURL, "/") + "/" + pattern + "/_search"
+	endpoint := strings.TrimRight(c.cfg.IndexerURL, "/") + "/" + encodeIndexPattern(pattern) + "/_search?ignore_unavailable=true&allow_no_indices=true"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
 		return out, err
@@ -482,6 +529,9 @@ func (c *Client) queryIndexAggs(ctx context.Context, pattern string, body map[st
 		return out, errors.New("autentikasi wazuh ditolak")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		if reason := extractOpenSearchError(raw); reason != "" {
+			return out, fmt.Errorf("wazuh HTTP %d (%s)", resp.StatusCode, reason)
+		}
 		return out, fmt.Errorf("wazuh HTTP %d", resp.StatusCode)
 	}
 
@@ -575,6 +625,38 @@ func nonEmptyWazuh(s, fallback string) string {
 		return fallback
 	}
 	return strings.TrimSpace(s)
+}
+
+func encodeIndexPattern(pattern string) string {
+	esc := url.PathEscape(strings.TrimSpace(pattern))
+	esc = strings.ReplaceAll(esc, "%2A", "*")
+	esc = strings.ReplaceAll(esc, "%2C", ",")
+	return esc
+}
+
+func extractOpenSearchError(raw []byte) string {
+	var parsed struct {
+		Error any `json:"error"`
+	}
+	if json.Unmarshal(raw, &parsed) != nil || parsed.Error == nil {
+		return ""
+	}
+	if s, ok := parsed.Error.(string); ok {
+		return strings.TrimSpace(s)
+	}
+	if m, ok := parsed.Error.(map[string]any); ok {
+		if reason, ok := m["reason"].(string); ok && strings.TrimSpace(reason) != "" {
+			return strings.TrimSpace(reason)
+		}
+		if rc, ok := m["root_cause"].([]any); ok && len(rc) > 0 {
+			if first, ok := rc[0].(map[string]any); ok {
+				if reason, ok := first["reason"].(string); ok && strings.TrimSpace(reason) != "" {
+					return strings.TrimSpace(reason)
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func normalizeTimestamp(raw string) (string, error) {

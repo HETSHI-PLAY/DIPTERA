@@ -1,10 +1,10 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Clock, Copy, Eye, Search, Trash2 } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { deleteHistory, getStudioOverview, listHistory, type HistoryEntry } from '../lib/api';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
-import { EmptyState, SectionCard, SeverityBadge, SlideDrawer, StatusPill } from '../components/ui/Primitives';
+import { EmptyState, PaginationBar, SectionCard, SeverityBadge, SlideDrawer, StatusPill } from '../components/ui/Primitives';
 
 export function HistoryView({
   workspace,
@@ -23,7 +23,13 @@ export function HistoryView({
   const [mode, setMode] = useState('all');
   const [creator, setCreator] = useState('');
   const [range, setRange] = useState<{ from: string; to: string }>({ from: '', to: '' });
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(10);
   const [drawerEntry, setDrawerEntry] = useState<HistoryEntry | null>(null);
+
+  useEffect(() => {
+    setPage(1);
+  }, [workspace, tenant, mode, creator, search, range.from, range.to, pageSize]);
 
   const studioQ = useQuery({ queryKey: ['studio-overview'], queryFn: getStudioOverview });
   const tenants = useMemo(() => {
@@ -41,7 +47,7 @@ export function HistoryView({
   }, [studioQ.data, workspace]);
 
   const histQ = useQuery({
-    queryKey: ['history', workspace, tenant, mode, creator, search, range.from, range.to],
+    queryKey: ['history', workspace, tenant, mode, creator, search, range.from, range.to, page, pageSize],
     queryFn: () =>
       listHistory({
         workspace,
@@ -51,6 +57,8 @@ export function HistoryView({
         q: search,
         from: range.from,
         to: range.to,
+        limit: pageSize,
+        offset: (page - 1) * pageSize,
       }),
   });
 
@@ -65,6 +73,7 @@ export function HistoryView({
   });
 
   const items = histQ.data?.items ?? [];
+  const total = histQ.data?.total ?? items.length;
   const drawerMD = drawerEntry?.data?.reportMarkdown ?? drawerEntry?.data?.markdown ?? '';
   const drawerCls = drawerEntry?.data?.reportClassification ?? drawerEntry?.data?.classification ?? '-';
   const drawerIPs = extractIPsFromText(drawerMD);
@@ -73,7 +82,7 @@ export function HistoryView({
     <div className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h1 className="text-[25px] font-bold tracking-tight text-[var(--text)] font-display">Riwayat</h1>
-        <span className="text-xs font-mono-tabular text-[var(--muted)]">{items.length} kasus ditemukan</span>
+        <span className="text-xs font-mono-tabular text-[var(--muted)]">{total} kasus ditemukan</span>
       </div>
 
       {/* Unified Filter Bar */}
@@ -220,6 +229,15 @@ export function HistoryView({
               </tbody>
             </table>
           </div>
+        )}
+        {total > 0 && (
+          <PaginationBar
+            total={total}
+            page={page}
+            pageSize={pageSize}
+            onPageChange={setPage}
+            onPageSizeChange={(n) => setPageSize(n)}
+          />
         )}
       </SectionCard>
 

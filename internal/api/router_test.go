@@ -109,3 +109,35 @@ func TestGzipAndSPAFallback(t *testing.T) {
 		t.Fatalf("expected immutable cache control on assets, got %q", assetRec.Header().Get("Cache-Control"))
 	}
 }
+
+func TestMergeWazuhConfigVerifyTLSOverride(t *testing.T) {
+	deps := Dependencies{
+		Config: config.Config{
+			WazuhIndexerURL:   "https://10.20.100.100:9200",
+			WazuhUsername:     "llm_reader_asoc",
+			WazuhPassword:     "env-secret",
+			WazuhIndexPattern: "wazuh-alerts-4.x-*",
+			WazuhVerifyTLS:    true,
+		},
+	}
+
+	falseVal := false
+	merged := mergeWazuhConfig(t.Context(), deps, wazuhConfigOverride{
+		VerifyTLS:     &falseVal,
+		ClearPassword: true,
+	})
+	if merged.VerifyTLS {
+		t.Fatalf("expected VerifyTLS=false override to take precedence over persisted/env true")
+	}
+	if merged.Password != "" {
+		t.Fatalf("expected ClearPassword=true to clear password when no replacement passed")
+	}
+
+	kept := mergeWazuhConfig(t.Context(), deps, wazuhConfigOverride{})
+	if !kept.VerifyTLS {
+		t.Fatalf("expected nil VerifyTLS override to keep baseline VerifyTLS=true")
+	}
+	if kept.Password != "env-secret" {
+		t.Fatalf("expected baseline password retained when ClearPassword=false")
+	}
+}

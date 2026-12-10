@@ -437,13 +437,13 @@ type PipelineStageConfig struct {
 	Order   int    `json:"order"`
 }
 
-// UpdatePipelineConfig validates and updates runtime, stages, delivery_channels, or wazuh_config config.
+// UpdatePipelineConfig validates and updates runtime, stages, delivery_channels, wazuh_config, or queue_failsafe config.
 func (s *Service) UpdatePipelineConfig(ctx context.Context, key string, value any, actor string) (any, error) {
 	k := strings.TrimSpace(key)
 	switch k {
-	case "runtime", "stages", "delivery_channels", "wazuh_config":
+	case "runtime", "stages", "delivery_channels", "wazuh_config", "queue_failsafe":
 	default:
-		return nil, &auth.APIError{Status: 400, Message: "Kunci pipeline_configs harus runtime, stages, delivery_channels, atau wazuh_config"}
+		return nil, &auth.APIError{Status: 400, Message: "Kunci pipeline_configs harus runtime, stages, delivery_channels, wazuh_config, atau queue_failsafe"}
 	}
 
 	normalized := value

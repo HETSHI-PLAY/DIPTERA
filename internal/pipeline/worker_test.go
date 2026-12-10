@@ -47,3 +47,51 @@ func TestWorkerCancelActiveRunAndStageMerge(t *testing.T) {
 		t.Fatalf("expected ai1 disabled")
 	}
 }
+
+func TestQueueFailsafeHaltAndResume(t *testing.T) {
+	w := NewWorker(nil, config.Config{}, nil, nil, nil, nil, nil)
+	ctx := context.Background()
+
+	st := w.GetFailsafeState(ctx)
+	if !st.HaltOnFailure || st.Halted {
+		t.Fatalf("expected default haltOnFailure=true and halted=false, got %+v", st)
+	}
+
+	w.haltOnRunFailure(ctx, claimedRun{
+		ID:           "run_fail_1",
+		TicketNumber: "SGU-0042",
+		Tenant:       "sgu",
+	}, "ollama timeout")
+
+	halted := w.GetFailsafeState(ctx)
+	if !halted.Halted || halted.HaltedByRunID != "run_fail_1" || halted.HaltedTicket != "SGU-0042" || halted.PausedBy != "failsafe" {
+		t.Fatalf("expected queue halted with failing run metadata, got %+v", halted)
+	}
+
+	// drainQueue must return immediately while halted even without DB pool.
+	w.drainQueue(ctx)
+
+	resumed, err := w.ResumeQueue(ctx, "Administrator")
+	if err != nil {
+		t.Fatalf("ResumeQueue failed: %v", err)
+	}
+	if resumed.Halted || resumed.HaltedByRunID != "" || resumed.HaltedReason != "" {
+		t.Fatalf("expected halted state cleared after resume, got %+v", resumed)
+	}
+
+	if _, err := w.SetHaltOnFailure(ctx, false, "Administrator"); err != nil {
+		t.Fatalf("SetHaltOnFailure(false) failed: %v", err)
+	}
+	w.haltOnRunFailure(ctx, claimedRun{ID: "run_fail_2"}, "transient")
+	if w.GetFailsafeState(ctx).Halted {
+		t.Fatalf("expected no automatic halt when haltOnFailure=false")
+	}
+
+	if _, err := w.PauseQueue(ctx, "Analyst", "Maintenance GPU"); err != nil {
+		t.Fatalf("PauseQueue failed: %v", err)
+	}
+	paused := w.GetFailsafeState(ctx)
+	if !paused.Halted || paused.PausedBy != "Analyst" || paused.HaltedReason != "Maintenance GPU" {
+		t.Fatalf("unexpected manual pause state: %+v", paused)
+	}
+}

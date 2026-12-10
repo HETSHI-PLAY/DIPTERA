@@ -102,6 +102,8 @@ export function SettingsView({
     tenantIndexers: [],
     tenantGroups: [],
   });
+  const [clearWzPassword, setClearWzPassword] = useState(false);
+  const [wzTestResult, setWzTestResult] = useState<{ ok: boolean; text: string } | null>(null);
   const [newWzId, setNewWzId] = useState('');
   const [newWzName, setNewWzName] = useState('');
   const [newWzPattern, setNewWzPattern] = useState('wazuh-alerts-*4.x-');
@@ -161,6 +163,7 @@ export function SettingsView({
         ...wazuhQ.data.config,
         password: '',
       });
+      setClearWzPassword(false);
     }
   }, [wazuhQ.data]);
 
@@ -271,9 +274,15 @@ export function SettingsView({
   });
 
   const saveWazuhMut = useMutation({
-    mutationFn: () => saveWazuhConfig(wzForm),
+    mutationFn: () =>
+      saveWazuhConfig({
+        ...wzForm,
+        verifyTls: Boolean(wzForm.verifyTls),
+        clearPassword: clearWzPassword,
+      }),
     onSuccess: () => {
       setWzForm((prev) => ({ ...prev, password: '' }));
+      setClearWzPassword(false);
       void qc.invalidateQueries({ queryKey: ['wazuh-config'] });
       onToast('success', 'Konfigurasi Wazuh & Indexer tersimpan');
     },
@@ -281,9 +290,22 @@ export function SettingsView({
   });
 
   const testWazuhMut = useMutation({
-    mutationFn: () => testWazuh(wzForm as unknown as Record<string, unknown>),
-    onSuccess: (r) => onToast('success', `Koneksi Wazuh OK (${r.totalHits ?? 0} total hits)`),
-    onError: (err) => onToast('error', (err as Error).message),
+    mutationFn: () =>
+      testWazuh({
+        ...wzForm,
+        verifyTls: Boolean(wzForm.verifyTls),
+        clearPassword: clearWzPassword,
+      }),
+    onSuccess: (r) => {
+      const msg = `Terhubung · ${(r.totalHits ?? 0).toLocaleString('id-ID')} alert (${r.indexPattern || wzForm.indexPattern})`;
+      setWzTestResult({ ok: true, text: msg });
+      onToast('success', msg);
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : 'Koneksi Wazuh gagal';
+      setWzTestResult({ ok: false, text: msg });
+      onToast('error', msg);
+    },
   });
 
   const oauthCfgMut = useMutation({
@@ -774,7 +796,10 @@ export function SettingsView({
                     <input
                       type="text"
                       value={wzForm.indexerUrl}
-                      onChange={(e) => setWzForm((p) => ({ ...p, indexerUrl: e.target.value }))}
+                      onChange={(e) => {
+                        setWzForm((p) => ({ ...p, indexerUrl: e.target.value }));
+                        setWzTestResult(null);
+                      }}
                       placeholder="https://10.20.100.xx:9200"
                       className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
                     />
@@ -784,7 +809,10 @@ export function SettingsView({
                     <input
                       type="text"
                       value={wzForm.indexPattern}
-                      onChange={(e) => setWzForm((p) => ({ ...p, indexPattern: e.target.value }))}
+                      onChange={(e) => {
+                        setWzForm((p) => ({ ...p, indexPattern: e.target.value }));
+                        setWzTestResult(null);
+                      }}
                       className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
                     />
                   </label>
@@ -793,32 +821,77 @@ export function SettingsView({
                     <input
                       type="text"
                       value={wzForm.username}
-                      onChange={(e) => setWzForm((p) => ({ ...p, username: e.target.value }))}
+                      onChange={(e) => {
+                        setWzForm((p) => ({ ...p, username: e.target.value }));
+                        setWzTestResult(null);
+                      }}
                       className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
                     />
                   </label>
-                  <label className="space-y-1">
-                    <span className="font-semibold text-[var(--text-2)]">
-                      Password OpenSearch {wzForm.hasPassword ? '(Tersimpan Terenkripsi)' : ''}
-                    </span>
-                    <input
-                      type="password"
-                      value={wzForm.password || ''}
-                      onChange={(e) => setWzForm((p) => ({ ...p, password: e.target.value }))}
-                      placeholder={wzForm.hasPassword ? 'Kosongkan bila tidak diganti' : 'Password OpenSearch'}
-                      className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
-                    />
-                  </label>
+                  <div className="space-y-1.5">
+                    <label className="block space-y-1">
+                      <span className="font-semibold text-[var(--text-2)]">
+                        Password OpenSearch {wzForm.hasPassword ? '(Tersimpan Terenkripsi)' : ''}
+                      </span>
+                      <input
+                        type="password"
+                        value={wzForm.password || ''}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setWzForm((p) => ({ ...p, password: val }));
+                          if (val) setClearWzPassword(false);
+                          setWzTestResult(null);
+                        }}
+                        placeholder={wzForm.hasPassword ? 'Kosongkan bila tidak diganti' : 'Password OpenSearch'}
+                        className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
+                      />
+                    </label>
+                    {wzForm.hasPassword && !wzForm.password && (
+                      <label className="inline-flex items-center gap-2 cursor-pointer text-[var(--muted)]">
+                        <input
+                          type="checkbox"
+                          checked={clearWzPassword}
+                          onChange={(e) => {
+                            setClearWzPassword(e.target.checked);
+                            setWzTestResult(null);
+                          }}
+                        />
+                        <span>Hapus password tersimpan</span>
+                      </label>
+                    )}
+                  </div>
                 </div>
 
-                <label className="inline-flex items-center gap-2 cursor-pointer">
-                  <input
-                    type="checkbox"
-                    checked={wzForm.verifyTls}
-                    onChange={(e) => setWzForm((p) => ({ ...p, verifyTls: e.target.checked }))}
-                  />
-                  <span>Verifikasi Sertifikat TLS (HTTPS Strict)</span>
-                </label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <label className="inline-flex items-center gap-2 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={wzForm.verifyTls}
+                        onChange={(e) => {
+                          setWzForm((p) => ({ ...p, verifyTls: e.target.checked }));
+                          setWzTestResult(null);
+                        }}
+                      />
+                      <span>Verifikasi Sertifikat TLS (HTTPS Strict)</span>
+                    </label>
+                    <p className="text-xs text-[var(--muted)] mt-0.5 pl-5">
+                      Biarkan nonaktif jika mengakses OpenSearch via load balancer / IP internal yang memakai sertifikat node.
+                    </p>
+                  </div>
+
+                  {wzTestResult && (
+                    <span
+                      className={`px-3 py-1.5 rounded-lg border font-mono-tabular text-xs font-semibold ${
+                        wzTestResult.ok
+                          ? 'bg-[var(--green-bg)] text-[var(--green)] border-[var(--green-line)]'
+                          : 'bg-[var(--rose-bg)] text-[var(--rose)] border-[var(--rose-line)]'
+                      }`}
+                    >
+                      {wzTestResult.text}
+                    </span>
+                  )}
+                </div>
 
                 <div className="pt-2 border-t border-[var(--line)] space-y-2.5">
                   <div className="font-bold text-[var(--text-2)]">Pola Indeks per Tenant</div>

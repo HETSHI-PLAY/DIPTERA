@@ -13,6 +13,7 @@ import (
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/db"
 	"github.com/HETSHI-PLAY/diptera/internal/iris"
+	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
 	"github.com/HETSHI-PLAY/diptera/internal/wazuh"
 	"github.com/go-chi/chi/v5"
 )
@@ -110,7 +111,115 @@ func handleQueueList(deps Dependencies) http.HandlerFunc {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items, "count": len(items)})
+		resp := map[string]any{"items": items, "count": len(items)}
+		if deps.Worker != nil {
+			resp["failsafe"] = deps.Worker.GetFailsafeState(r.Context())
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+func handleQueueResume(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if deps.Worker == nil {
+			writeError(w, &auth.APIError{Status: http.StatusServiceUnavailable, Message: "Worker belum aktif"})
+			return
+		}
+		user := auth.UserFromContext(r.Context())
+		state, err := deps.Worker.ResumeQueue(r.Context(), user.DisplayName)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if deps.Audit != nil {
+			_ = deps.Audit.Record(r.Context(), audit.Entry{
+				ActorID:      user.ID,
+				ActorName:    user.DisplayName,
+				Action:       "queue.resumed",
+				ResourceType: "pipeline_config",
+				ResourceID:   "queue_failsafe",
+				After:        failsafeAuditMap(state),
+				IPAddress:    clientIP(r),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "failsafe": state})
+	}
+}
+
+func handleQueuePause(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if deps.Worker == nil {
+			writeError(w, &auth.APIError{Status: http.StatusServiceUnavailable, Message: "Worker belum aktif"})
+			return
+		}
+		user := auth.UserFromContext(r.Context())
+		var body struct {
+			Reason string `json:"reason"`
+		}
+		_ = decodeJSON(w, r, &body, defaultMaxBodyBytes)
+		state, err := deps.Worker.PauseQueue(r.Context(), user.DisplayName, body.Reason)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if deps.Audit != nil {
+			_ = deps.Audit.Record(r.Context(), audit.Entry{
+				ActorID:      user.ID,
+				ActorName:    user.DisplayName,
+				Action:       "queue.paused",
+				ResourceType: "pipeline_config",
+				ResourceID:   "queue_failsafe",
+				After:        failsafeAuditMap(state),
+				IPAddress:    clientIP(r),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "failsafe": state})
+	}
+}
+
+func handleQueueFailsafeConfig(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if deps.Worker == nil {
+			writeError(w, &auth.APIError{Status: http.StatusServiceUnavailable, Message: "Worker belum aktif"})
+			return
+		}
+		user := auth.UserFromContext(r.Context())
+		var body struct {
+			HaltOnFailure bool `json:"haltOnFailure"`
+		}
+		if err := decodeJSON(w, r, &body, defaultMaxBodyBytes); err != nil {
+			writeError(w, err)
+			return
+		}
+		state, err := deps.Worker.SetHaltOnFailure(r.Context(), body.HaltOnFailure, user.DisplayName)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if deps.Audit != nil {
+			_ = deps.Audit.Record(r.Context(), audit.Entry{
+				ActorID:      user.ID,
+				ActorName:    user.DisplayName,
+				Action:       "queue.failsafe_updated",
+				ResourceType: "pipeline_config",
+				ResourceID:   "queue_failsafe",
+				After:        failsafeAuditMap(state),
+				IPAddress:    clientIP(r),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "failsafe": state})
+	}
+}
+
+func failsafeAuditMap(st pipeline.QueueFailsafeState) map[string]any {
+	return map[string]any{
+		"haltOnFailure": st.HaltOnFailure,
+		"halted":        st.Halted,
+		"haltedByRunId": st.HaltedByRunID,
+		"haltedTicket":  st.HaltedTicket,
+		"haltedTenant":  st.HaltedTenant,
+		"haltedReason":  st.HaltedReason,
+		"pausedBy":      st.PausedBy,
 	}
 }
 
@@ -299,8 +408,14 @@ func handleHistoryList(deps Dependencies) http.HandlerFunc {
 		}
 		q := r.URL.Query()
 		limit, _ := strconv.Atoi(q.Get("limit"))
+		if limit <= 0 || limit > 200 {
+			limit = 10
+		}
 		offset, _ := strconv.Atoi(q.Get("offset"))
-		items, err := db.ListHistoryFiltered(r.Context(), deps.Pool, db.HistoryFilter{
+		if offset < 0 {
+			offset = 0
+		}
+		items, total, err := db.ListHistoryPaginated(r.Context(), deps.Pool, db.HistoryFilter{
 			Workspace: q.Get("workspace"),
 			Tenant:    q.Get("tenant"),
 			Mode:      q.Get("mode"),
@@ -315,7 +430,12 @@ func handleHistoryList(deps Dependencies) http.HandlerFunc {
 			writeError(w, err)
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"items": items})
+		writeJSON(w, http.StatusOK, map[string]any{
+			"items":  items,
+			"total":  total,
+			"limit":  limit,
+			"offset": offset,
+		})
 	}
 }
 
@@ -520,16 +640,31 @@ func handleWazuhGetConfig(deps Dependencies) http.HandlerFunc {
 	}
 }
 
+type wazuhConfigOverride struct {
+	IndexerURL     string                `json:"indexerUrl"`
+	Username       string                `json:"username"`
+	Password       string                `json:"password,omitempty"`
+	ClearPassword  bool                  `json:"clearPassword,omitempty"`
+	IndexPattern   string                `json:"indexPattern"`
+	VerifyTLS      *bool                 `json:"verifyTls"`
+	TenantIndexers []wazuh.TenantIndexer `json:"tenantIndexers"`
+	TenantGroups   []wazuh.TenantGroup   `json:"tenantGroups,omitempty"`
+}
+
 func handleWazuhSaveConfig(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requireDB(deps, w) || deps.Studio == nil {
 			return
 		}
-		var in wazuh.Config
-		if err := decodeJSON(w, r, &in, batchMaxBodyBytes); err != nil {
+		var rawIn struct {
+			wazuh.Config
+			ClearPassword bool `json:"clearPassword"`
+		}
+		if err := decodeJSON(w, r, &rawIn, batchMaxBodyBytes); err != nil {
 			writeError(w, err)
 			return
 		}
+		in := rawIn.Config
 		user := auth.UserFromContext(r.Context())
 		pass := strings.TrimSpace(in.Password)
 		in.Password = ""
@@ -537,6 +672,11 @@ func handleWazuhSaveConfig(deps Dependencies) http.HandlerFunc {
 
 		if pass != "" && deps.Secrets != nil {
 			if err := deps.Secrets.Set(r.Context(), "wazuh_password", pass, "Wazuh Indexer Password", user.DisplayName); err != nil {
+				writeError(w, err)
+				return
+			}
+		} else if rawIn.ClearPassword && deps.Secrets != nil {
+			if err := deps.Secrets.Delete(r.Context(), "wazuh_password"); err != nil {
 				writeError(w, err)
 				return
 			}
@@ -552,11 +692,15 @@ func handleWazuhSaveConfig(deps Dependencies) http.HandlerFunc {
 			_ = deps.Audit.Record(r.Context(), audit.Entry{
 				ActorID: user.ID, ActorName: user.DisplayName,
 				Action: "wazuh.config_updated", ResourceType: "pipeline_config", ResourceID: "wazuh_config",
-				After:     map[string]any{"indexerUrl": in.IndexerURL, "tenants": len(in.TenantIndexers), "groups": len(in.TenantGroups)},
+				After:     map[string]any{"indexerUrl": in.IndexerURL, "verifyTls": in.VerifyTLS, "clearPassword": rawIn.ClearPassword, "tenants": len(in.TenantIndexers), "groups": len(in.TenantGroups)},
 				IPAddress: clientIP(r),
 			})
 		}
-		in.HasPassword = pass != "" || strings.TrimSpace(loadPersistedWazuhPassword(r.Context(), deps)) != ""
+		if !rawIn.ClearPassword {
+			in.HasPassword = pass != "" || strings.TrimSpace(loadPersistedWazuhPassword(r.Context(), deps)) != ""
+		} else {
+			in.HasPassword = pass != "" || strings.TrimSpace(deps.Config.WazuhPassword) != ""
+		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": in})
 	}
 }
@@ -564,7 +708,7 @@ func handleWazuhSaveConfig(deps Dependencies) http.HandlerFunc {
 func handleWazuhTest(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Config wazuh.Config `json:"config"`
+			Config wazuhConfigOverride `json:"config"`
 		}
 		_ = decodeJSON(w, r, &body, defaultMaxBodyBytes)
 		cfg := mergeWazuhConfig(r.Context(), deps, body.Config)
@@ -582,7 +726,7 @@ func handleWazuhHits(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			wazuh.HitsRequest
-			Config wazuh.Config `json:"config"`
+			Config wazuhConfigOverride `json:"config"`
 		}
 		if err := decodeJSON(w, r, &body, defaultMaxBodyBytes); err != nil {
 			writeError(w, err)
@@ -647,7 +791,7 @@ func loadPersistedWazuhConfig(ctx context.Context, deps Dependencies, includeSec
 	return cfg
 }
 
-func mergeWazuhConfig(ctx context.Context, deps Dependencies, override wazuh.Config) wazuh.Config {
+func mergeWazuhConfig(ctx context.Context, deps Dependencies, override wazuhConfigOverride) wazuh.Config {
 	cfg := loadPersistedWazuhConfig(ctx, deps, true)
 	if strings.TrimSpace(override.IndexerURL) != "" {
 		cfg.IndexerURL = strings.TrimRight(strings.TrimSpace(override.IndexerURL), "/")
@@ -657,9 +801,14 @@ func mergeWazuhConfig(ctx context.Context, deps Dependencies, override wazuh.Con
 	}
 	if override.Password != "" {
 		cfg.Password = override.Password
+	} else if override.ClearPassword {
+		cfg.Password = ""
 	}
 	if strings.TrimSpace(override.IndexPattern) != "" {
 		cfg.IndexPattern = strings.TrimSpace(override.IndexPattern)
+	}
+	if override.VerifyTLS != nil {
+		cfg.VerifyTLS = *override.VerifyTLS
 	}
 	if len(override.TenantIndexers) > 0 {
 		cfg.TenantIndexers = override.TenantIndexers

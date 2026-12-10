@@ -6,6 +6,8 @@ import {
   Cpu,
   Eye,
   MoreHorizontal,
+  Pause,
+  Play,
   Plus,
   RefreshCw,
   Send,
@@ -21,9 +23,12 @@ import {
   listGPUs,
   listPresets,
   listQueue,
+  pauseQueue,
   purgeQueue,
   reserveCounter,
+  resumeQueue,
   retryRun,
+  setQueueFailsafe,
   type CounterSnapshot,
   type PipelineRunSummary,
 } from '../lib/api';
@@ -333,6 +338,45 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
     },
   });
 
+  const resumeMut = useMutation({
+    mutationFn: resumeQueue,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['queue'] });
+      onToast('success', 'Antrean dilanjutkan kembali');
+    },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal melanjutkan antrean'),
+  });
+
+  const retryAndResumeMut = useMutation({
+    mutationFn: async (id: string) => {
+      await retryRun(id);
+      return resumeQueue();
+    },
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['queue'] });
+      onToast('success', 'Job diulang & antrean dilanjutkan');
+    },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal mengulang & melanjutkan antrean'),
+  });
+
+  const pauseMut = useMutation({
+    mutationFn: () => pauseQueue('Dijeda manual dari antrean'),
+    onSuccess: () => {
+      setMenuOpen(false);
+      void qc.invalidateQueries({ queryKey: ['queue'] });
+      onToast('info', 'Antrean dijeda manual — job queued berikutnya ditahan');
+    },
+  });
+
+  const failsafeMut = useMutation({
+    mutationFn: (enabled: boolean) => setQueueFailsafe(enabled),
+    onSuccess: (r) => {
+      setMenuOpen(false);
+      void qc.invalidateQueries({ queryKey: ['queue'] });
+      onToast('info', r.failsafe.haltOnFailure ? 'Failsafe auto-halt diaktifkan' : 'Failsafe auto-halt dinonaktifkan');
+    },
+  });
+
   const purgeMut = useMutation({
     mutationFn: (phrase: string) => purgeQueue('all', phrase),
     onSuccess: (r) => {
@@ -359,10 +403,12 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
   };
 
   const runs = queueQ.data?.items ?? [];
+  const failsafe = queueQ.data?.failsafe;
   const wsRuns = runs.filter((r) => r.workspace === workspace);
   const doneCount = wsRuns.filter((r) => ['completed', 'waiting_approval', 'approved'].includes(r.status)).length;
   const procCount = wsRuns.filter((r) => ['running', 'delivering'].includes(r.status)).length;
   const queuedCount = wsRuns.filter((r) => r.status === 'queued').length;
+  const totalQueuedAll = runs.filter((r) => r.status === 'queued').length;
 
   const visibleRuns = hideFinishedRuns
     ? runs.filter((r) => !['completed', 'waiting_approval', 'approved', 'cancelled', 'deleted'].includes(r.status))
@@ -541,6 +587,20 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                   className="w-full text-left px-3 py-2 rounded-lg text-xs text-[var(--text-2)] hover:bg-[var(--surface-hover)]"
                 >
                   {hideFinishedRuns ? 'Tampilkan Antrean Selesai' : 'Sembunyikan Antrean Selesai'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => (failsafe?.halted ? resumeMut.mutate() : pauseMut.mutate())}
+                  className="w-full text-left px-3 py-2 rounded-lg text-xs text-[var(--text-2)] hover:bg-[var(--surface-hover)]"
+                >
+                  {failsafe?.halted ? 'Lanjutkan Antrian (Resume)' : 'Pause Antrian Manual'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => failsafeMut.mutate(!(failsafe?.haltOnFailure ?? true))}
+                  className="w-full text-left px-3 py-2 rounded-lg text-xs text-[var(--text-2)] hover:bg-[var(--surface-hover)]"
+                >
+                  {(failsafe?.haltOnFailure ?? true) ? 'Failsafe Auto-Halt: Aktif' : 'Failsafe Auto-Halt: Nonaktif'}
                 </button>
                 {isAdmin && (
                   <button
@@ -814,11 +874,75 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
         })}
       </div>
 
+      {/* Failsafe Halt Banner */}
+      {failsafe?.halted && (
+        <div className="rounded-xl border border-[var(--rose-line)] bg-[var(--rose-bg)] p-3.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-start gap-3 min-w-0">
+            <AlertTriangle className="w-5 h-5 text-[var(--rose)] shrink-0 mt-0.5" />
+            <div className="space-y-1 min-w-0">
+              <div className="text-xs font-bold text-[var(--rose)]">
+                Antrian Dihentikan (Failsafe)
+                {failsafe.haltedTicket && ` · ${failsafe.haltedTicket}`}
+                {failsafe.haltedTenant && ` (${failsafe.haltedTenant})`}
+              </div>
+              <div className="text-xs text-[var(--text-2)]">
+                {failsafe.haltedReason || 'Job gagal atau dijeda manual — antrean berikutnya ditahan sementara.'}
+                {totalQueuedAll > 0 && (
+                  <span className="font-mono-tabular font-semibold"> · {totalQueuedAll} job queued menunggu resume</span>
+                )}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            {failsafe.haltedByRunId && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => onInspectRun(failsafe.haltedByRunId!)}
+                  className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                  Inspeksi Error
+                </button>
+                <button
+                  type="button"
+                  disabled={retryAndResumeMut.isPending}
+                  onClick={() => retryAndResumeMut.mutate(failsafe.haltedByRunId!)}
+                  className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-[var(--amber)] text-xs font-semibold"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Retry &amp; Lanjutkan
+                </button>
+              </>
+            )}
+            <button
+              type="button"
+              disabled={resumeMut.isPending}
+              onClick={() => resumeMut.mutate()}
+              className="h-[34px] inline-flex items-center gap-1.5 px-3.5 rounded-lg bg-[var(--primary-bg)] hover:bg-[var(--primary-hover)] text-[var(--primary-ink)] text-xs font-semibold"
+            >
+              <Play className="w-3.5 h-3.5" />
+              {resumeMut.isPending ? 'Melanjutkan...' : 'Lanjutkan Antrian'}
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Unified Server Queue Strip */}
       <SectionCard
         title="Antrean Server"
         action={
-          <span className="text-xs font-mono-tabular text-[var(--muted)]">{visibleRuns.length} job ditampilkan</span>
+          <div className="flex items-center gap-2 text-xs font-mono-tabular">
+            {failsafe?.halted ? (
+              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--rose-bg)] text-[var(--rose)] border border-[var(--rose-line)] font-semibold">
+                <Pause className="w-3 h-3" />
+                Dihentikan
+              </span>
+            ) : (
+              <span className="text-[var(--muted)]">{visibleRuns.length} job ditampilkan</span>
+            )}
+          </div>
         }
       >
         {visibleRuns.length === 0 ? (
