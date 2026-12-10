@@ -30,16 +30,39 @@ func IsDryRun(ctx context.Context) bool {
 	return v
 }
 
-// IPIntel holds normalized reputation, ASN, and geolocation for a source IP.
+// IPIntel holds normalized reputation, ASN, geolocation, and behavioral telemetry for a source IP.
 type IPIntel struct {
-	IP               string `json:"ip"`
-	IsPrivate        bool   `json:"isPrivate"`
-	Score            int    `json:"score"`
-	Country          string `json:"country"`
-	ASN              string `json:"asn"`
-	ISP              string `json:"isp"`
-	ReputationSource string `json:"reputationSource"` // abuseipdb | virustotal | cdn_edge | private | fallback
-	CacheHit         bool   `json:"cacheHit"`
+	IP                string   `json:"ip"`
+	IsPrivate         bool     `json:"isPrivate"`
+	Score             int      `json:"score"`
+	Country           string   `json:"country"`
+	ASN               string   `json:"asn"`
+	ISP               string   `json:"isp"`
+	ReputationSource  string   `json:"reputationSource"` // abuseipdb | virustotal | cdn_edge | private | fallback
+	CacheHit          bool     `json:"cacheHit"`
+	AttackTypes       []string `json:"attackTypes,omitempty"`
+	MitreTactics      []string `json:"mitreTactics,omitempty"`
+	TargetHosts       []string `json:"targetHosts,omitempty"`
+	EndpointsTargeted []string `json:"endpointsTargeted,omitempty"`
+	HTTPMethodsUsed   []string `json:"httpMethodsUsed,omitempty"`
+	TotalAlertCount   int      `json:"totalAlertCount,omitempty"`
+	FirstSeen         string   `json:"firstSeen,omitempty"`
+	LastSeen          string   `json:"lastSeen,omitempty"`
+}
+
+// IPTelemetryPayload represents a 2-way behavioral sync record posted to Neuropetra IP-Intel (:8899/ip-intel).
+type IPTelemetryPayload struct {
+	IP                string   `json:"ip"`
+	ReputationSource  string   `json:"reputation_source,omitempty"`
+	AbuseScore        int      `json:"abuse_score,omitempty"`
+	CountryCode       string   `json:"country_code,omitempty"`
+	ISP               string   `json:"isp,omitempty"`
+	AttackTypes       []string `json:"attack_types,omitempty"`
+	MitreTactics      []string `json:"mitre_tactics,omitempty"`
+	TargetHosts       []string `json:"target_hosts,omitempty"`
+	EndpointsTargeted []string `json:"endpoints_targeted,omitempty"`
+	HTTPMethodsUsed   []string `json:"http_methods_used,omitempty"`
+	TotalAlertCount   int      `json:"total_alert_count,omitempty"`
 }
 
 // CVEIntel holds summary metadata for a CVE ID.
@@ -98,17 +121,25 @@ func (e *Enricher) isDry(ctx context.Context) bool {
 }
 
 type rawSidecarRecord struct {
-	IP               string `json:"ip"`
-	Score            int    `json:"abuse_score"`
-	AbuseConfidence  int    `json:"abuseConfidenceScore"`
-	Country          string `json:"country"`
-	CountryCode      string `json:"country_code"`
-	CountryCodeCamel string `json:"countryCode"`
-	ASN              string `json:"asn"`
-	ISP              string `json:"isp"`
-	AS               string `json:"as"`
-	ReputationSource string `json:"reputation_source"`
-	GeoJSON          struct {
+	IP                string   `json:"ip"`
+	Score             int      `json:"abuse_score"`
+	AbuseConfidence   int      `json:"abuseConfidenceScore"`
+	Country           string   `json:"country"`
+	CountryCode       string   `json:"country_code"`
+	CountryCodeCamel  string   `json:"countryCode"`
+	ASN               string   `json:"asn"`
+	ISP               string   `json:"isp"`
+	AS                string   `json:"as"`
+	ReputationSource  string   `json:"reputation_source"`
+	AttackTypes       []string `json:"attack_types"`
+	MitreTactics      []string `json:"mitre_tactics"`
+	TargetHosts       []string `json:"target_hosts"`
+	EndpointsTargeted []string `json:"endpoints_targeted"`
+	HTTPMethodsUsed   []string `json:"http_methods_used"`
+	TotalAlertCount   int      `json:"total_alert_count"`
+	FirstSeen         string   `json:"first_seen"`
+	LastSeen          string   `json:"last_seen"`
+	GeoJSON           struct {
 		CountryCode string `json:"country_code"`
 		ASN         string `json:"asn"`
 	} `json:"geo_json"`
@@ -138,13 +169,21 @@ func normalizeSidecarRecord(ip string, parsed rawSidecarRecord) IPIntel {
 	}
 
 	return IPIntel{
-		IP:               ip,
-		Score:            score,
-		Country:          country,
-		ASN:              asn,
-		ISP:              isp,
-		ReputationSource: source,
-		CacheHit:         true,
+		IP:                ip,
+		Score:             score,
+		Country:           country,
+		ASN:               asn,
+		ISP:               isp,
+		ReputationSource:  source,
+		CacheHit:          true,
+		AttackTypes:       parsed.AttackTypes,
+		MitreTactics:      parsed.MitreTactics,
+		TargetHosts:       parsed.TargetHosts,
+		EndpointsTargeted: parsed.EndpointsTargeted,
+		HTTPMethodsUsed:   parsed.HTTPMethodsUsed,
+		TotalAlertCount:   parsed.TotalAlertCount,
+		FirstSeen:         parsed.FirstSeen,
+		LastSeen:          parsed.LastSeen,
 	}
 }
 
@@ -238,6 +277,33 @@ func (e *Enricher) EnrichIPs(ctx context.Context, ips []string) (map[string]IPIn
 
 	wg.Wait()
 	return out, maxScore
+}
+
+// SyncIPTelemetry posts Diptera behavioral IP findings back to Neuropetra IP-Intel (:8899/ip-intel) for 2-way sync.
+func (e *Enricher) SyncIPTelemetry(ctx context.Context, payload IPTelemetryPayload) error {
+	if e == nil || e.ipIntelURL == "" || e.isDry(ctx) {
+		return nil
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(payload.IP))
+	if err != nil || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsMulticast() {
+		return nil
+	}
+	payload.IP = addr.String()
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, e.ipIntelURL+"/ip-intel", bytes.NewReader(b))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := e.client.Do(req)
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	return nil
 }
 
 func (e *Enricher) lookupBatch(ctx context.Context, ips []string) map[string]IPIntel {

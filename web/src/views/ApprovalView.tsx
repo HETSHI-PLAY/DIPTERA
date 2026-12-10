@@ -1,15 +1,30 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { CheckCircle2, Clock, Edit3, RefreshCw, Save, Sparkles, XCircle } from 'lucide-react';
+import {
+  CheckCircle2,
+  Clock,
+  Edit3,
+  Maximize2,
+  Minimize2,
+  RefreshCw,
+  Save,
+  Search,
+  Sparkles,
+  Trash2,
+  XCircle,
+} from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
   checkApprovalDeadlines,
   decideApproval,
+  deleteApproval,
   getApproval,
   listApprovals,
+  purgeApprovals,
   retryDeliveryChannel,
   updateApprovalInline,
 } from '../lib/api';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
+import { PurgeConfirmModal } from '../components/ui/PurgeConfirmModal';
 import { EmptyState, SectionCard, SeverityBadge, StatusPill } from '../components/ui/Primitives';
 
 export function ApprovalView({
@@ -23,17 +38,22 @@ export function ApprovalView({
 }) {
   const qc = useQueryClient();
   const [statusFilter, setStatusFilter] = useState<'pending' | 'all' | 'approved' | 'rejected' | 'expired'>('pending');
+  const [searchQ, setSearchQ] = useState('');
   const [selectedId, setSelectedId] = useState<string | null>(null);
 
   const [editing, setEditing] = useState(false);
+  const [enlarged, setEnlarged] = useState(false);
   const [draftMD, setDraftMD] = useState('');
   const [draftCls, setDraftCls] = useState('True Positive');
   const [draftSev, setDraftSev] = useState('Medium');
   const [reason, setReason] = useState('');
 
+  const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [purgeOpen, setPurgeOpen] = useState(false);
+
   const listQ = useQuery({
-    queryKey: ['approvals', workspace, statusFilter],
-    queryFn: () => listApprovals({ workspace, status: statusFilter }),
+    queryKey: ['approvals', workspace, statusFilter, searchQ],
+    queryFn: () => listApprovals({ workspace, status: statusFilter, q: searchQ }),
     refetchInterval: 10000,
   });
 
@@ -50,13 +70,22 @@ export function ApprovalView({
 
   useEffect(() => {
     if (detail) {
-      setDraftMD(detail.data?.reportMarkdown ?? '');
+      setDraftMD(detail.data?.reportMarkdown ?? (detail.data?.markdown as string) ?? '');
       setDraftCls((detail.data?.classification as string) || 'True Positive');
       setDraftSev(detail.severity || 'Medium');
       setEditing(false);
       setReason('');
     }
   }, [detail?.id, detail?.revisionCount]);
+
+  useEffect(() => {
+    if (!enlarged) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setEnlarged(false);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [enlarged]);
 
   const inlineMut = useMutation({
     mutationFn: () =>
@@ -110,60 +139,314 @@ export function ApprovalView({
     },
   });
 
+  const deleteMut = useMutation({
+    mutationFn: ({ id, phrase }: { id: string; phrase: string }) => deleteApproval(id, phrase),
+    onSuccess: (r) => {
+      setDeleteTargetId(null);
+      setEnlarged(false);
+      void qc.invalidateQueries({ queryKey: ['approvals'] });
+      void qc.invalidateQueries({ queryKey: ['queue'] });
+      void qc.invalidateQueries({ queryKey: ['rejections'] });
+      onToast(
+        'success',
+        r.irisDeleted
+          ? 'Case dihapus & DFIR-IRIS dihapus'
+          : r.irisPreserved
+            ? 'Approval dihapus (DFIR-IRIS Closed dipertahankan)'
+            : 'Approval & eksekusi dihentikan',
+      );
+    },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal menghapus case'),
+  });
+
+  const purgeMut = useMutation({
+    mutationFn: (phrase: string) => purgeApprovals({ workspace, status: statusFilter, confirmPhrase: phrase }),
+    onSuccess: (r) => {
+      setPurgeOpen(false);
+      setEnlarged(false);
+      void qc.invalidateQueries({ queryKey: ['approvals'] });
+      void qc.invalidateQueries({ queryKey: ['queue'] });
+      void qc.invalidateQueries({ queryKey: ['rejections'] });
+      onToast(
+        'success',
+        `Purge selesai: ${r.result.deletedCount} approval, ${r.result.irisDeletedCount} IRIS dihapus (${r.result.irisPreservedCount} Closed aman)`,
+      );
+    },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Purge approval gagal'),
+  });
+
   const counts = listQ.data?.counts ?? { pending: 0, approved: 0, rejected: 0, expired: 0 };
-  const mdText = editing ? draftMD : detail?.data?.reportMarkdown ?? '';
+  const mdText = editing ? draftMD : detail?.data?.reportMarkdown ?? (detail?.data?.markdown as string) ?? '';
   const ips = extractIPsFromText(mdText);
+
+  const renderDetailContent = () => {
+    if (!detail) return null;
+    return (
+      <>
+        <div className="p-4 border-b border-[var(--line)] bg-[var(--surface-2)] space-y-3">
+          <div className="flex flex-wrap items-start justify-between gap-2">
+            <div className="min-w-0">
+              <h2 className="text-base font-bold text-[var(--text)] font-display">{detail.caseName}</h2>
+              <div className="text-xs font-mono-tabular text-[var(--muted)] mt-0.5">
+                {detail.tenant} · IRIS #{detail.irisCaseId || '-'} · Analis: {detail.createdByName || '-'}
+                {detail.deadlineAt && ` · Deadline: ${new Date(detail.deadlineAt).toLocaleString('id-ID')}`}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                onClick={() => setEnlarged((v) => !v)}
+                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
+              >
+                {enlarged ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                {enlarged ? 'Kecilkan' : 'Perbesar'}
+              </button>
+
+              {detail.status === 'pending' && (
+                <button
+                  type="button"
+                  onClick={() => setEditing((v) => !v)}
+                  className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold"
+                >
+                  <Edit3 className="w-3.5 h-3.5" />
+                  {editing ? 'Batal Edit' : 'Edit Inline'}
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={() => setDeleteTargetId(detail.id)}
+                title="Hentikan eksekusi & hapus case dari DFIR-IRIS (3FA)"
+                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--rose-line)] bg-[var(--surface)] text-[var(--rose)] hover:bg-[var(--rose-bg)] text-xs font-semibold"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                Hapus Case
+              </button>
+            </div>
+          </div>
+
+          {editing && (
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+              <select
+                value={draftCls}
+                onChange={(e) => setDraftCls(e.target.value)}
+                className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs font-semibold"
+              >
+                <option value="True Positive">True Positive</option>
+                <option value="False Positive">False Positive</option>
+              </select>
+              <select
+                value={draftSev}
+                onChange={(e) => setDraftSev(e.target.value)}
+                className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs font-semibold"
+              >
+                <option value="Critical">Critical</option>
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+                <option value="Low">Low</option>
+              </select>
+              <button
+                type="button"
+                disabled={inlineMut.isPending}
+                onClick={() => inlineMut.mutate()}
+                className="h-[38px] inline-flex items-center justify-center gap-1.5 px-3 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] text-xs font-semibold"
+              >
+                <Save className="w-3.5 h-3.5" />
+                {inlineMut.isPending ? 'Menyimpan...' : 'Simpan & Sinkron IRIS'}
+              </button>
+            </div>
+          )}
+        </div>
+
+        {ips.length > 0 && (
+          <div className="px-4 py-2 border-b border-[var(--line)] flex flex-wrap items-center gap-1.5">
+            <span className="text-xs text-[var(--muted)] mr-1">Indikator IP:</span>
+            {ips.map((ip) => (
+              <button
+                key={ip}
+                type="button"
+                onClick={() => onInspectIP(ip)}
+                className="font-mono-tabular text-xs px-2.5 py-0.5 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)]"
+              >
+                {ip}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {editing ? (
+          <div className="p-4 flex-1">
+            <textarea
+              rows={enlarged ? 24 : 16}
+              value={draftMD}
+              onChange={(e) => setDraftMD(e.target.value)}
+              className="w-full p-3 rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] font-mono-tabular text-xs"
+            />
+          </div>
+        ) : (
+          <div
+            className={`p-5 overflow-y-auto ${enlarged ? 'flex-1' : 'max-h-[460px]'}`}
+            dangerouslySetInnerHTML={{ __html: renderSafeMarkdownHTML(mdText) }}
+          />
+        )}
+
+        {detail.status === 'pending' && (
+          <div className="p-4 border-t border-[var(--line)] bg-[var(--surface-2)] space-y-2.5">
+            <input
+              type="text"
+              value={reason}
+              onChange={(e) => setReason(e.target.value)}
+              placeholder="Catatan penolakan atau instruksi untuk Revisi AI Tahap 3..."
+              className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs"
+            />
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                disabled={decideMut.isPending}
+                onClick={() => decideMut.mutate({ decision: 'reject', reviseWithAi: false })}
+                className="h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-lg border border-[var(--rose-line)] bg-[var(--surface)] text-[var(--rose)] hover:bg-[var(--rose-bg)] text-xs font-semibold"
+              >
+                <XCircle className="w-3.5 h-3.5" />
+                Tolak
+              </button>
+              <button
+                type="button"
+                disabled={decideMut.isPending}
+                title="Ulangi Tahap 3 AI dengan instruksi di atas dan perbarui laporan ini"
+                onClick={() => decideMut.mutate({ decision: 'revise', reviseWithAi: true })}
+                className="h-[38px] inline-flex items-center gap-1.5 px-3.5 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-[var(--amber)] text-xs font-semibold"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Revisi AI
+              </button>
+              <button
+                type="button"
+                disabled={decideMut.isPending}
+                onClick={() => decideMut.mutate({ decision: 'approve' })}
+                className="h-[38px] inline-flex items-center gap-1.5 px-4 rounded-lg bg-[var(--green)] text-white text-xs font-semibold hover:opacity-90"
+              >
+                <CheckCircle2 className="w-3.5 h-3.5" />
+                {decideMut.isPending ? 'Memproses...' : 'Setujui & Kirim'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {(detail.deliveryChannels?.length ?? 0) > 0 && (
+          <div className="p-4 border-t border-[var(--line)] bg-[var(--surface-2)] space-y-2">
+            <div className="text-xs font-bold text-[var(--text-2)]">Delivery Channels</div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+              {detail.deliveryChannels!.map((ch) => (
+                <div
+                  key={ch.id}
+                  className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2.5 flex items-center justify-between gap-2 text-xs"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2">
+                      <span className="font-mono-tabular font-semibold">{ch.channel}</span>
+                      <StatusPill status={ch.status} />
+                    </div>
+                    <div className="text-xs font-mono-tabular text-[var(--muted)] truncate mt-0.5">
+                      {ch.lastError || ch.externalRef || ch.idempotencyKey}
+                    </div>
+                  </div>
+                  {ch.status === 'failed' && detail.jobId && (
+                    <button
+                      type="button"
+                      disabled={retryChMut.isPending}
+                      onClick={() => retryChMut.mutate({ runId: detail.jobId!, channel: ch.channel })}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-[var(--primary-bg)] text-[var(--primary-ink)] text-xs font-semibold shrink-0"
+                    >
+                      <RefreshCw className="w-3 h-3" />
+                      Retry
+                    </button>
+                  )}
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+      </>
+    );
+  };
 
   return (
     <div className="space-y-4">
-      <SectionCard
-        title="Approval Center & Delivery Control"
-        subtitle="Tinjau Markdown, sinkron klasifikasi DFIR-IRIS inline, revisi AI Tahap 3, dan kontrol pengiriman pasca-approval"
-        action={
-          <div className="flex flex-wrap items-center gap-2">
-            {(
-              [
-                ['pending', `Pending (${counts.pending})`],
-                ['approved', `Approved (${counts.approved})`],
-                ['rejected', `Rejected (${counts.rejected})`],
-                ['expired', `Expired (${counts.expired})`],
-                ['all', 'Semua'],
-              ] as const
-            ).map(([k, lbl]) => (
-              <button
-                key={k}
-                type="button"
-                onClick={() => setStatusFilter(k)}
-                className={`px-2.5 py-1 rounded-lg text-xs font-semibold border transition-colors ${
-                  statusFilter === k
-                    ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border-[var(--ws-accent-line)]'
-                    : 'bg-[var(--surface-2)] text-[var(--text-2)] border-[var(--line)]'
-                }`}
-              >
-                {lbl}
-              </button>
-            ))}
-            <button
-              type="button"
-              onClick={() => deadlineMut.mutate()}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs hover:bg-[var(--surface-hover)]"
-            >
-              <Clock className="w-3.5 h-3.5" />
-              Cek Deadline
-            </button>
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h1 className="text-[25px] font-bold tracking-tight text-[var(--text)] font-display">Approval</h1>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-[var(--muted)] absolute left-3 top-2.5" />
+            <input
+              type="text"
+              value={searchQ}
+              onChange={(e) => setSearchQ(e.target.value)}
+              placeholder="Cari case atau IRIS..."
+              className="h-[36px] pl-8 pr-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs w-48"
+            />
           </div>
-        }
-      >
+
+          <button
+            type="button"
+            onClick={() => deadlineMut.mutate()}
+            className="h-[36px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium"
+          >
+            <Clock className="w-3.5 h-3.5" />
+            Cek Deadline
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setPurgeOpen(true)}
+            className="h-[36px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--rose-line)] bg-[var(--rose-bg)] text-[var(--rose)] text-xs font-semibold"
+          >
+            <Trash2 className="w-3.5 h-3.5" />
+            Purge Semua
+          </button>
+        </div>
+      </div>
+
+      {/* Status Filter Tabs */}
+      <div className="flex flex-wrap items-center gap-2">
+        {(
+          [
+            ['pending', `Pending (${counts.pending})`],
+            ['approved', `Disetujui (${counts.approved})`],
+            ['rejected', `Ditolak (${counts.rejected})`],
+            ['expired', `Kedaluwarsa (${counts.expired})`],
+            ['all', 'Semua'],
+          ] as const
+        ).map(([k, lbl]) => (
+          <button
+            key={k}
+            type="button"
+            onClick={() => setStatusFilter(k)}
+            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+              statusFilter === k
+                ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border-[var(--ws-accent-line)]'
+                : 'bg-[var(--surface)] text-[var(--text-2)] border-[var(--line)] hover:bg-[var(--surface-hover)]'
+            }`}
+          >
+            {lbl}
+          </button>
+        ))}
+      </div>
+
+      <SectionCard noPadding>
         {items.length === 0 ? (
-          <EmptyState
-            icon={<CheckCircle2 className="w-5 h-5" />}
-            title="Antrean approval kosong"
-            description="Tidak ada case pada filter status ini."
-          />
+          <div className="p-6">
+            <EmptyState
+              icon={<CheckCircle2 className="w-5 h-5" />}
+              title="Antrean approval kosong"
+              description="Tidak ada case pada filter status ini."
+            />
+          </div>
         ) : (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+          <div className="grid grid-cols-1 lg:grid-cols-12">
             {/* Master List */}
-            <div className="lg:col-span-4 border border-[var(--line)] rounded-xl divide-y divide-[var(--line)] max-h-[680px] overflow-y-auto bg-[var(--surface-2)]">
+            <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-[var(--line)] divide-y divide-[var(--line)] max-h-[700px] overflow-y-auto bg-[var(--surface-2)]">
               {items.map((a) => {
                 const active = activeId === a.id;
                 return (
@@ -171,7 +454,7 @@ export function ApprovalView({
                     key={a.id}
                     type="button"
                     onClick={() => setSelectedId(a.id)}
-                    className={`w-full text-left p-3 space-y-1.5 transition-colors ${
+                    className={`w-full text-left p-3.5 space-y-1.5 transition-colors ${
                       active ? 'bg-[var(--ws-accent-soft)]' : 'bg-[var(--surface)] hover:bg-[var(--surface-hover)]'
                     }`}
                   >
@@ -185,10 +468,12 @@ export function ApprovalView({
                       </div>
                     </div>
                     <div className="text-xs font-semibold text-[var(--text)] line-clamp-2">{a.caseName}</div>
-                    <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[var(--muted)]">
-                      <span>{a.tenant || '-'} · Rev {a.revisionCount}</span>
+                    <div className="flex items-center justify-between text-xs font-mono-tabular text-[var(--muted)]">
                       <span>
-                        {a.deadlineAt ? `DL ${new Date(a.deadlineAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB` : '-'}
+                        {a.tenant || '-'} · Rev {a.revisionCount}
+                      </span>
+                      <span>
+                        {a.deadlineAt ? `${new Date(a.deadlineAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB` : '-'}
                       </span>
                     </div>
                   </button>
@@ -196,181 +481,55 @@ export function ApprovalView({
               })}
             </div>
 
-            {/* Detail Panel */}
-            <div className="lg:col-span-8 border border-[var(--line)] rounded-xl bg-[var(--surface)] flex flex-col">
-              {detail && (
-                <>
-                  <div className="p-4 border-b border-[var(--line)] bg-[var(--surface-2)] space-y-3">
-                    <div className="flex flex-wrap items-start justify-between gap-2">
-                      <div>
-                        <h3 className="text-sm font-bold text-[var(--text)]">{detail.caseName}</h3>
-                        <div className="text-[11px] font-mono-tabular text-[var(--muted)] mt-0.5">
-                          {detail.tenant} · IRIS #{detail.irisCaseId || '-'} · Analis: {detail.createdByName || '-'}
-                          {detail.deadlineAt && ` · Deadline: ${new Date(detail.deadlineAt).toLocaleString('id-ID')}`}
-                        </div>
-                      </div>
-                      {detail.status === 'pending' && (
-                        <button
-                          type="button"
-                          onClick={() => setEditing((v) => !v)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold"
-                        >
-                          <Edit3 className="w-3.5 h-3.5" />
-                          {editing ? 'Batal Edit' : 'Edit Inline'}
-                        </button>
-                      )}
-                    </div>
-
-                    {editing && (
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
-                        <select
-                          value={draftCls}
-                          onChange={(e) => setDraftCls(e.target.value)}
-                          className="px-2.5 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs font-semibold"
-                        >
-                          <option value="True Positive">True Positive</option>
-                          <option value="False Positive">False Positive</option>
-                        </select>
-                        <select
-                          value={draftSev}
-                          onChange={(e) => setDraftSev(e.target.value)}
-                          className="px-2.5 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs font-semibold"
-                        >
-                          <option value="Critical">Critical</option>
-                          <option value="High">High</option>
-                          <option value="Medium">Medium</option>
-                          <option value="Low">Low</option>
-                        </select>
-                        <button
-                          type="button"
-                          disabled={inlineMut.isPending}
-                          onClick={() => inlineMut.mutate()}
-                          className="inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] text-xs font-semibold"
-                        >
-                          <Save className="w-3.5 h-3.5" />
-                          {inlineMut.isPending ? 'Menyimpan...' : 'Simpan & Sinkron IRIS'}
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {ips.length > 0 && (
-                    <div className="px-4 py-2 border-b border-[var(--line)] flex flex-wrap items-center gap-1.5">
-                      <span className="text-[11px] text-[var(--muted)] mr-1">Indikator IP:</span>
-                      {ips.map((ip) => (
-                        <button
-                          key={ip}
-                          type="button"
-                          onClick={() => onInspectIP(ip)}
-                          className="font-mono-tabular text-[11px] px-2 py-0.5 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)]"
-                        >
-                          {ip}
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {editing ? (
-                    <div className="p-4">
-                      <textarea
-                        rows={16}
-                        value={draftMD}
-                        onChange={(e) => setDraftMD(e.target.value)}
-                        className="w-full p-3 rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] font-mono-tabular text-xs"
-                      />
-                    </div>
-                  ) : (
-                    <div
-                      className="p-4 overflow-y-auto max-h-[420px]"
-                      dangerouslySetInnerHTML={{ __html: renderSafeMarkdownHTML(mdText) }}
-                    />
-                  )}
-
-                  {/* Pending Action Bar */}
-                  {detail.status === 'pending' && (
-                    <div className="p-4 border-t border-[var(--line)] bg-[var(--surface-2)] space-y-2.5">
-                      <input
-                        type="text"
-                        value={reason}
-                        onChange={(e) => setReason(e.target.value)}
-                        placeholder="Catatan review (wajib bila Reject atau Revisi AI)..."
-                        className="w-full px-3 py-2 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs"
-                      />
-                      <div className="flex flex-wrap items-center justify-end gap-2">
-                        <button
-                          type="button"
-                          disabled={decideMut.isPending}
-                          onClick={() => decideMut.mutate({ decision: 'reject', reviseWithAi: false })}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--rose-line)] bg-[var(--surface)] text-[var(--rose)] hover:bg-[var(--rose-bg)] text-xs font-semibold"
-                        >
-                          <XCircle className="w-3.5 h-3.5" />
-                          Tolak &amp; Tandai Banner
-                        </button>
-                        <button
-                          type="button"
-                          disabled={decideMut.isPending}
-                          onClick={() => decideMut.mutate({ decision: 'reject', reviseWithAi: true })}
-                          className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-[var(--amber)] text-xs font-semibold"
-                        >
-                          <Sparkles className="w-3.5 h-3.5" />
-                          Revisi AI Tahap 3
-                        </button>
-                        <button
-                          type="button"
-                          disabled={decideMut.isPending}
-                          onClick={() => decideMut.mutate({ decision: 'approve' })}
-                          className="inline-flex items-center gap-1.5 px-4 py-2 rounded-lg bg-[var(--green)] text-white text-xs font-semibold hover:opacity-90"
-                        >
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          {decideMut.isPending ? 'Memproses...' : 'Approve & Kirim Delivery'}
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  {/* Per-Channel Delivery Panel (Post-Approval) */}
-                  {(detail.deliveryChannels?.length ?? 0) > 0 && (
-                    <div className="p-4 border-t border-[var(--line)] bg-[var(--surface-2)] space-y-2">
-                      <div className="text-xs font-bold text-[var(--text-2)]">
-                        Status Per-Channel Delivery (Idempotent)
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {detail.deliveryChannels!.map((ch) => (
-                          <div
-                            key={ch.id}
-                            className="rounded-lg border border-[var(--line)] bg-[var(--surface)] p-2.5 flex items-center justify-between gap-2 text-xs"
-                          >
-                            <div className="min-w-0">
-                              <div className="flex items-center gap-2">
-                                <span className="font-mono-tabular font-semibold">{ch.channel}</span>
-                                <StatusPill status={ch.status} />
-                              </div>
-                              <div className="text-[11px] font-mono-tabular text-[var(--muted)] truncate mt-0.5">
-                                {ch.lastError || ch.externalRef || ch.idempotencyKey}
-                              </div>
-                            </div>
-                            {ch.status === 'failed' && detail.jobId && (
-                              <button
-                                type="button"
-                                disabled={retryChMut.isPending}
-                                onClick={() => retryChMut.mutate({ runId: detail.jobId!, channel: ch.channel })}
-                                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-[var(--primary-bg)] text-[var(--primary-ink)] text-[11px] font-semibold shrink-0"
-                              >
-                                <RefreshCw className="w-3 h-3" />
-                                Retry
-                              </button>
-                            )}
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-                </>
-              )}
-            </div>
+            {/* Detail Pane */}
+            <div className="lg:col-span-8 bg-[var(--surface)] flex flex-col">{renderDetailContent()}</div>
           </div>
         )}
       </SectionCard>
+
+      {/* Enlarge Reader Full-Viewport Overlay */}
+      {enlarged && detail && (
+        <div className="fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6" role="dialog" aria-modal="true" aria-label={detail.caseName}>
+          <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-[2px]" onClick={() => setEnlarged(false)} />
+          <div className="relative z-10 w-full max-w-6xl h-[92vh] rounded-2xl border border-[var(--line-strong)] bg-[var(--surface)] shadow-2xl flex flex-col overflow-hidden">
+            {renderDetailContent()}
+          </div>
+        </div>
+      )}
+
+      {/* Single Case Delete 3FA Modal */}
+      <PurgeConfirmModal
+        open={Boolean(deleteTargetId)}
+        onClose={() => setDeleteTargetId(null)}
+        title="Hapus Case Approval (3FA)"
+        targetSummary={detail ? `${detail.caseName} (IRIS #${detail.irisCaseId || '-'})` : 'Case terpilih'}
+        confirmPhrase="HAPUS CASE"
+        busy={deleteMut.isPending}
+        consequences={[
+          'Menghentikan eksekusi pipeline worker jika job masih berjalan.',
+          'Menghapus case DFIR-IRIS apabila masih berstatus Open (case Closed tetap dipertahankan).',
+          'Menghapus entri approval dan rejection notice terkait secara permanen.',
+        ]}
+        onConfirm={(phrase) => {
+          if (deleteTargetId) deleteMut.mutate({ id: deleteTargetId, phrase });
+        }}
+      />
+
+      {/* Purge All Approvals 3FA Modal */}
+      <PurgeConfirmModal
+        open={purgeOpen}
+        onClose={() => setPurgeOpen(false)}
+        title="Purge Approval & DFIR-IRIS (3FA)"
+        targetSummary={`Filter aktif: Workspace ${workspace.toUpperCase()} · Status ${statusFilter.toUpperCase()}`}
+        confirmPhrase="PURGE APPROVAL"
+        busy={purgeMut.isPending}
+        consequences={[
+          'Menghentikan seluruh proses pipeline aktif untuk approval pada filter ini.',
+          'Menghapus seluruh case DFIR-IRIS terkait yang masih berstatus Open (case Closed dilindungi).',
+          'Mengosongkan antrean approval & rejection notice yang cocok dengan filter.',
+        ]}
+        onConfirm={(phrase) => purgeMut.mutate(phrase)}
+      />
     </div>
   );
 }

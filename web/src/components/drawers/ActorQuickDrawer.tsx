@@ -36,20 +36,20 @@ export function ActorQuickDrawer({
         <div className="space-y-4">
           <div className="grid grid-cols-2 gap-3">
             <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-3">
-              <div className="text-[11px] text-[var(--muted)]">AbuseIP Score</div>
+              <div className="text-xs text-[var(--muted)]">AbuseIP Score</div>
               <div className="text-lg font-bold font-mono-tabular text-[var(--text)]">
                 {data.intel ? `${data.intel.score}%` : '-'}
               </div>
-              <div className="text-[11px] font-mono-tabular text-[var(--muted)]">
+              <div className="text-xs font-mono-tabular text-[var(--muted)]">
                 {data.intel?.reputationSource ?? 'N/A'}
               </div>
             </div>
             <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-3">
-              <div className="text-[11px] text-[var(--muted)]">Negara / ASN</div>
+              <div className="text-xs text-[var(--muted)]">Negara / ASN</div>
               <div className="text-sm font-bold text-[var(--text)] truncate">
                 {data.intel?.country ?? 'Unknown'}
               </div>
-              <div className="text-[11px] font-mono-tabular text-[var(--muted)] truncate">
+              <div className="text-xs font-mono-tabular text-[var(--muted)] truncate">
                 {data.intel?.asn ?? '-'}
               </div>
             </div>
@@ -102,7 +102,7 @@ export function ActorQuickDrawer({
                   <div className="text-xs font-medium text-[var(--text)]">
                     {m.caseName || m.ruleDescription || '-'}
                   </div>
-                  <div className="flex items-center justify-between text-[11px] font-mono-tabular text-[var(--muted)]">
+                  <div className="flex items-center justify-between text-xs font-mono-tabular text-[var(--muted)]">
                     <span>
                       {m.workspace.toUpperCase()} · {m.tenant || '-'} · IRIS #{m.irisCaseId || '-'}
                     </span>

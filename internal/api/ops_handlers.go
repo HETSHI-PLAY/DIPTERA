@@ -1,13 +1,18 @@
 package api
 
 import (
+	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
 
+	"github.com/HETSHI-PLAY/diptera/internal/approval"
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/db"
+	"github.com/HETSHI-PLAY/diptera/internal/iris"
 	"github.com/HETSHI-PLAY/diptera/internal/wazuh"
 	"github.com/go-chi/chi/v5"
 )
@@ -164,6 +169,9 @@ func handleQueueCancel(deps Dependencies) http.HandlerFunc {
 			return
 		}
 		id := chi.URLParam(r, "id")
+		if deps.Worker != nil {
+			deps.Worker.CancelActiveRun(id)
+		}
 		ok, err := db.CancelQueueRun(r.Context(), deps.Pool, id)
 		if err != nil {
 			writeError(w, err)
@@ -220,6 +228,43 @@ func handleQueuePurge(deps Dependencies) http.HandlerFunc {
 			writeError(w, &auth.APIError{Status: http.StatusBadRequest, Message: `Frasa konfirmasi harus persis "PURGE ANTRIAN"`})
 			return
 		}
+		ws := strings.ToLower(strings.TrimSpace(body.Workspace))
+		qRuns := `SELECT id, COALESCE(iris_case_id,''), is_dry_run FROM pipeline_runs`
+		qArgs := []any{}
+		if ws != "" && ws != "all" {
+			qRuns += " WHERE workspace = $1"
+			qArgs = append(qArgs, db.NormalizeWorkspace(ws))
+		}
+		irisDeleted := 0
+		irisPreserved := 0
+		if rows, qErr := deps.Pool.Query(r.Context(), qRuns, qArgs...); qErr == nil {
+			type runRef struct {
+				id, irisID string
+				isDry      bool
+			}
+			var refs []runRef
+			for rows.Next() {
+				var rr runRef
+				if rows.Scan(&rr.id, &rr.irisID, &rr.isDry) == nil {
+					refs = append(refs, rr)
+				}
+			}
+			rows.Close()
+			for _, rr := range refs {
+				if deps.Worker != nil {
+					deps.Worker.CancelActiveRun(rr.id)
+				}
+				if rr.irisID != "" && deps.IRIS != nil {
+					irisCtx := iris.WithDryRun(r.Context(), rr.isDry || deps.IsSandbox())
+					if det, gErr := deps.IRIS.GetCaseDetails(irisCtx, rr.irisID); gErr == nil && approval.ShouldPreserveClosedIRISCase(det) {
+						irisPreserved++
+					} else if dErr := deps.IRIS.DeleteCase(irisCtx, rr.irisID); dErr == nil {
+						irisDeleted++
+					}
+				}
+			}
+		}
+
 		deleted, err := db.PurgeQueueRuns(r.Context(), deps.Pool, body.Workspace)
 		if err != nil {
 			writeError(w, err)
@@ -231,11 +276,19 @@ func handleQueuePurge(deps Dependencies) http.HandlerFunc {
 				ActorName:    user.DisplayName,
 				Action:       "queue.purged",
 				ResourceType: "pipeline_run",
-				After:        map[string]any{"workspace": body.Workspace, "deletedCount": deleted},
+				After:        map[string]any{"workspace": body.Workspace, "deletedCount": deleted, "irisDeleted": irisDeleted, "irisPreserved": irisPreserved},
 				IPAddress:    clientIP(r),
 			})
 		}
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted})
+		if deps.Console != nil {
+			deps.Console.Log("warn", "queue", fmt.Sprintf("Purge antrian selesai (%d job dihapus, %d IRIS dihapus)", deleted, irisDeleted), map[string]any{
+				"workspace": body.Workspace, "actor": user.DisplayName,
+			})
+		}
+		if deps.SSE != nil {
+			deps.SSE.Publish("queue.updated", map[string]any{"purged": true, "workspace": body.Workspace})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": deleted, "irisDeleted": irisDeleted, "irisPreserved": irisPreserved})
 	}
 }
 
@@ -247,7 +300,17 @@ func handleHistoryList(deps Dependencies) http.HandlerFunc {
 		q := r.URL.Query()
 		limit, _ := strconv.Atoi(q.Get("limit"))
 		offset, _ := strconv.Atoi(q.Get("offset"))
-		items, err := db.ListHistory(r.Context(), deps.Pool, q.Get("workspace"), q.Get("tenant"), q.Get("q"), limit, offset)
+		items, err := db.ListHistoryFiltered(r.Context(), deps.Pool, db.HistoryFilter{
+			Workspace: q.Get("workspace"),
+			Tenant:    q.Get("tenant"),
+			Mode:      q.Get("mode"),
+			Creator:   q.Get("creator"),
+			Query:     q.Get("q"),
+			From:      q.Get("from"),
+			To:        q.Get("to"),
+			Limit:     limit,
+			Offset:    offset,
+		})
 		if err != nil {
 			writeError(w, err)
 			return
@@ -415,8 +478,9 @@ func handleStats(deps Dependencies) http.HandlerFunc {
 		if !requireDB(deps, w) {
 			return
 		}
+		user := auth.UserFromContext(r.Context())
 		q := r.URL.Query()
-		data, err := db.GetStats(r.Context(), deps.Pool, q.Get("workspace"), q.Get("period"))
+		data, err := db.GetStats(r.Context(), deps.Pool, q.Get("workspace"), q.Get("period"), user.ID)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -446,13 +510,64 @@ func handleAuditList(deps Dependencies) http.HandlerFunc {
 	}
 }
 
+func handleWazuhGetConfig(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		cfg := loadPersistedWazuhConfig(r.Context(), deps, false)
+		hasPass := strings.TrimSpace(loadPersistedWazuhPassword(r.Context(), deps)) != ""
+		cfg.Password = ""
+		cfg.HasPassword = hasPass
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": cfg})
+	}
+}
+
+func handleWazuhSaveConfig(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) || deps.Studio == nil {
+			return
+		}
+		var in wazuh.Config
+		if err := decodeJSON(w, r, &in, batchMaxBodyBytes); err != nil {
+			writeError(w, err)
+			return
+		}
+		user := auth.UserFromContext(r.Context())
+		pass := strings.TrimSpace(in.Password)
+		in.Password = ""
+		in.HasPassword = false
+
+		if pass != "" && deps.Secrets != nil {
+			if err := deps.Secrets.Set(r.Context(), "wazuh_password", pass, "Wazuh Indexer Password", user.DisplayName); err != nil {
+				writeError(w, err)
+				return
+			}
+		}
+		if len(in.TenantIndexers) == 0 {
+			in.TenantIndexers = append([]wazuh.TenantIndexer(nil), wazuh.DefaultTenantIndexers...)
+		}
+		if _, err := deps.Studio.UpdatePipelineConfig(r.Context(), "wazuh_config", in, user.DisplayName); err != nil {
+			writeError(w, err)
+			return
+		}
+		if deps.Audit != nil {
+			_ = deps.Audit.Record(r.Context(), audit.Entry{
+				ActorID: user.ID, ActorName: user.DisplayName,
+				Action: "wazuh.config_updated", ResourceType: "pipeline_config", ResourceID: "wazuh_config",
+				After:     map[string]any{"indexerUrl": in.IndexerURL, "tenants": len(in.TenantIndexers), "groups": len(in.TenantGroups)},
+				IPAddress: clientIP(r),
+			})
+		}
+		in.HasPassword = pass != "" || strings.TrimSpace(loadPersistedWazuhPassword(r.Context(), deps)) != ""
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "config": in})
+	}
+}
+
 func handleWazuhTest(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Config wazuh.Config `json:"config"`
 		}
 		_ = decodeJSON(w, r, &body, defaultMaxBodyBytes)
-		cfg := mergeWazuhConfig(deps, body.Config)
+		cfg := mergeWazuhConfig(r.Context(), deps, body.Config)
 		client := wazuh.NewClient(cfg)
 		total, err := client.TestConnection(r.Context())
 		if err != nil {
@@ -473,7 +588,7 @@ func handleWazuhHits(deps Dependencies) http.HandlerFunc {
 			writeError(w, err)
 			return
 		}
-		cfg := mergeWazuhConfig(deps, body.Config)
+		cfg := mergeWazuhConfig(r.Context(), deps, body.Config)
 		client := wazuh.NewClient(cfg)
 		resp, err := client.QueryHits(r.Context(), body.HitsRequest)
 		if err != nil {
@@ -484,14 +599,56 @@ func handleWazuhHits(deps Dependencies) http.HandlerFunc {
 	}
 }
 
-func mergeWazuhConfig(deps Dependencies, override wazuh.Config) wazuh.Config {
-	cfg := wazuh.Config{
-		IndexerURL:   deps.Config.WazuhIndexerURL,
-		Username:     deps.Config.WazuhUsername,
-		Password:     deps.Config.WazuhPassword,
-		IndexPattern: deps.Config.WazuhIndexPattern,
-		VerifyTLS:    deps.Config.WazuhVerifyTLS,
+func loadPersistedWazuhPassword(ctx context.Context, deps Dependencies) string {
+	if deps.Secrets != nil {
+		if pw, ok, err := deps.Secrets.Get(ctx, "wazuh_password"); err == nil && ok && strings.TrimSpace(pw) != "" {
+			return pw
+		}
 	}
+	return deps.Config.WazuhPassword
+}
+
+func loadPersistedWazuhConfig(ctx context.Context, deps Dependencies, includeSecret bool) wazuh.Config {
+	cfg := wazuh.Config{
+		IndexerURL:     deps.Config.WazuhIndexerURL,
+		Username:       deps.Config.WazuhUsername,
+		IndexPattern:   deps.Config.WazuhIndexPattern,
+		VerifyTLS:      deps.Config.WazuhVerifyTLS,
+		TenantIndexers: append([]wazuh.TenantIndexer(nil), wazuh.DefaultTenantIndexers...),
+		TenantGroups:   []wazuh.TenantGroup{},
+	}
+	if deps.Pool != nil {
+		var raw []byte
+		if err := deps.Pool.QueryRow(ctx, `SELECT value_json FROM pipeline_configs WHERE key = 'wazuh_config'`).Scan(&raw); err == nil && len(raw) > 0 {
+			var saved wazuh.Config
+			if json.Unmarshal(raw, &saved) == nil {
+				if strings.TrimSpace(saved.IndexerURL) != "" {
+					cfg.IndexerURL = strings.TrimRight(strings.TrimSpace(saved.IndexerURL), "/")
+				}
+				if strings.TrimSpace(saved.Username) != "" {
+					cfg.Username = strings.TrimSpace(saved.Username)
+				}
+				if strings.TrimSpace(saved.IndexPattern) != "" {
+					cfg.IndexPattern = strings.TrimSpace(saved.IndexPattern)
+				}
+				cfg.VerifyTLS = saved.VerifyTLS
+				if len(saved.TenantIndexers) > 0 {
+					cfg.TenantIndexers = saved.TenantIndexers
+				}
+				if len(saved.TenantGroups) > 0 {
+					cfg.TenantGroups = saved.TenantGroups
+				}
+			}
+		}
+	}
+	if includeSecret {
+		cfg.Password = loadPersistedWazuhPassword(ctx, deps)
+	}
+	return cfg
+}
+
+func mergeWazuhConfig(ctx context.Context, deps Dependencies, override wazuh.Config) wazuh.Config {
+	cfg := loadPersistedWazuhConfig(ctx, deps, true)
 	if strings.TrimSpace(override.IndexerURL) != "" {
 		cfg.IndexerURL = strings.TrimRight(strings.TrimSpace(override.IndexerURL), "/")
 	}
@@ -506,6 +663,9 @@ func mergeWazuhConfig(deps Dependencies, override wazuh.Config) wazuh.Config {
 	}
 	if len(override.TenantIndexers) > 0 {
 		cfg.TenantIndexers = override.TenantIndexers
+	}
+	if len(override.TenantGroups) > 0 {
+		cfg.TenantGroups = override.TenantGroups
 	}
 	return cfg
 }

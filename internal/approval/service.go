@@ -14,6 +14,7 @@ import (
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/HETSHI-PLAY/diptera/internal/console"
 	"github.com/HETSHI-PLAY/diptera/internal/db"
 	"github.com/HETSHI-PLAY/diptera/internal/delivery"
 	"github.com/HETSHI-PLAY/diptera/internal/iris"
@@ -82,7 +83,7 @@ type DecideInput struct {
 	Sync         bool   `json:"sync"`
 }
 
-// Service implements Diptera v3 native approvals, inline IRIS sync, AI revision, and delivery orchestration.
+// Service implements Diptera v3 native approvals, inline IRIS sync, AI revision, 3FA delete/purge, and delivery orchestration.
 type Service struct {
 	pool      *pgxpool.Pool
 	cfg       config.Config
@@ -93,8 +94,24 @@ type Service struct {
 	ollama    *ai.OllamaClient
 	audit     *audit.Recorder
 	sseHub    *sse.Hub
+	worker    *pipeline.Worker
+	console   *console.RingBuffer
 
 	bgWg sync.WaitGroup
+}
+
+// SetWorker wires pipeline.Worker for active run cancellation during 3FA delete/purge.
+func (s *Service) SetWorker(w *pipeline.Worker) {
+	if s != nil {
+		s.worker = w
+	}
+}
+
+// SetConsole wires console.RingBuffer for operational error & revision logging.
+func (s *Service) SetConsole(c *console.RingBuffer) {
+	if s != nil {
+		s.console = c
+	}
 }
 
 // SetSandboxResolver wires a dynamic global sandbox lookup.
@@ -315,7 +332,9 @@ func (s *Service) UpdateInline(ctx context.Context, id string, in InlineUpdateIn
 	newMD = syncMarkdownClassification(newMD, newCls)
 
 	cur.Data["reportMarkdown"] = newMD
+	cur.Data["markdown"] = newMD
 	cur.Data["classification"] = newCls
+	cur.Data["reportClassification"] = newCls
 	cur.Data["lockedClassification"] = newCls
 	dataBytes, _ := json.Marshal(cur.Data)
 
@@ -333,7 +352,7 @@ func (s *Service) UpdateInline(ctx context.Context, id string, in InlineUpdateIn
 		_, _ = s.pool.Exec(ctx, `
 			UPDATE history_entries
 			SET case_name = $1, severity = $2,
-			    data = jsonb_set(jsonb_set(data, '{reportMarkdown}', to_jsonb($3::text)), '{reportClassification}', to_jsonb($4::text)),
+			    data = jsonb_set(jsonb_set(jsonb_set(data, '{reportMarkdown}', to_jsonb($3::text)), '{markdown}', to_jsonb($3::text)), '{reportClassification}', to_jsonb($4::text)),
 			    updated_at = NOW()
 			WHERE id = $5`, newCaseName, newSev, newMD, newCls, cur.JobID)
 		_, _ = s.pool.Exec(ctx, `UPDATE case_indicators SET classification = $1, severity = $2 WHERE run_id = $3`, newCls, newSev, cur.JobID)
@@ -558,19 +577,34 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 	}
 
 	gpu := ai.GPUHost{ID: "a30", Name: "GPU A30", BaseURL: s.cfg.A30OllamaURL, ConcurrencyLimit: 1}
-	if gID, _ := cur.Data["gpuHostId"].(string); strings.TrimSpace(gID) != "" {
-		_ = s.pool.QueryRow(ctx, `SELECT id, name, base_url, concurrency_limit FROM gpu_hosts WHERE id = $1`, strings.TrimSpace(gID)).Scan(&gpu.ID, &gpu.Name, &gpu.BaseURL, &gpu.ConcurrencyLimit)
-	}
+	gpuID, _ := cur.Data["gpuHostId"].(string)
 	isDryRun := s.isRunDry(ctx, cur)
+	var snapRaw []byte
 	if cur.JobID != "" {
-		var gpuID string
+		var dbGPU string
 		var runDry bool
-		if qErr := s.pool.QueryRow(ctx, `SELECT COALESCE(gpu_host_id,'a30'), is_dry_run FROM pipeline_runs WHERE id = $1`, cur.JobID).Scan(&gpuID, &runDry); qErr == nil {
+		if qErr := s.pool.QueryRow(ctx, `SELECT COALESCE(gpu_host_id,'a30'), is_dry_run, stage_models_snapshot FROM pipeline_runs WHERE id = $1`, cur.JobID).Scan(&dbGPU, &runDry, &snapRaw); qErr == nil {
+			if strings.TrimSpace(dbGPU) != "" {
+				gpuID = dbGPU
+			}
 			if runDry {
 				isDryRun = true
 			}
-			_ = s.pool.QueryRow(ctx, `SELECT id, name, base_url, concurrency_limit FROM gpu_hosts WHERE id = $1`, gpuID).Scan(&gpu.ID, &gpu.Name, &gpu.BaseURL, &gpu.ConcurrencyLimit)
 		}
+	}
+	if strings.TrimSpace(gpuID) == "" {
+		gpuID = "a30"
+	}
+	_ = s.pool.QueryRow(ctx, `SELECT id, name, base_url, concurrency_limit FROM gpu_hosts WHERE id = $1`, strings.TrimSpace(gpuID)).Scan(&gpu.ID, &gpu.Name, &gpu.BaseURL, &gpu.ConcurrencyLimit)
+
+	st3 := s.resolveRevisionStage3Config(ctx, gpu.ID, snapRaw)
+	revTpl := s.loadPromptTemplate(ctx, "approval_ai_revision",
+		"Anda adalah Editor Senior SOC. Revisi laporan SOC LAB berikut sesuai instruksi reviewer: \"{{reviewer_instruction}}\".\nPertahankan semua IP mentah (RAW IP) dan klasifikasi **{{locked_classification}}**.\n\nDraft Laporan:\n{{draft_markdown}}")
+
+	if s.console != nil {
+		s.console.Log("info", "approval", fmt.Sprintf("Menjalankan Revisi AI untuk approval %s", id), map[string]any{
+			"approvalId": id, "runId": cur.JobID, "model": st3.Model, "gpu": gpu.ID, "actor": actorName,
+		})
 	}
 
 	revisedSeed := prevMD + fmt.Sprintf("\n\n<!-- Catatan Revisi Reviewer (%s): %s -->", nonEmptyStr(actorName, "Reviewer"), cleanReason)
@@ -578,15 +612,24 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 		PrimaryGPU:  gpu,
 		AlertType:   "attack",
 		SandboxMode: isDryRun,
-		Stage1:      ai.StageConfig{Enabled: false, Model: "hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M"},
-		Stage2:      ai.StageConfig{Enabled: false, Model: "hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest"},
-		Stage3:      ai.StageConfig{Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true},
+		Stage1:      ai.StageConfig{Enabled: false, Model: st3.Model},
+		Stage2:      ai.StageConfig{Enabled: false, Model: st3.Model},
+		Stage3:      st3,
 		Stage3Builder: func(draft string) string {
-			return fmt.Sprintf("Revisi laporan SOC LAB sesuai instruksi reviewer: %q.\nJaga semua IP mentah dan klasifikasi (%s).\n\nDraft saat ini:\n%s", cleanReason, lockedCls, draft)
+			return pipeline.RenderTemplate(revTpl, map[string]string{
+				"reviewer_instruction":  cleanReason,
+				"locked_classification": lockedCls,
+				"draft_markdown":        draft,
+			})
 		},
 		SandboxDraft: revisedSeed,
 	})
 	if aiErr != nil {
+		if s.console != nil {
+			s.console.Log("error", "approval", fmt.Sprintf("Revisi AI gagal untuk %s", id), map[string]any{
+				"approvalId": id, "runId": cur.JobID, "actor": actorName, "cause": aiErr.Error(),
+			})
+		}
 		return nil, &auth.APIError{Status: 502, Message: "Revisi AI gagal: " + aiErr.Error()}
 	}
 
@@ -603,6 +646,7 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 
 	cur.Data["previousMarkdown"] = prevMD
 	cur.Data["reportMarkdown"] = cleanedMD
+	cur.Data["markdown"] = cleanedMD
 	cur.Data["lastRevisionReason"] = cleanReason
 	cur.Data["lastRevisedBy"] = actorName
 	dataBytes, _ := json.Marshal(cur.Data)
@@ -620,7 +664,7 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 		_, _ = s.pool.Exec(ctx, `UPDATE pipeline_runs SET report_markdown = $1, updated_at = NOW() WHERE id = $2`, cleanedMD, cur.JobID)
 		_, _ = s.pool.Exec(ctx, `
 			UPDATE history_entries
-			SET data = jsonb_set(data, '{reportMarkdown}', to_jsonb($1::text)), updated_at = NOW()
+			SET data = jsonb_set(jsonb_set(data, '{reportMarkdown}', to_jsonb($1::text)), '{markdown}', to_jsonb($1::text)), updated_at = NOW()
 			WHERE id = $2`, cleanedMD, cur.JobID)
 	}
 
@@ -640,6 +684,215 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 		s.sseHub.Publish("approval.revised", map[string]any{"approvalId": id, "revisionCount": cur.RevisionCount + 1, "runId": cur.JobID})
 	}
 	return s.Get(ctx, id)
+}
+
+// PurgeResult summarizes 3FA approval purge outcome.
+type PurgeResult struct {
+	DeletedCount       int `json:"deletedCount"`
+	IRISDeletedCount   int `json:"irisDeletedCount"`
+	IRISPreservedCount int `json:"irisPreservedCount"`
+	CancelledRuns      int `json:"cancelledRuns"`
+}
+
+// DeleteCase stops active pipeline execution, deletes open DFIR-IRIS case (Pre-Delete Guard), and removes the approval record after 3FA.
+func (s *Service) DeleteCase(ctx context.Context, id, confirmPhrase, actorID, actorName, ip string) (map[string]any, error) {
+	if strings.TrimSpace(confirmPhrase) != "HAPUS CASE" {
+		return nil, &auth.APIError{Status: 400, Message: `Frasa konfirmasi harus persis "HAPUS CASE"`}
+	}
+	cur, err := s.Get(ctx, id)
+	if err != nil {
+		return nil, err
+	}
+	if cur == nil {
+		return nil, &auth.APIError{Status: 404, Message: "Approval tidak ditemukan"}
+	}
+
+	cancelled := false
+	if cur.JobID != "" {
+		if s.worker != nil {
+			cancelled = s.worker.CancelActiveRun(cur.JobID)
+		}
+		_, _ = s.pool.Exec(ctx, `UPDATE pipeline_runs SET status = 'deleted', current_step = 'deleted', finished_at = NOW(), updated_at = NOW() WHERE id = $1`, cur.JobID)
+	}
+
+	irisDeleted := false
+	irisPreserved := false
+	if cur.IRISCaseID != "" && s.iris != nil {
+		irisCtx := iris.WithDryRun(ctx, s.isRunDry(ctx, cur))
+		if det, gErr := s.iris.GetCaseDetails(irisCtx, cur.IRISCaseID); gErr == nil && ShouldPreserveClosedIRISCase(det) {
+			irisPreserved = true
+		} else {
+			if dErr := s.iris.DeleteCase(irisCtx, cur.IRISCaseID); dErr != nil {
+				if s.console != nil {
+					s.console.Log("error", "approval", fmt.Sprintf("Hapus IRIS #%s gagal saat delete case %s", cur.IRISCaseID, id), map[string]any{
+						"approvalId": id, "irisCaseId": cur.IRISCaseID, "actor": actorName, "cause": dErr.Error(),
+					})
+				}
+				return nil, &auth.APIError{Status: 502, Message: "Gagal menghapus case di DFIR-IRIS: " + dErr.Error()}
+			}
+			irisDeleted = true
+		}
+	}
+
+	_, _ = s.pool.Exec(ctx, `DELETE FROM rejections WHERE approval_id = $1`, id)
+	if _, err := s.pool.Exec(ctx, `DELETE FROM approvals WHERE id = $1`, id); err != nil {
+		return nil, err
+	}
+
+	if s.audit != nil {
+		_ = s.audit.Record(ctx, audit.Entry{
+			ActorID: actorID, ActorName: actorName, Action: "approval.deleted",
+			ResourceType: "approval", ResourceID: id,
+			Before:    map[string]any{"caseName": cur.CaseName, "irisCaseId": cur.IRISCaseID, "jobId": cur.JobID, "tenant": cur.Tenant},
+			After:     map[string]any{"cancelledRun": cancelled, "irisDeleted": irisDeleted, "irisPreserved": irisPreserved},
+			IPAddress: ip,
+		})
+	}
+	if s.console != nil {
+		s.console.Log("warn", "approval", fmt.Sprintf("Case approval %s dihapus (3FA)", id), map[string]any{
+			"approvalId": id, "irisCaseId": cur.IRISCaseID, "actor": actorName, "irisDeleted": irisDeleted,
+		})
+	}
+	if s.sseHub != nil {
+		s.sseHub.Publish("approval.deleted", map[string]any{"approvalId": id, "runId": cur.JobID, "irisCaseId": cur.IRISCaseID})
+		s.sseHub.Publish("queue.updated", map[string]any{"runId": cur.JobID, "status": "deleted"})
+	}
+	return map[string]any{
+		"ok":            true,
+		"cancelledRun":  cancelled,
+		"irisDeleted":   irisDeleted,
+		"irisPreserved": irisPreserved,
+	}, nil
+}
+
+// Purge stops active runs, deletes open DFIR-IRIS cases, and clears matching approvals/rejections after 3FA.
+func (s *Service) Purge(ctx context.Context, workspace, status, confirmPhrase, actorID, actorName, ip string) (PurgeResult, error) {
+	var res PurgeResult
+	if strings.TrimSpace(confirmPhrase) != "PURGE APPROVAL" {
+		return res, &auth.APIError{Status: 400, Message: `Frasa konfirmasi harus persis "PURGE APPROVAL"`}
+	}
+
+	where := []string{"1=1"}
+	args := []any{}
+	idx := 1
+	if ws := strings.ToLower(strings.TrimSpace(workspace)); ws != "" && ws != "all" {
+		where = append(where, fmt.Sprintf("workspace = $%d", idx))
+		args = append(args, db.NormalizeWorkspace(ws))
+		idx++
+	}
+	if st := strings.ToLower(strings.TrimSpace(status)); st != "" && st != "all" {
+		where = append(where, fmt.Sprintf("status = $%d", idx))
+		args = append(args, st)
+		idx++
+	}
+
+	q := fmt.Sprintf(`SELECT id, COALESCE(job_id,''), COALESCE(iris_case_id,''), data FROM approvals WHERE %s`, strings.Join(where, " AND "))
+	rows, err := s.pool.Query(ctx, q, args...)
+	if err != nil {
+		return res, err
+	}
+	type purgeRow struct {
+		id, jobID, irisID string
+		dataRaw           []byte
+	}
+	var list []purgeRow
+	for rows.Next() {
+		var r purgeRow
+		if rows.Scan(&r.id, &r.jobID, &r.irisID, &r.dataRaw) == nil {
+			list = append(list, r)
+		}
+	}
+	rows.Close()
+
+	for _, item := range list {
+		if item.jobID != "" {
+			if s.worker != nil && s.worker.CancelActiveRun(item.jobID) {
+				res.CancelledRuns++
+			}
+			_, _ = s.pool.Exec(ctx, `UPDATE pipeline_runs SET status = 'deleted', current_step = 'deleted', finished_at = NOW(), updated_at = NOW() WHERE id = $1`, item.jobID)
+		}
+		if item.irisID != "" && s.iris != nil {
+			var dm map[string]any
+			_ = json.Unmarshal(item.dataRaw, &dm)
+			cur := &ApprovalItem{JobID: item.jobID, IRISCaseID: item.irisID, Data: dm}
+			irisCtx := iris.WithDryRun(ctx, s.isRunDry(ctx, cur))
+			if det, gErr := s.iris.GetCaseDetails(irisCtx, item.irisID); gErr == nil && ShouldPreserveClosedIRISCase(det) {
+				res.IRISPreservedCount++
+			} else if dErr := s.iris.DeleteCase(irisCtx, item.irisID); dErr == nil {
+				res.IRISDeletedCount++
+			}
+		}
+		_, _ = s.pool.Exec(ctx, `DELETE FROM rejections WHERE approval_id = $1`, item.id)
+		if tag, dErr := s.pool.Exec(ctx, `DELETE FROM approvals WHERE id = $1`, item.id); dErr == nil {
+			res.DeletedCount += int(tag.RowsAffected())
+		}
+	}
+
+	if s.audit != nil {
+		_ = s.audit.Record(ctx, audit.Entry{
+			ActorID: actorID, ActorName: actorName, Action: "approval.purged",
+			ResourceType: "approval", After: map[string]any{"workspace": workspace, "status": status, "result": res},
+			IPAddress: ip,
+		})
+	}
+	if s.console != nil {
+		s.console.Log("warn", "approval", fmt.Sprintf("Purge approval selesai (%d dihapus, %d IRIS dihapus)", res.DeletedCount, res.IRISDeletedCount), map[string]any{
+			"workspace": workspace, "actor": actorName, "deletedCount": res.DeletedCount,
+		})
+	}
+	if s.sseHub != nil {
+		s.sseHub.Publish("approval.purged", map[string]any{"workspace": workspace, "deletedCount": res.DeletedCount})
+		s.sseHub.Publish("queue.updated", map[string]any{"purged": true})
+	}
+	return res, nil
+}
+
+func (s *Service) resolveRevisionStage3Config(ctx context.Context, gpuID string, snapRaw []byte) ai.StageConfig {
+	st := ai.StageConfig{Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true}
+	var snapMap map[string]any
+	if len(snapRaw) > 0 && json.Unmarshal(snapRaw, &snapMap) == nil {
+		if applyRevisionStage(&st, snapMap["stage3"]) {
+			return st
+		}
+	}
+	var presetRaw []byte
+	if err := s.pool.QueryRow(ctx, `
+		SELECT stages_json FROM ai_presets
+		WHERE LOWER(gpu_host_id) = LOWER($1)
+		ORDER BY is_default DESC, updated_at DESC LIMIT 1`, gpuID).Scan(&presetRaw); err == nil && len(presetRaw) > 0 {
+		var pMap map[string]any
+		if json.Unmarshal(presetRaw, &pMap) == nil {
+			applyRevisionStage(&st, pMap["stage3"])
+		}
+	}
+	return st
+}
+
+func applyRevisionStage(dst *ai.StageConfig, raw any) bool {
+	m, ok := raw.(map[string]any)
+	if !ok {
+		return false
+	}
+	applied := false
+	if v, ok := m["model"].(string); ok && strings.TrimSpace(v) != "" {
+		dst.Model = strings.TrimSpace(v)
+		applied = true
+	}
+	if v, ok := m["temperature"].(float64); ok {
+		dst.Temperature = v
+	}
+	if v, ok := m["numCtx"].(float64); ok && v > 0 {
+		dst.NumCtx = int(v)
+	}
+	return applied
+}
+
+func (s *Service) loadPromptTemplate(ctx context.Context, key, fallback string) string {
+	var c string
+	if err := s.pool.QueryRow(ctx, `SELECT content FROM prompt_templates WHERE key = $1`, key).Scan(&c); err == nil && strings.TrimSpace(c) != "" {
+		return c
+	}
+	return fallback
 }
 
 // RecomputeCaseName updates the standardized `[SEVERITY] [Classification] ...` prefix cleanly.
@@ -707,6 +960,7 @@ func scanApprovalRow(r approvalScanner) (ApprovalItem, error) {
 	if len(dataRaw) > 0 {
 		_ = json.Unmarshal(dataRaw, &a.Data)
 	}
+	a.Data = db.NormalizeHistoryData(a.Data)
 	return a, nil
 }
 

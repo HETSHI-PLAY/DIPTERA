@@ -74,7 +74,7 @@ export function RunInspectorDrawer({
                 <StatusPill status={data.run.status} />
               </div>
             </div>
-            <div className="text-[11px] font-mono-tabular text-[var(--muted)] flex flex-wrap gap-x-4 gap-y-1">
+            <div className="text-xs font-mono-tabular text-[var(--muted)] flex flex-wrap gap-x-4 gap-y-1">
               <span>Workspace: {data.run.workspace.toUpperCase()}</span>
               <span>Tenant: {data.run.tenant || '-'}</span>
               <span>GPU: {data.run.gpuHostId?.toUpperCase() || '-'}</span>
@@ -117,7 +117,7 @@ export function RunInspectorDrawer({
                       <StatusPill status={s.status} />
                     </button>
 
-                    <div className="flex items-center gap-2 text-[11px] font-mono-tabular text-[var(--muted)] shrink-0">
+                    <div className="flex items-center gap-2 text-xs font-mono-tabular text-[var(--muted)] shrink-0">
                       {s.gpuUsed && <span>{s.gpuUsed.toUpperCase()}</span>}
                       {s.tokensPerSec ? <span>{s.tokensPerSec.toFixed(1)} tok/s</span> : null}
                       <span>{s.durationMs} ms</span>
@@ -136,31 +136,31 @@ export function RunInspectorDrawer({
                   {isOpen && (
                     <div className="px-3 py-2.5 border-t border-[var(--line)] bg-[var(--surface-2)] space-y-2 text-xs">
                       {s.modelUsed && (
-                        <div className="font-mono-tabular text-[11px] text-[var(--text-2)]">Model: {s.modelUsed}</div>
+                        <div className="font-mono-tabular text-xs text-[var(--text-2)]">Model: {s.modelUsed}</div>
                       )}
                       {s.errorMessage && (
-                        <div className="text-[var(--rose)] font-mono-tabular text-[11px]">Error: {s.errorMessage}</div>
+                        <div className="text-[var(--rose)] font-mono-tabular text-xs">Error: {s.errorMessage}</div>
                       )}
                       {s.input && (
                         <div>
-                          <div className="text-[11px] font-semibold text-[var(--muted)] mb-1">Input (Redacted)</div>
-                          <pre className="p-2 rounded bg-[var(--surface)] border border-[var(--line)] font-mono-tabular text-[11px] overflow-x-auto">
+                          <div className="text-xs font-semibold text-[var(--muted)] mb-1">Input (Redacted)</div>
+                          <pre className="p-2 rounded bg-[var(--surface)] border border-[var(--line)] font-mono-tabular text-xs overflow-x-auto">
                             {JSON.stringify(s.input, null, 2)}
                           </pre>
                         </div>
                       )}
                       {s.promptSent && (
                         <div>
-                          <div className="text-[11px] font-semibold text-[var(--muted)] mb-1">Prompt Sent</div>
-                          <pre className="p-2 rounded bg-[var(--surface)] border border-[var(--line)] font-mono-tabular text-[11px] max-h-40 overflow-auto whitespace-pre-wrap">
+                          <div className="text-xs font-semibold text-[var(--muted)] mb-1">Prompt Sent</div>
+                          <pre className="p-2 rounded bg-[var(--surface)] border border-[var(--line)] font-mono-tabular text-xs max-h-40 overflow-auto whitespace-pre-wrap">
                             {s.promptSent}
                           </pre>
                         </div>
                       )}
                       {s.rawOutput && (
                         <div>
-                          <div className="text-[11px] font-semibold text-[var(--muted)] mb-1">Output</div>
-                          <pre className="p-2 rounded bg-[var(--surface)] border border-[var(--line)] font-mono-tabular text-[11px] max-h-40 overflow-auto whitespace-pre-wrap">
+                          <div className="text-xs font-semibold text-[var(--muted)] mb-1">Output</div>
+                          <pre className="p-2 rounded bg-[var(--surface)] border border-[var(--line)] font-mono-tabular text-xs max-h-40 overflow-auto whitespace-pre-wrap">
                             {s.rawOutput}
                           </pre>
                         </div>
@@ -184,7 +184,7 @@ export function RunInspectorDrawer({
                         <StatusPill status={ch.status} />
                       </div>
                       {(ch.externalRef || ch.lastError) && (
-                        <div className="text-[11px] font-mono-tabular text-[var(--muted)] truncate">
+                        <div className="text-xs font-mono-tabular text-[var(--muted)] truncate">
                           {ch.lastError || ch.externalRef}
                         </div>
                       )}

@@ -88,10 +88,11 @@ func seedAIPresets(ctx context.Context, pool *pgxpool.Pool) error {
 			},
 		},
 		{
-			id:   "gtx-fast-2stage",
-			name: "GTX Fast 2-Stage",
-			gpu:  "gtx",
-			desc: "Bypass Stage 1 untuk triase cepat di GTX",
+			id:        "gtx-fast-2stage",
+			name:      "GTX Fast 2-Stage",
+			gpu:       "gtx",
+			desc:      "Bypass Stage 1 untuk triase cepat di GTX",
+			isDefault: true,
 			stages: map[string]stageSpec{
 				"stage1": {Enabled: false, Model: "hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M", Temperature: 0.15, NumCtx: 8192, JsonMode: true},
 				"stage2": {Enabled: true, Model: "hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest", Temperature: 0.2, NumCtx: 16384, JsonMode: false, StripThinkTags: true},
@@ -137,6 +138,11 @@ func seedAIPresets(ctx context.Context, pool *pgxpool.Pool) error {
 			return fmt.Errorf("seed preset %s: %w", p.id, err)
 		}
 	}
+	// Ensure each gpu_host_id with presets has at least one default preset (fixes pre-existing GTX rows)
+	_, _ = pool.Exec(ctx, `
+		UPDATE ai_presets SET is_default = TRUE
+		WHERE id = 'gtx-fast-2stage'
+		  AND NOT EXISTS (SELECT 1 FROM ai_presets WHERE gpu_host_id = 'gtx' AND is_default = TRUE)`)
 	return nil
 }
 
@@ -192,14 +198,14 @@ func seedPipelineConfigs(ctx context.Context, pool *pgxpool.Pool, cfg config.Con
 			"irisBaseUrl":             cfg.IRISBaseURL,
 		},
 		"stages": []map[string]any{
-			{"key": "intake", "label": "Intake & Dedup", "enabled": true},
-			{"key": "enrich", "label": "Enrich IP/CVE", "enabled": true},
-			{"key": "ai1", "label": "AI 1: Threat Intent", "enabled": true},
-			{"key": "ai2", "label": "AI 2: Report Synthesis", "enabled": true},
-			{"key": "ai3", "label": "AI 3: Editor & Revisi", "enabled": true},
-			{"key": "guardrail", "label": "Guardrail & Raw IP", "enabled": true},
-			{"key": "iris", "label": "DFIR-IRIS Lifecycle", "enabled": true},
-			{"key": "approval", "label": "Approval 18:00 WIB", "enabled": true},
+			{"key": "intake", "label": "Intake & Dedup", "enabled": true, "order": 1},
+			{"key": "enrich", "label": "Enrich IP/CVE", "enabled": true, "order": 2},
+			{"key": "ai1", "label": "AI 1: Threat Intent", "enabled": true, "order": 3},
+			{"key": "ai2", "label": "AI 2: Report Synthesis", "enabled": true, "order": 4},
+			{"key": "ai3", "label": "AI 3: Editor & Revisi", "enabled": true, "order": 5},
+			{"key": "guardrail", "label": "Guardrail & Raw IP", "enabled": true, "order": 6},
+			{"key": "iris", "label": "DFIR-IRIS Lifecycle", "enabled": true, "order": 7},
+			{"key": "approval", "label": "Approval 18:00 WIB", "enabled": true, "order": 8},
 		},
 		"delivery_channels": []map[string]any{
 			{"key": "pdf_gotenberg", "label": "PDF Gotenberg", "enabled": true, "order": 1},
@@ -240,8 +246,8 @@ func seedPrompts(ctx context.Context, pool *pgxpool.Pool) error {
 			key:      "stage2_report_synthesis",
 			title:    "Tahap 2 — Report Synthesis (SOC LAB)",
 			category: "ai_stage",
-			vars:     []string{"{{workspace_header}}", "{{ioc_table}}", "{{red_sage_intent}}", "{{locked_classification}}", "{{case_name}}", "{{severity}}", "{{agent_name}}", "{{rule_description}}", "{{haproxy_endpoint}}", "{{cve_summary}}", "{{raw_alert_excerpt}}", "{{total_alerts}}", "{{unique_alerts}}", "{{source_ips}}"},
-			content:  "Anda adalah Analis SOC Tier-1 berpengalaman. Susun laporan insiden DFIR-IRIS resmi berbahasa Indonesia formal mengikuti struktur SOC LAB.\n\nATURAN MUTLAK:\n1. Gunakan RAW IP persis seperti aslinya (DILARANG defang seperti [.] atau [:] atau hxxp).\n2. Klasifikasi terkunci adalah **{{locked_classification}}** — DILARANG mengubah ke klasifikasi lain.\n3. Awali persis dengan header workspace di bawah, lalu lanjutkan dengan bagian `## 1. Ringkasan Insiden`, `## 2. Indikator of Compromise (IoC)` (tempel tabel IoC persis seperti yang disediakan), `## 3. Detail Alert`, `## 5. Analisis Teknis`, `## 7. Rekomendasi Penanganan`, dan `## 8. Kesimpulan` berisi `Klasifikasi Final: **{{locked_classification}}**` lalu akhiri dengan `— end of document —`.\n4. Hanya tulis fakta yang didukung log dan dossier di bawah (zero halusinasi IP/CVE/endpoint).\n\n=== HEADER WORKSPACE ===\n{{workspace_header}}\n\n=== RINGKASAN TELEMETRI ===\n- Case: {{case_name}}\n- Host/Agent: {{agent_name}}\n- Rule: {{rule_description}}\n- Endpoint: {{haproxy_endpoint}}\n- Severity: {{severity}}\n- Total Event: {{total_alerts}} ({{unique_alerts}} unik)\n- Source IP: {{source_ips}}\n- Ringkasan CVE: {{cve_summary}}\n\n=== TABEL IOC ===\n{{ioc_table}}\n\n=== PROFIL THREAT INTENT (TAHAP 1) ===\n{{red_sage_intent}}\n\n=== EXCERPT RAW LOG ===\n{{raw_alert_excerpt}}",
+			vars:     []string{"{{workspace_header}}", "{{report_structure_rules}}", "{{ioc_table}}", "{{red_sage_intent}}", "{{locked_classification}}", "{{case_name}}", "{{severity}}", "{{agent_name}}", "{{rule_description}}", "{{haproxy_endpoint}}", "{{cve_summary}}", "{{raw_alert_excerpt}}", "{{total_alerts}}", "{{unique_alerts}}", "{{source_ips}}"},
+			content:  "Anda adalah Analis SOC Tier-1 berpengalaman. Susun laporan insiden DFIR-IRIS resmi berbahasa Indonesia formal mengikuti struktur SOC LAB.\n\n{{report_structure_rules}}\n\n=== HEADER WORKSPACE ===\n{{workspace_header}}\n\n=== RINGKASAN TELEMETRI ===\n- Case: {{case_name}}\n- Host/Agent: {{agent_name}}\n- Rule: {{rule_description}}\n- Endpoint: {{haproxy_endpoint}}\n- Severity: {{severity}}\n- Total Event: {{total_alerts}} ({{unique_alerts}} unik)\n- Source IP: {{source_ips}}\n- Ringkasan CVE: {{cve_summary}}\n\n=== TABEL IOC ===\n{{ioc_table}}\n\n=== PROFIL THREAT INTENT (TAHAP 1) ===\n{{red_sage_intent}}\n\n=== EXCERPT RAW LOG ===\n{{raw_alert_excerpt}}",
 		},
 		{
 			key:      "stage3_qwen_revision",
@@ -249,6 +255,20 @@ func seedPrompts(ctx context.Context, pool *pgxpool.Pool) error {
 			category: "ai_stage",
 			vars:     []string{"{{draft_markdown}}", "{{locked_classification}}"},
 			content:  "Anda adalah Editor Senior SOC. Perbaiki tata bahasa Indonesia formal, konsistensi tabel Markdown, dan kejelasan teknis pada draft laporan berikut TANPA mengubah satu digit pun alamat IP mentah (RAW IP, jangan pernah defang), TANPA mengubah URL atau ID aturan, dan pertahankan klasifikasi terkunci **{{locked_classification}}** serta penutup `— end of document —`.\n\nDraft Laporan:\n{{draft_markdown}}",
+		},
+		{
+			key:      "approval_ai_revision",
+			title:    "Tahap 3 — Revisi AI (Dari Panel Approval)",
+			category: "ai_stage",
+			vars:     []string{"{{reviewer_instruction}}", "{{locked_classification}}", "{{draft_markdown}}"},
+			content:  "Anda adalah Editor Senior SOC. Revisi laporan SOC LAB berikut sesuai instruksi reviewer: \"{{reviewer_instruction}}\".\nATURAN MUTLAK:\n1. Pertahankan semua alamat IP mentah (RAW IP, dilarang defang) dan URL persis seperti log.\n2. Pertahankan klasifikasi terkunci **{{locked_classification}}**.\n3. Pertahankan format bagian SOC LAB dan tutup dengan `— end of document —`.\n\nDraft Laporan Saat Ini:\n{{draft_markdown}}",
+		},
+		{
+			key:      "report_structure_rules",
+			title:    "Aturan Struktur & Format Laporan SOC LAB",
+			category: "report_rules",
+			vars:     []string{"{{locked_classification}}"},
+			content:  "ATURAN MUTLAK:\n1. Gunakan RAW IP persis seperti aslinya (DILARANG defang seperti [.] atau [:] atau hxxp).\n2. Klasifikasi terkunci adalah **{{locked_classification}}** — DILARANG mengubah ke klasifikasi lain.\n3. Awali persis dengan header workspace di bawah, lalu lanjutkan dengan bagian `## 1. Ringkasan Insiden`, `## 2. Indikator of Compromise (IoC)` (tempel tabel IoC persis seperti yang disediakan), `## 3. Detail Alert`, `## 5. Analisis Teknis`, `## 7. Rekomendasi Penanganan`, dan `## 8. Kesimpulan` berisi `Klasifikasi Final: **{{locked_classification}}**` lalu akhiri dengan `— end of document —`.\n4. Hanya tulis fakta yang didukung log dan dossier di bawah (zero halusinasi IP/CVE/endpoint).",
 		},
 		{
 			key:      "header_asoc",

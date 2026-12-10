@@ -7,12 +7,12 @@ export function SeverityBadge({ severity }: { severity?: string }) {
   if (s === 'critical') {
     cls = 'bg-[var(--rose-bg)] text-[var(--rose)] border-[var(--rose-line)] font-bold';
   } else if (s === 'high') {
-    cls = 'bg-[var(--rose-bg)] text-[var(--rose)] border-[var(--rose-line)]';
+    cls = 'bg-[var(--orange-bg)] text-[var(--orange)] border-[var(--orange-line)]';
   } else if (s === 'low') {
     cls = 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border-[var(--ws-accent-line)]';
   }
   return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono-tabular border ${cls}`}>
+    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-mono-tabular border ${cls}`}>
       {(severity || 'Medium').toUpperCase()}
     </span>
   );
@@ -23,17 +23,48 @@ export function StatusPill({ status, label }: { status?: string; label?: string 
   let cls = 'bg-[var(--control)] text-[var(--text-2)] border-[var(--line)]';
   if (['ok', 'completed', 'approved', 'sent', 'true positive'].includes(s)) {
     cls = 'bg-[var(--green-bg)] text-[var(--green)] border-[var(--green-line)]';
-  } else if (['pending', 'waiting_approval', 'queued', 'running', 'delivering', 'sandbox_simulated', 'sandbox', 'revising', 'degraded'].includes(s)) {
+  } else if (
+    ['pending', 'waiting_approval', 'queued', 'running', 'delivering', 'sandbox_simulated', 'sandbox', 'revising', 'degraded'].includes(s)
+  ) {
     cls = 'bg-[var(--amber-bg)] text-[var(--amber)] border-[var(--amber-line)]';
-  } else if (['failed', 'rejected', 'denied', 'unreachable', 'expired', 'delivery_partial_failed', 'error'].includes(s)) {
+  } else if (['failed', 'rejected', 'denied', 'unreachable', 'expired', 'delivery_partial_failed', 'error', 'deleted'].includes(s)) {
     cls = 'bg-[var(--rose-bg)] text-[var(--rose)] border-[var(--rose-line)]';
   } else if (['skipped', 'expired_preserved', 'unconfigured', 'false positive'].includes(s)) {
     cls = 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border-[var(--ws-accent-line)]';
   }
   return (
-    <span className={`inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-mono-tabular border ${cls}`}>
+    <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-mono-tabular border ${cls}`}>
       {label ?? (status || '-')}
     </span>
+  );
+}
+
+export function UserAvatar({
+  displayName,
+  avatarUrl,
+  size = 'md',
+}: {
+  displayName: string;
+  avatarUrl?: string;
+  size?: 'sm' | 'md' | 'lg';
+}) {
+  const dims = size === 'lg' ? 'w-12 h-12 text-base' : size === 'sm' ? 'w-7 h-7 text-xs' : 'w-9 h-9 text-sm';
+  const initial = (displayName || '?').trim().slice(0, 1).toUpperCase();
+  if (avatarUrl) {
+    return (
+      <img
+        src={avatarUrl}
+        alt={displayName}
+        className={`${dims} rounded-full object-cover border border-[var(--line-strong)] shrink-0 bg-[var(--surface-2)]`}
+      />
+    );
+  }
+  return (
+    <div
+      className={`${dims} rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)] flex items-center justify-center font-bold shrink-0`}
+    >
+      {initial}
+    </div>
   );
 }
 
@@ -43,25 +74,27 @@ export function SectionCard({
   action,
   children,
   className = '',
+  noPadding = false,
 }: {
   title?: string;
   subtitle?: string;
   action?: ReactNode;
   children: ReactNode;
   className?: string;
+  noPadding?: boolean;
 }) {
   return (
     <section className={`rounded-xl bg-[var(--surface)] border border-[var(--line)] shadow-[var(--shadow)] ${className}`}>
       {(title || action) && (
         <div className="px-4 py-3 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2">
           <div>
-            {title && <h2 className="text-sm font-bold text-[var(--text)]">{title}</h2>}
+            {title && <h2 className="text-sm font-bold text-[var(--text)] font-display">{title}</h2>}
             {subtitle && <p className="text-xs text-[var(--muted)] mt-0.5">{subtitle}</p>}
           </div>
           {action}
         </div>
       )}
-      <div className="p-4">{children}</div>
+      <div className={noPadding ? '' : 'p-4'}>{children}</div>
     </section>
   );
 }
@@ -125,14 +158,14 @@ export function SlideDrawer({
       >
         <div className="px-5 py-3.5 border-b border-[var(--line)] bg-[var(--surface-2)] flex items-start justify-between gap-3">
           <div>
-            <h3 className="text-sm font-bold text-[var(--text)]">{title}</h3>
+            <h3 className="text-sm font-bold text-[var(--text)] font-display">{title}</h3>
             {subtitle && <p className="text-xs font-mono-tabular text-[var(--muted)] mt-0.5">{subtitle}</p>}
           </div>
           <button
             type="button"
             onClick={onClose}
             aria-label="Tutup panel"
-            className="p-1.5 rounded-lg border border-[var(--line)] hover:bg-[var(--surface-hover)] text-[var(--text-2)]"
+            className="p-2 rounded-lg border border-[var(--line)] hover:bg-[var(--surface-hover)] text-[var(--text-2)]"
           >
             <X className="w-4 h-4" />
           </button>

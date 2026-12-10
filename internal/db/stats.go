@@ -17,6 +17,7 @@ type UserStatRow struct {
 	DisplayName       string              `json:"displayName"`
 	Role              string              `json:"role"`
 	HasAvatar         bool                `json:"hasAvatar"`
+	AvatarURL         string              `json:"avatarUrl,omitempty"`
 	AlertsSubmitted   int                 `json:"alertsSubmitted"`
 	CasesCreated      int                 `json:"casesCreated"`
 	ReviewsCompleted  int                 `json:"reviewsCompleted"`
@@ -24,54 +25,120 @@ type UserStatRow struct {
 	Streak            stats.StreakSummary `json:"streak"`
 }
 
-// GetStats computes operational metrics and weekday streaks per active user.
-func GetStats(ctx context.Context, pool *pgxpool.Pool, workspace, period string) (map[string]any, error) {
-	days := 7
-	switch strings.ToLower(strings.TrimSpace(period)) {
-	case "1d", "today":
-		days = 1
-	case "30d":
-		days = 30
-	case "90d":
-		days = 90
-	}
+// PeriodCounters holds totals for one period bucket (today/week/month/year).
+type PeriodCounters struct {
+	AlertsSubmitted   int   `json:"alertsSubmitted"`
+	CasesCreated      int   `json:"casesCreated"`
+	ReviewsCompleted  int   `json:"reviewsCompleted"`
+	AvgReviewDuration int64 `json:"avgReviewDurationMs"`
+}
 
+// RecentActivityItem summarizes an operational event for Stats Detail Aktivitas feed.
+type RecentActivityItem struct {
+	ID        string    `json:"id"`
+	Type      string    `json:"type"`
+	Workspace string    `json:"workspace"`
+	Tenant    string    `json:"tenant,omitempty"`
+	ActorName string    `json:"actorName,omitempty"`
+	Summary   string    `json:"summary"`
+	Ticket    string    `json:"ticketNumber,omitempty"`
+	IRISID    string    `json:"irisCaseId,omitempty"`
+	CreatedAt time.Time `json:"createdAt"`
+}
+
+// PeriodSinceKey maps period string (today/1d, week/7d, month/30d, 90d, year/365d) to WIB YYYY-MM-DD sinceKey and canonical period.
+func PeriodSinceKey(period string, nowWIB time.Time) (canonical string, sinceKey string) {
+	p := strings.ToLower(strings.TrimSpace(period))
+	switch p {
+	case "1d", "today":
+		return "today", stats.TodayWIBKey(nowWIB)
+	case "30d", "month":
+		return "month", nowWIB.AddDate(0, 0, -29).Format("2006-01-02")
+	case "90d":
+		return "90d", nowWIB.AddDate(0, 0, -89).Format("2006-01-02")
+	case "365d", "year":
+		return "year", nowWIB.AddDate(0, 0, -364).Format("2006-01-02")
+	default:
+		return "week", nowWIB.AddDate(0, 0, -6).Format("2006-01-02")
+	}
+}
+
+// GetStats computes operational metrics, personal 4-period summary, avatar-linked leaderboard, weekday streaks, and recent activities.
+func GetStats(ctx context.Context, pool *pgxpool.Pool, workspace, period string, currentUserIDs ...string) (map[string]any, error) {
 	nowWIB := time.Now().In(stats.WIBLocation())
 	todayKey := stats.TodayWIBKey(nowWIB)
-	sinceKey := nowWIB.AddDate(0, 0, -(days - 1)).Format("2006-01-02")
+	canonicalPeriod, sinceKey := PeriodSinceKey(period, nowWIB)
+
+	currentUserID := ""
+	if len(currentUserIDs) > 0 {
+		currentUserID = strings.TrimSpace(currentUserIDs[0])
+	}
 
 	wsFilter := ""
-	args := []any{sinceKey}
+	wsArgs := []any{}
 	if ws := strings.ToLower(strings.TrimSpace(workspace)); ws != "" && ws != "all" {
 		wsFilter = " AND workspace = $2"
-		args = append(args, NormalizeWorkspace(ws))
+		wsArgs = append(wsArgs, NormalizeWorkspace(ws))
 	}
 
 	type agg struct {
 		alerts, cases, reviews int
 		durTotal               int64
 	}
-	byUser := map[string]*agg{}
-	qAgg := fmt.Sprintf(`
-		SELECT user_id, COALESCE(SUM(alerts_submitted),0), COALESCE(SUM(cases_created),0),
-		       COALESCE(SUM(reviews_completed),0), COALESCE(SUM(review_duration_ms_total),0)
-		FROM user_activity_days
-		WHERE activity_date >= $1%s
-		GROUP BY user_id`, wsFilter)
-	rows, err := pool.Query(ctx, qAgg, args...)
+	loadAgg := func(since string) (map[string]*agg, error) {
+		args := append([]any{since}, wsArgs...)
+		q := fmt.Sprintf(`
+			SELECT user_id, COALESCE(SUM(alerts_submitted),0), COALESCE(SUM(cases_created),0),
+			       COALESCE(SUM(reviews_completed),0), COALESCE(SUM(review_duration_ms_total),0)
+			FROM user_activity_days
+			WHERE activity_date >= $1%s
+			GROUP BY user_id`, wsFilter)
+		rows, err := pool.Query(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		out := map[string]*agg{}
+		for rows.Next() {
+			var uid string
+			var a agg
+			if err := rows.Scan(&uid, &a.alerts, &a.cases, &a.reviews, &a.durTotal); err != nil {
+				return nil, err
+			}
+			out[uid] = &a
+		}
+		return out, rows.Err()
+	}
+
+	byUser, err := loadAgg(sinceKey)
 	if err != nil {
 		return nil, err
 	}
-	for rows.Next() {
-		var uid string
-		var a agg
-		if err := rows.Scan(&uid, &a.alerts, &a.cases, &a.reviews, &a.durTotal); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		byUser[uid] = &a
+
+	// Load all-year buckets for personal 4-period breakdown when currentUserID is present
+	personalPeriods := map[string]PeriodCounters{
+		"today": {}, "week": {}, "month": {}, "year": {},
 	}
-	rows.Close()
+	if currentUserID != "" {
+		for _, k := range []string{"today", "week", "month", "year"} {
+			_, sk := PeriodSinceKey(k, nowWIB)
+			m, mErr := loadAgg(sk)
+			if mErr == nil {
+				if a, ok := m[currentUserID]; ok {
+					var avg int64
+					if a.reviews > 0 {
+						avg = a.durTotal / int64(a.reviews)
+					}
+					personalPeriods[k] = PeriodCounters{
+						AlertsSubmitted:   a.alerts,
+						CasesCreated:      a.cases,
+						ReviewsCompleted:  a.reviews,
+						AvgReviewDuration: avg,
+					}
+				}
+			}
+		}
+	}
 
 	activeDates := map[string][]string{}
 	dRows, err := pool.Query(ctx, `SELECT DISTINCT user_id, activity_date FROM user_activity_days ORDER BY activity_date ASC`)
@@ -100,7 +167,8 @@ func GetStats(ctx context.Context, pool *pgxpool.Pool, workspace, period string)
 	}
 
 	uRows, err := pool.Query(ctx, `
-		SELECT id, username, display_name, role, (avatar_data IS NOT NULL)
+		SELECT id, username, display_name, role, (avatar_data IS NOT NULL),
+		       COALESCE(EXTRACT(EPOCH FROM avatar_updated_at)::bigint, 0)
 		FROM users WHERE is_active = TRUE
 		ORDER BY CASE WHEN role = 'admin' THEN 0 ELSE 1 END, created_at ASC`)
 	if err != nil {
@@ -110,10 +178,15 @@ func GetStats(ctx context.Context, pool *pgxpool.Pool, workspace, period string)
 
 	leaderboard := []UserStatRow{}
 	totalAlerts, totalCases, totalReviews := 0, 0, 0
+	var personalUser *UserStatRow
 	for uRows.Next() {
 		var row UserStatRow
-		if err := uRows.Scan(&row.UserID, &row.Username, &row.DisplayName, &row.Role, &row.HasAvatar); err != nil {
+		var avEpoch int64
+		if err := uRows.Scan(&row.UserID, &row.Username, &row.DisplayName, &row.Role, &row.HasAvatar, &avEpoch); err != nil {
 			return nil, err
+		}
+		if row.HasAvatar {
+			row.AvatarURL = fmt.Sprintf("/api/auth/avatar?userId=%s&v=%d", row.UserID, avEpoch)
 		}
 		if a, ok := byUser[row.UserID]; ok {
 			row.AlertsSubmitted = a.alerts
@@ -127,11 +200,46 @@ func GetStats(ctx context.Context, pool *pgxpool.Pool, workspace, period string)
 		totalAlerts += row.AlertsSubmitted
 		totalCases += row.CasesCreated
 		totalReviews += row.ReviewsCompleted
+		if currentUserID != "" && row.UserID == currentUserID {
+			copyRow := row
+			personalUser = &copyRow
+		}
 		leaderboard = append(leaderboard, row)
 	}
 
+	// Recent operational activities from history_entries
+	recent := []RecentActivityItem{}
+	actSQL := `
+		SELECT id, COALESCE(status,'completed'), workspace, COALESCE(tenant,''), COALESCE(created_by_name,'Analis'),
+		       COALESCE(case_name, ticket_number, id), COALESCE(ticket_number,''), COALESCE(iris_case_id,''), created_at
+		FROM history_entries`
+	actArgs := []any{}
+	if ws := strings.ToLower(strings.TrimSpace(workspace)); ws != "" && ws != "all" {
+		actSQL += " WHERE workspace = $1"
+		actArgs = append(actArgs, NormalizeWorkspace(ws))
+	}
+	actSQL += " ORDER BY created_at DESC LIMIT 15"
+	if rRows, rErr := pool.Query(ctx, actSQL, actArgs...); rErr == nil {
+		for rRows.Next() {
+			var it RecentActivityItem
+			if rRows.Scan(&it.ID, &it.Type, &it.Workspace, &it.Tenant, &it.ActorName, &it.Summary, &it.Ticket, &it.IRISID, &it.CreatedAt) == nil {
+				recent = append(recent, it)
+			}
+		}
+		rRows.Close()
+	}
+
+	var personalPayload map[string]any
+	if personalUser != nil {
+		personalPayload = map[string]any{
+			"user":    personalUser,
+			"periods": personalPeriods,
+			"streak":  personalUser.Streak,
+		}
+	}
+
 	return map[string]any{
-		"period":   period,
+		"period":   canonicalPeriod,
 		"todayKey": todayKey,
 		"sinceKey": sinceKey,
 		"totals": map[string]int{
@@ -139,6 +247,8 @@ func GetStats(ctx context.Context, pool *pgxpool.Pool, workspace, period string)
 			"casesCreated":     totalCases,
 			"reviewsCompleted": totalReviews,
 		},
-		"users": leaderboard,
+		"personal":         personalPayload,
+		"users":            leaderboard,
+		"recentActivities": recent,
 	}, nil
 }

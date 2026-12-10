@@ -80,3 +80,39 @@ func TestEnrichIPsBatchCachedAndAbuseCheck(t *testing.T) {
 		t.Fatalf("expected maxScore=92, got %d", maxScore)
 	}
 }
+
+func TestSyncIPTelemetryDryAndLive(t *testing.T) {
+	var posted bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/ip-intel" {
+			posted = true
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer srv.Close()
+
+	e := NewEnricher(srv.URL, false)
+	// Dry-run must NOT post
+	if err := e.SyncIPTelemetry(WithDryRun(context.Background(), true), IPTelemetryPayload{IP: "185.220.101.44"}); err != nil {
+		t.Fatal(err)
+	}
+	if posted {
+		t.Fatalf("dry-run should skip SyncIPTelemetry POST")
+	}
+	// Private IP must NOT post
+	if err := e.SyncIPTelemetry(context.Background(), IPTelemetryPayload{IP: "10.20.100.5"}); err != nil {
+		t.Fatal(err)
+	}
+	if posted {
+		t.Fatalf("private IP should skip SyncIPTelemetry POST")
+	}
+	// Live public IP must post
+	if err := e.SyncIPTelemetry(context.Background(), IPTelemetryPayload{IP: "185.220.101.44", AttackTypes: []string{"SSH Brute Force"}}); err != nil {
+		t.Fatal(err)
+	}
+	if !posted {
+		t.Fatalf("expected live public IP SyncIPTelemetry POST")
+	}
+}

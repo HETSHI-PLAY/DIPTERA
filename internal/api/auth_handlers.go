@@ -154,6 +154,7 @@ func handlePutAvatar(deps Dependencies) http.HandlerFunc {
 			var body struct {
 				MimeType string `json:"mimeType"`
 				Data     string `json:"data"`
+				DataURL  string `json:"dataUrl"`
 			}
 			if err := decodeJSON(w, r, &body, 1024*1024); err != nil {
 				writeError(w, err)
@@ -161,6 +162,9 @@ func handlePutAvatar(deps Dependencies) http.HandlerFunc {
 			}
 			declaredMime = body.MimeType
 			b64 := strings.TrimSpace(body.Data)
+			if b64 == "" {
+				b64 = strings.TrimSpace(body.DataURL)
+			}
 			if strings.HasPrefix(b64, "data:") {
 				if meta, rest, ok := strings.Cut(b64, ","); ok {
 					b64 = rest

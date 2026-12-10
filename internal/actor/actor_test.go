@@ -37,4 +37,30 @@ func TestExtractIPsFromHistoryHandlesLegacyDefangedAndSourceIPs(t *testing.T) {
 	if len(ips) != 2 || ips[0] != "185.220.101.44" || ips[1] != "203.0.113.77" {
 		t.Fatalf("unexpected extracted IPs: %v", ips)
 	}
+
+	v2Data := map[string]any{
+		"markdown": "Legacy report from 198.51.100.22 targeting portal",
+	}
+	v2IPs := ExtractIPsFromHistory(v2Data)
+	if len(v2IPs) != 1 || v2IPs[0] != "198.51.100.22" {
+		t.Fatalf("expected IP extracted from v2 markdown field, got %v", v2IPs)
+	}
+}
+
+func TestBuildActorAnalyticsSummary(t *testing.T) {
+	matches := []IndicatorMatch{
+		{Tenant: "SGU", Classification: "True Positive", RuleDescription: "SSH brute force login attempt"},
+		{Tenant: "SGU", Classification: "True Positive", RuleDescription: "SSH brute force login attempt"},
+		{Tenant: "Petra", Classification: "True Positive", RuleDescription: "Web SQLi probe"},
+	}
+	an := BuildActorAnalytics(matches, nil, SearchSummary{TotalMatches: 3, UniqueCases: 3})
+	if len(an.TargetTenants) != 2 || an.TargetTenants[0].Tenant != "SGU" || an.TargetTenants[0].Count != 2 {
+		t.Fatalf("unexpected targetTenants: %+v", an.TargetTenants)
+	}
+	if len(an.TopRules) == 0 || an.TopRules[0].Name != "SSH brute force login attempt" {
+		t.Fatalf("unexpected topRules: %+v", an.TopRules)
+	}
+	if an.IntentSummary == "" {
+		t.Fatalf("expected non-empty intentSummary")
+	}
 }

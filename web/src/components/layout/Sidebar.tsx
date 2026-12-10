@@ -8,7 +8,6 @@ import {
   Settings2,
   SlidersHorizontal,
   Terminal,
-  Users,
 } from 'lucide-react';
 import type { ComponentType } from 'react';
 
@@ -16,13 +15,12 @@ export type NavKey =
   | 'queue'
   | 'history'
   | 'approvals'
-  | 'actors'
   | 'stats'
   | 'wazuh'
+  | 'actors'
   | 'studio'
   | 'console'
-  | 'settings'
-  | 'users';
+  | 'settings';
 
 interface NavItem {
   key: NavKey;
@@ -35,19 +33,19 @@ const OPS_ITEMS: NavItem[] = [
   { key: 'queue', label: 'Antrian', icon: Inbox },
   { key: 'history', label: 'Riwayat', icon: Clock },
   { key: 'approvals', label: 'Approval', icon: CheckCircle2 },
-  { key: 'actors', label: 'Cari Actor', icon: Search },
   { key: 'stats', label: 'Statistik', icon: BarChart3 },
   { key: 'wazuh', label: 'Wazuh Hit', icon: Activity },
 ];
 
 const SYS_ITEMS: NavItem[] = [
+  { key: 'actors', label: 'Cari Actor', icon: Search },
   { key: 'studio', label: 'Pipeline Studio', icon: SlidersHorizontal, adminOnly: true },
-  { key: 'console', label: 'Troubleshooting', icon: Terminal },
-  { key: 'settings', label: 'Pengaturan', icon: Settings2 },
-  { key: 'users', label: 'Manajemen User', icon: Users, adminOnly: true },
+  { key: 'console', label: 'Konsol & Health', icon: Terminal },
+  { key: 'settings', label: 'Pengaturan', icon: Settings2, adminOnly: true },
 ];
 
 interface SidebarProps {
+  open: boolean;
   activeNav: NavKey;
   onSelectNav: (key: NavKey) => void;
   isAdmin: boolean;
@@ -56,12 +54,15 @@ interface SidebarProps {
 }
 
 export function Sidebar({
+  open,
   activeNav,
   onSelectNav,
   isAdmin,
   queueCount,
   pendingApprovalCount,
 }: SidebarProps) {
+  if (!open) return null;
+
   const getBadge = (key: NavKey): string | undefined => {
     if (key === 'queue') return String(queueCount);
     if (key === 'approvals') return String(pendingApprovalCount);
@@ -74,7 +75,7 @@ export function Sidebar({
 
     return (
       <div className="space-y-1">
-        <div className="px-3 py-1 text-[11px] font-semibold uppercase tracking-wider text-[var(--muted)]">
+        <div className="px-3 py-1 text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
           {title}
         </div>
         {visible.map((item) => {
@@ -99,7 +100,7 @@ export function Sidebar({
               </span>
               {badge !== undefined && (
                 <span
-                  className={`font-mono-tabular text-xs px-1.5 py-0.5 rounded-full ${
+                  className={`font-mono-tabular text-xs px-2 py-0.5 rounded-full ${
                     item.key === 'approvals' && pendingApprovalCount > 0
                       ? 'bg-[var(--amber-bg)] text-[var(--amber)] border border-[var(--amber-line)]'
                       : 'bg-[var(--control)] text-[var(--text-2)]'
@@ -116,10 +117,10 @@ export function Sidebar({
   };
 
   return (
-    <aside className="w-full lg:w-56 shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--line)] bg-[var(--shell)] p-3 space-y-5">
+    <aside className="w-full lg:w-[228px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--line)] bg-[var(--shell)] p-3 space-y-5">
       {renderGroup('Operasi', OPS_ITEMS)}
       <div className="border-t border-[var(--line)]" />
-      {renderGroup('Sistem', SYS_ITEMS)}
+      {renderGroup('Intelijen & Sistem', SYS_ITEMS)}
     </aside>
   );
 }

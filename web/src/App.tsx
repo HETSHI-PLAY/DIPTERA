@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useCallback, useEffect, useState } from 'react';
+import { AccountModal } from './components/auth/AccountModal';
 import { LoginView } from './components/auth/LoginView';
 import { ActorQuickDrawer } from './components/drawers/ActorQuickDrawer';
 import { RunInspectorDrawer } from './components/drawers/RunInspectorDrawer';
@@ -26,10 +27,10 @@ import { SettingsView } from './views/SettingsView';
 import { StatsView } from './views/StatsView';
 import { StudioView } from './views/StudioView';
 import { TroubleshootingView } from './views/TroubleshootingView';
-import { UsersView } from './views/UsersView';
 import { WazuhHitView } from './views/WazuhHitView';
 
 const THEME_STORAGE_KEY = 'diptera.theme.v1';
+const SIDEBAR_STORAGE_KEY = 'diptera.sidebar.open.v1';
 
 function readInitialTheme(): ThemeMode {
   try {
@@ -39,12 +40,23 @@ function readInitialTheme(): ThemeMode {
   }
 }
 
+function readInitialSidebar(): boolean {
+  try {
+    const raw = localStorage.getItem(SIDEBAR_STORAGE_KEY);
+    return raw === null ? true : raw === 'true';
+  } catch {
+    return true;
+  }
+}
+
 export function App() {
   const qc = useQueryClient();
   const [theme, setTheme] = useState<ThemeMode>(readInitialTheme);
+  const [sidebarOpen, setSidebarOpen] = useState<boolean>(readInitialSidebar);
   const [workspace, setWorkspace] = useState<WorkspaceKey>('asoc');
   const [activeNav, setActiveNav] = useState<NavKey>('queue');
   const [quickSearchOpen, setQuickSearchOpen] = useState(false);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [inspectRunId, setInspectRunId] = useState<string | null>(null);
   const [inspectIP, setInspectIP] = useState<string | null>(null);
   const [actorInitialQuery, setActorInitialQuery] = useState<string>('');
@@ -67,6 +79,14 @@ export function App() {
       // ignore
     }
   }, [theme]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SIDEBAR_STORAGE_KEY, String(sidebarOpen));
+    } catch {
+      // ignore
+    }
+  }, [sidebarOpen]);
 
   useEffect(() => {
     document.documentElement.dataset.workspace = workspace;
@@ -128,7 +148,7 @@ export function App() {
     setLiveConsoleEntries((prev) => [entry, ...prev].slice(0, 100));
   }, []);
 
-  const { connected: sseConnected } = useDipteraSSE(isAuthenticated, handleConsoleEvent);
+  useDipteraSSE(isAuthenticated, handleConsoleEvent);
 
   const handleLogout = async () => {
     await logout();
@@ -139,7 +159,7 @@ export function App() {
   if (authQ.isLoading) {
     return (
       <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center text-xs font-mono-tabular text-[var(--muted)]">
-        Memuat sesi Diptera v3...
+        Memuat sesi Diptera...
       </div>
     );
   }
@@ -155,6 +175,7 @@ export function App() {
   }
 
   const isAdmin = user.role === 'admin';
+  const sandboxMode = metaQ.data?.sandboxMode ?? healthQ.data?.sandboxMode ?? false;
   const activeQueueCount = (queueQ.data?.items ?? []).filter((r) => ['queued', 'running', 'delivering'].includes(r.status)).length;
   const pendingApprovalCount = approvalsQ.data?.counts.pending ?? 0;
 
@@ -165,10 +186,11 @@ export function App() {
         onToggleTheme={() => setTheme((prev) => (prev === 'light' ? 'dark' : 'light'))}
         workspace={workspace}
         onSwitchWorkspace={setWorkspace}
-        sandboxMode={metaQ.data?.sandboxMode ?? healthQ.data?.sandboxMode ?? true}
-        backendHealthy={Boolean(healthQ.data?.ok)}
-        sseConnected={sseConnected}
+        sandboxMode={sandboxMode}
+        sidebarOpen={sidebarOpen}
+        onToggleSidebar={() => setSidebarOpen((v) => !v)}
         user={user}
+        onOpenAccount={() => setAccountModalOpen(true)}
         onOpenQuickSearch={() => setQuickSearchOpen(true)}
         onLogout={() => void handleLogout()}
       />
@@ -177,6 +199,7 @@ export function App() {
 
       <div className="flex-1 flex flex-col lg:flex-row">
         <Sidebar
+          open={sidebarOpen}
           activeNav={activeNav}
           onSelectNav={setActiveNav}
           isAdmin={isAdmin}
@@ -185,12 +208,12 @@ export function App() {
         />
 
         <main className="flex-1 p-4 sm:p-5 lg:p-6 min-w-0">
-          <div className="max-w-7xl mx-auto">
+          <div className="max-w-[1380px] mx-auto">
             {activeNav === 'queue' && (
               <QueueView
                 workspace={workspace}
                 isAdmin={isAdmin}
-                sandboxMode={metaQ.data?.sandboxMode ?? healthQ.data?.sandboxMode ?? true}
+                sandboxMode={sandboxMode}
                 onInspectRun={setInspectRunId}
                 onInspectIP={setInspectIP}
                 onToast={pushToast}
@@ -207,11 +230,21 @@ export function App() {
             {activeNav === 'approvals' && (
               <ApprovalView workspace={workspace} onInspectIP={setInspectIP} onToast={pushToast} />
             )}
-            {activeNav === 'actors' && (
-              <ActorSearchView initialQuery={actorInitialQuery} isAdmin={isAdmin} onToast={pushToast} />
-            )}
             {activeNav === 'stats' && <StatsView workspace={workspace} />}
-            {activeNav === 'wazuh' && <WazuhHitView onToast={pushToast} />}
+            {activeNav === 'wazuh' && (
+              <WazuhHitView
+                onNavigateSettings={isAdmin ? () => setActiveNav('settings') : undefined}
+                onToast={pushToast}
+              />
+            )}
+            {activeNav === 'actors' && (
+              <ActorSearchView
+                initialQuery={actorInitialQuery}
+                isAdmin={isAdmin}
+                onInspectRun={setInspectRunId}
+                onToast={pushToast}
+              />
+            )}
             {activeNav === 'studio' && isAdmin && <StudioView onToast={pushToast} />}
             {activeNav === 'console' && (
               <TroubleshootingView
@@ -221,18 +254,24 @@ export function App() {
                 onToast={pushToast}
               />
             )}
-            {activeNav === 'settings' && (
+            {activeNav === 'settings' && isAdmin && (
               <SettingsView
-                user={user}
-                sandboxMode={metaQ.data?.sandboxMode ?? true}
-                onUserRefreshed={() => void qc.invalidateQueries({ queryKey: ['auth-me'] })}
+                currentUserId={user.id}
+                sandboxMode={sandboxMode}
                 onToast={pushToast}
               />
             )}
-            {activeNav === 'users' && isAdmin && <UsersView currentUserId={user.id} onToast={pushToast} />}
           </div>
         </main>
       </div>
+
+      <AccountModal
+        open={accountModalOpen}
+        onClose={() => setAccountModalOpen(false)}
+        user={user}
+        onUserRefreshed={() => void qc.invalidateQueries({ queryKey: ['auth-me'] })}
+        onToast={pushToast}
+      />
 
       <CommandPalette
         open={quickSearchOpen}

@@ -271,7 +271,7 @@ func (s *Service) ListPresets(ctx context.Context) ([]AIPresetRecord, error) {
 	return out, rows.Err()
 }
 
-// UpsertPreset validates and persists an AI preset configuration.
+// UpsertPreset validates and persists an AI preset configuration, scoping isDefault per gpuHostId.
 func (s *Service) UpsertPreset(ctx context.Context, p AIPresetRecord) (AIPresetRecord, error) {
 	p.ID = strings.ToLower(strings.TrimSpace(p.ID))
 	p.Name = strings.TrimSpace(p.Name)
@@ -283,7 +283,19 @@ func (s *Service) UpsertPreset(ctx context.Context, p AIPresetRecord) (AIPresetR
 	if err != nil {
 		return p, err
 	}
-	if _, err := s.pool.Exec(ctx, `
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return p, err
+	}
+	defer func() { _ = tx.Rollback(ctx) }()
+
+	if p.IsDefault {
+		if _, err := tx.Exec(ctx, `UPDATE ai_presets SET is_default = FALSE WHERE gpu_host_id = $1 AND id <> $2`, p.GPUHostID, p.ID); err != nil {
+			return p, err
+		}
+	}
+	if _, err := tx.Exec(ctx, `
 		INSERT INTO ai_presets (id, name, gpu_host_id, description, stages_json, is_default, updated_at)
 		VALUES ($1, $2, $3, NULLIF($4,''), $5::jsonb, $6, NOW())
 		ON CONFLICT (id) DO UPDATE SET
@@ -295,6 +307,9 @@ func (s *Service) UpsertPreset(ctx context.Context, p AIPresetRecord) (AIPresetR
 			updated_at = NOW()`,
 		p.ID, p.Name, p.GPUHostID, strings.TrimSpace(p.Description), string(stagesBytes), p.IsDefault,
 	); err != nil {
+		return p, err
+	}
+	if err := tx.Commit(ctx); err != nil {
 		return p, err
 	}
 	return p, nil
@@ -414,23 +429,42 @@ func (s *Service) ListPipelineConfigs(ctx context.Context) (map[string]any, erro
 	return out, rows.Err()
 }
 
-// UpdatePipelineConfig validates and updates runtime, stages, or delivery_channels config.
+// PipelineStageConfig defines order & toggle state for one pipeline stage.
+type PipelineStageConfig struct {
+	Key     string `json:"key"`
+	Label   string `json:"label"`
+	Enabled bool   `json:"enabled"`
+	Order   int    `json:"order"`
+}
+
+// UpdatePipelineConfig validates and updates runtime, stages, delivery_channels, or wazuh_config config.
 func (s *Service) UpdatePipelineConfig(ctx context.Context, key string, value any, actor string) (any, error) {
 	k := strings.TrimSpace(key)
 	switch k {
-	case "runtime", "stages", "delivery_channels":
+	case "runtime", "stages", "delivery_channels", "wazuh_config":
 	default:
-		return nil, &auth.APIError{Status: 400, Message: "Kunci pipeline_configs harus runtime, stages, atau delivery_channels"}
+		return nil, &auth.APIError{Status: 400, Message: "Kunci pipeline_configs harus runtime, stages, delivery_channels, atau wazuh_config"}
 	}
 
 	normalized := value
-	if k == "delivery_channels" {
+	switch k {
+	case "delivery_channels":
 		raw, _ := json.Marshal(value)
 		var chs []DeliveryChannelConfig
 		if err := json.Unmarshal(raw, &chs); err != nil {
 			return nil, &auth.APIError{Status: 400, Message: "Format delivery_channels tidak valid"}
 		}
 		normalized = NormalizeDeliveryChannelsOrder(chs)
+	case "stages":
+		raw, _ := json.Marshal(value)
+		var stgs []PipelineStageConfig
+		if err := json.Unmarshal(raw, &stgs); err != nil {
+			return nil, &auth.APIError{Status: 400, Message: "Format stages tidak valid"}
+		}
+		for i := range stgs {
+			stgs[i].Order = i + 1
+		}
+		normalized = stgs
 	}
 
 	b, err := json.Marshal(normalized)
@@ -593,6 +627,12 @@ func (s *Service) RollbackPrompt(ctx context.Context, key string, targetVersion 
 	}
 	updated, _, err := s.UpdatePrompt(ctx, key, targetContent, note, actor)
 	return updated, targetVersion, err
+}
+
+// ResetPromptToDefault restores the initial seeded prompt (version 1) as a new version snapshot.
+func (s *Service) ResetPromptToDefault(ctx context.Context, key, actor string) (*PromptTemplateRecord, error) {
+	updated, _, err := s.RollbackPrompt(ctx, key, 1, "Reset ke template default awal", actor)
+	return updated, err
 }
 
 // ExportBundle exports all non-secret Studio configuration into a portable JSON bundle.

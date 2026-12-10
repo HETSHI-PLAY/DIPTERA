@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"flag"
 	"log"
 	"net/http"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/HETSHI-PLAY/diptera/internal/actor"
 	"github.com/HETSHI-PLAY/diptera/internal/ai"
 	"github.com/HETSHI-PLAY/diptera/internal/api"
 	"github.com/HETSHI-PLAY/diptera/internal/approval"
@@ -31,6 +33,9 @@ import (
 )
 
 func main() {
+	backfillActors := flag.Bool("backfill-actors", false, "Run idempotent history_entries -> case_indicators actor backfill and exit")
+	flag.Parse()
+
 	cfg := config.Load()
 
 	masterKey := cfg.MasterKey
@@ -101,13 +106,17 @@ func main() {
 		sseHub,
 	)
 	delivOrch.SetSandboxResolver(runtimeState.IsSandbox)
+	delivOrch.SetConsole(consoleRing)
 
 	worker := pipeline.NewWorker(pool, cfg, gpuSched, ollamaClient, enricher, irisClient, sseHub)
 	worker.SetSandboxResolver(runtimeState.IsSandbox)
 	worker.SetDeliveryTrigger(delivOrch)
+	worker.SetConsole(consoleRing)
 
 	approvalSvc := approval.NewService(pool, cfg, irisClient, delivOrch, gpuSched, ollamaClient, auditRec, sseHub)
 	approvalSvc.SetSandboxResolver(runtimeState.IsSandbox)
+	approvalSvc.SetWorker(worker)
+	approvalSvc.SetConsole(consoleRing)
 	deadlineSched := approval.NewDeadlineScheduler(pool, cfg, irisClient, delivOrch, auditRec, sseHub)
 	deadlineSched.SetSandboxResolver(runtimeState.IsSandbox)
 
@@ -115,6 +124,15 @@ func main() {
 		defer pool.Close()
 		if err := db.RunMigrations(ctx, pool); err != nil {
 			log.Fatalf("run migrations: %v", err)
+		}
+		if *backfillActors {
+			res, bfErr := actor.BackfillFromHistory(ctx, pool)
+			if bfErr != nil {
+				log.Fatalf("backfill actors: %v", bfErr)
+			}
+			log.Printf("[INFO] actor backfill completed: scannedHistory=%d insertedIndicators=%d skippedExisting=%d",
+				res.ScannedHistory, res.InsertedIndicators, res.SkippedExisting)
+			return
 		}
 		if err := db.SeedDefaults(ctx, pool, cfg); err != nil {
 			log.Fatalf("seed defaults: %v", err)

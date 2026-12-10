@@ -132,6 +132,52 @@ func handleApprovalCheckDeadlines(deps Dependencies) http.HandlerFunc {
 	}
 }
 
+func handleApprovalDelete(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) || deps.Approvals == nil {
+			return
+		}
+		user := auth.UserFromContext(r.Context())
+		var body struct {
+			ConfirmPhrase string `json:"confirmPhrase"`
+		}
+		_ = decodeJSON(w, r, &body, defaultMaxBodyBytes)
+		if strings.TrimSpace(body.ConfirmPhrase) == "" {
+			body.ConfirmPhrase = r.URL.Query().Get("confirmPhrase")
+		}
+		res, err := deps.Approvals.DeleteCase(r.Context(), chi.URLParam(r, "id"), body.ConfirmPhrase, user.ID, user.DisplayName, clientIP(r))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
+func handleApprovalPurge(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) || deps.Approvals == nil {
+			return
+		}
+		user := auth.UserFromContext(r.Context())
+		var body struct {
+			Workspace     string `json:"workspace"`
+			Status        string `json:"status"`
+			ConfirmPhrase string `json:"confirmPhrase"`
+		}
+		if err := decodeJSON(w, r, &body, defaultMaxBodyBytes); err != nil {
+			writeError(w, err)
+			return
+		}
+		res, err := deps.Approvals.Purge(r.Context(), body.Workspace, body.Status, body.ConfirmPhrase, user.ID, user.DisplayName, clientIP(r))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
+	}
+}
+
 func handleRunDeliveryList(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requireDB(deps, w) || deps.Delivery == nil {

@@ -49,6 +49,15 @@ export interface AuthUser {
   updatedAt: string;
 }
 
+export function avatarUrlForUser(u?: { id?: string; userId?: string; hasAvatar?: boolean; avatarUpdatedAt?: string; avatarUrl?: string }): string | undefined {
+  if (!u || !u.hasAvatar) return undefined;
+  if (u.avatarUrl) return u.avatarUrl;
+  const uid = u.id || u.userId;
+  if (!uid) return undefined;
+  const ver = u.avatarUpdatedAt ? encodeURIComponent(u.avatarUpdatedAt) : '1';
+  return `/api/auth/avatar?userId=${encodeURIComponent(uid)}&v=${ver}`;
+}
+
 export interface GpuHostSummary {
   id: string;
   name: string;
@@ -216,9 +225,12 @@ export interface HistoryEntry {
   createdByName?: string;
   reviewedByName?: string;
   approvalStatus?: string;
+  matchSnippet?: string;
   data: {
     reportMarkdown?: string;
+    markdown?: string;
     reportClassification?: string;
+    classification?: string;
     lockedClassification?: string;
     sourceIps?: string[];
     gpuHostId?: string;
@@ -315,6 +327,14 @@ export interface ActorSearchResponse {
     isp: string;
     reputationSource: string;
     cacheHit: boolean;
+    attackTypes?: string[];
+    mitreTactics?: string[];
+    targetHosts?: string[];
+    endpointsTargeted?: string[];
+    httpMethodsUsed?: string[];
+    totalAlertCount?: number;
+    firstSeen?: string;
+    lastSeen?: string;
   };
   summary: {
     totalMatches: number;
@@ -324,6 +344,15 @@ export interface ActorSearchResponse {
     lastSeenAt?: string;
     classifications: Record<string, number>;
     severities: Record<string, number>;
+  };
+  analytics?: {
+    targetTenants: Array<{ tenant: string; count: number; pct: number }>;
+    targetHosts: string[];
+    endpointsTargeted: string[];
+    attackTactics: Array<{ name: string; count: number }>;
+    topRules: Array<{ name: string; count: number }>;
+    timeline: Array<{ date: string; count: number }>;
+    intentSummary: string;
   };
   matches: Array<{
     indicatorId: number;
@@ -343,6 +372,43 @@ export interface ActorSearchResponse {
   }>;
 }
 
+export interface StatsUserRow {
+  userId: string;
+  username: string;
+  displayName: string;
+  role: string;
+  hasAvatar: boolean;
+  avatarUrl?: string;
+  alertsSubmitted: number;
+  casesCreated: number;
+  reviewsCompleted: number;
+  avgReviewDurationMs: number;
+  streak: {
+    todayKey: string;
+    currentStreak: number;
+    bestStreak: number;
+    bestComputed?: number;
+    bestStart?: string;
+    bestEnd?: string;
+    streakStatus: string;
+    weekStrip: Array<{
+      dateKey: string;
+      label: string;
+      isWeekend: boolean;
+      isToday: boolean;
+      isFuture: boolean;
+      active: boolean;
+    }>;
+  };
+}
+
+export interface StatsPeriodCounters {
+  alertsSubmitted: number;
+  casesCreated: number;
+  reviewsCompleted: number;
+  avgReviewDurationMs: number;
+}
+
 export interface StatsResponse {
   period: string;
   todayKey: string;
@@ -352,37 +418,54 @@ export interface StatsResponse {
     casesCreated: number;
     reviewsCompleted: number;
   };
-  users: Array<{
-    userId: string;
-    username: string;
-    displayName: string;
-    role: string;
-    hasAvatar: boolean;
-    alertsSubmitted: number;
-    casesCreated: number;
-    reviewsCompleted: number;
-    avgReviewDurationMs: number;
-    streak: {
-      todayKey: string;
-      currentStreak: number;
-      bestStreak: number;
-      streakStatus: string;
-      weekStrip: Array<{
-        dateKey: string;
-        label: string;
-        isWeekend: boolean;
-        isToday: boolean;
-        isFuture: boolean;
-        active: boolean;
-      }>;
-    };
+  personal?: {
+    user: StatsUserRow;
+    periods: Record<'today' | 'week' | 'month' | 'year', StatsPeriodCounters>;
+    streak: StatsUserRow['streak'];
+  } | null;
+  users: StatsUserRow[];
+  recentActivities?: Array<{
+    id: string;
+    type: string;
+    workspace: string;
+    tenant?: string;
+    actorName?: string;
+    summary: string;
+    ticketNumber?: string;
+    irisCaseId?: string;
+    createdAt: string;
   }>;
+}
+
+export interface WazuhTenantIndexer {
+  id: string;
+  name: string;
+  pattern: string;
+}
+
+export interface WazuhTenantGroup {
+  id: string;
+  name: string;
+  tenantIds: string[];
+}
+
+export interface WazuhConfig {
+  indexerUrl: string;
+  username: string;
+  password?: string;
+  hasPassword?: boolean;
+  indexPattern: string;
+  verifyTls: boolean;
+  tenantIndexers: WazuhTenantIndexer[];
+  tenantGroups?: WazuhTenantGroup[];
 }
 
 export interface WazuhHitsResponse {
   ok: boolean;
   total: number;
   severitySummary: string;
+  selectionMode?: string;
+  groupName?: string;
   tenants: Array<{
     id: string;
     name: string;
@@ -390,6 +473,17 @@ export interface WazuhHitsResponse {
     count: number;
     error?: string;
   }>;
+  bySeverity?: {
+    low: number;
+    medium: number;
+    high: number;
+    critical: number;
+  };
+  topAgents?: Array<{ key: string; label?: string; count: number }>;
+  topRules?: Array<{ key: string; label?: string; count: number }>;
+  formattedFull?: string;
+  formattedShort?: string;
+  queriedAt?: string;
 }
 
 export interface StudioOverviewResponse {
@@ -425,8 +519,9 @@ export interface StudioOverviewResponse {
       gotenbergUrl?: string;
       irisBaseUrl?: string;
     };
-    stages?: Array<{ key: string; label: string; enabled: boolean }>;
+    stages?: Array<{ key: string; label: string; enabled: boolean; order?: number }>;
     delivery_channels?: Array<{ key: string; label: string; enabled: boolean; order: number }>;
+    wazuh_config?: WazuhConfig;
   };
   promptTemplates: Array<{
     key: string;
@@ -510,7 +605,7 @@ export const changePassword = (currentPassword: string, newPassword: string) =>
 export const uploadAvatar = (dataUrl: string) =>
   request<{ ok: boolean }>('/api/auth/avatar', {
     method: 'PUT',
-    body: JSON.stringify({ dataUrl }),
+    body: JSON.stringify({ data: dataUrl }),
   });
 export const deleteAvatar = () => request<{ ok: boolean }>('/api/auth/avatar', { method: 'DELETE' });
 
@@ -568,11 +663,25 @@ export const listPresets = () => request<{ items: AiPresetItem[] }>('/api/preset
 
 // ---------- History & Rejections ----------
 
-export const listHistory = (params: { workspace?: string; tenant?: string; q?: string } = {}) => {
+export const listHistory = (
+  params: {
+    workspace?: string;
+    tenant?: string;
+    mode?: string;
+    creator?: string;
+    q?: string;
+    from?: string;
+    to?: string;
+  } = {},
+) => {
   const sp = new URLSearchParams();
   if (params.workspace) sp.set('workspace', params.workspace);
   if (params.tenant) sp.set('tenant', params.tenant);
+  if (params.mode && params.mode !== 'all') sp.set('mode', params.mode);
+  if (params.creator) sp.set('creator', params.creator);
   if (params.q) sp.set('q', params.q);
+  if (params.from) sp.set('from', params.from);
+  if (params.to) sp.set('to', params.to);
   sp.set('limit', '150');
   return request<{ items: HistoryEntry[] }>(`/api/history?${sp.toString()}`);
 };
@@ -614,6 +723,16 @@ export const checkApprovalDeadlines = () =>
     '/api/approvals/check-deadlines',
     { method: 'POST', body: JSON.stringify({}) },
   );
+export const deleteApproval = (id: string, confirmPhrase: string) =>
+  request<{ ok: boolean; cancelledRun?: boolean; irisDeleted?: boolean; irisPreserved?: boolean }>(
+    `/api/approvals/${encodeURIComponent(id)}`,
+    { method: 'DELETE', body: JSON.stringify({ confirmPhrase }) },
+  );
+export const purgeApprovals = (payload: { workspace?: string; status?: string; confirmPhrase: string }) =>
+  request<{
+    ok: boolean;
+    result: { deletedCount: number; irisDeletedCount: number; irisPreservedCount: number; cancelledRuns: number };
+  }>('/api/approvals/purge', { method: 'POST', body: JSON.stringify(payload) });
 
 // ---------- Actor Search ----------
 
@@ -631,8 +750,11 @@ export const backfillActors = () =>
 
 // ---------- Stats & Wazuh ----------
 
-export const getStats = (workspace = 'all', period = '7d') =>
+export const getStats = (workspace = 'all', period = 'week') =>
   request<StatsResponse>(`/api/stats?workspace=${encodeURIComponent(workspace)}&period=${encodeURIComponent(period)}`);
+export const getWazuhConfig = () => request<{ ok: boolean; config: WazuhConfig }>('/api/wazuh/config');
+export const saveWazuhConfig = (cfg: WazuhConfig) =>
+  request<{ ok: boolean; config: WazuhConfig }>('/api/wazuh/config', { method: 'PUT', body: JSON.stringify(cfg) });
 export const testWazuh = (config?: Record<string, unknown>) =>
   request<{ ok: boolean; totalHits?: number; indexPattern?: string; error?: string }>('/api/wazuh/test', {
     method: 'POST',
@@ -646,6 +768,8 @@ export const getWazuhHits = (payload: {
   maxLevel?: number | null;
   agentFilter?: string;
   ruleId?: string;
+  selectionMode?: 'all' | 'tenants' | 'group';
+  groupId?: string;
   tenantIds?: string[];
   config?: Record<string, unknown>;
 }) => request<WazuhHitsResponse>('/api/wazuh/hits', { method: 'POST', body: JSON.stringify(payload) });
@@ -685,6 +809,11 @@ export const rollbackStudioPrompt = (key: string, versionNum: number, reason: st
   request<{ ok: boolean; prompt: StudioOverviewResponse['promptTemplates'][number] }>(
     `/api/studio/prompts/${encodeURIComponent(key)}/rollback`,
     { method: 'POST', body: JSON.stringify({ versionNum, reason }) },
+  );
+export const resetStudioPrompt = (key: string) =>
+  request<{ ok: boolean; prompt: StudioOverviewResponse['promptTemplates'][number] }>(
+    `/api/studio/prompts/${encodeURIComponent(key)}/reset`,
+    { method: 'POST', body: JSON.stringify({}) },
   );
 
 export const listStudioSecrets = () =>

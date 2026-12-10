@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/HETSHI-PLAY/diptera/internal/config"
+	"github.com/HETSHI-PLAY/diptera/internal/console"
 	"github.com/HETSHI-PLAY/diptera/internal/crypto"
 	"github.com/HETSHI-PLAY/diptera/internal/iris"
 	"github.com/HETSHI-PLAY/diptera/internal/secrets"
@@ -99,6 +100,14 @@ type Orchestrator struct {
 	telegram  *TelegramClient
 	secrets   *secrets.Store
 	sseHub    *sse.Hub
+	console   *console.RingBuffer
+}
+
+// SetConsole wires the operational ring-buffer logger for Console troubleshooting visibility.
+func (o *Orchestrator) SetConsole(c *console.RingBuffer) {
+	if o != nil {
+		o.console = c
+	}
 }
 
 // SetSandboxResolver wires a dynamic global sandbox lookup.
@@ -204,6 +213,15 @@ func (o *Orchestrator) DeliverRunChannels(ctx context.Context, runID string) ([]
 		res := o.executeChannel(ctx, snap, wsp, ch.Key, sandbox, &cachedPDF)
 		if res.Status == "failed" {
 			anyFailed = true
+			if o.console != nil {
+				o.console.Log("error", "delivery", fmt.Sprintf("Delivery channel %s gagal untuk %s", ch.Key, snap.ID), map[string]any{
+					"runId":   snap.ID,
+					"channel": ch.Key,
+					"ticket":  snap.TicketNumber,
+					"tenant":  snap.Tenant,
+					"cause":   res.Error,
+				})
+			}
 		}
 		results = append(results, res)
 	}
@@ -211,6 +229,12 @@ func (o *Orchestrator) DeliverRunChannels(ctx context.Context, runID string) ([]
 	finalStatus := "completed"
 	if anyFailed {
 		finalStatus = "delivery_partial_failed"
+	} else if o.console != nil {
+		o.console.Log("info", "delivery", fmt.Sprintf("Delivery selesai untuk %s", snap.ID), map[string]any{
+			"runId":  snap.ID,
+			"ticket": snap.TicketNumber,
+			"tenant": snap.Tenant,
+		})
 	}
 	_, _ = o.pool.Exec(ctx, `UPDATE pipeline_runs SET status = $1, current_step = $2, updated_at = NOW() WHERE id = $3`, finalStatus, finalStatus, runID)
 	_, _ = o.pool.Exec(ctx, `UPDATE history_entries SET status = $1, updated_at = NOW() WHERE id = $2`, finalStatus, runID)

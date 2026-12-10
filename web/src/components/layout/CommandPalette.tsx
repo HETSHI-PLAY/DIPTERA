@@ -3,16 +3,15 @@ import { useEffect, useState } from 'react';
 import type { NavKey } from './Sidebar';
 
 const MENU_OPTIONS: Array<{ key: NavKey; label: string; hint: string; adminOnly?: boolean }> = [
-  { key: 'queue', label: 'Antrian & Intake', hint: 'Submit batch alert, pilih GPU A30/GTX & pantau SSE' },
-  { key: 'history', label: 'Riwayat Case', hint: 'Arsip laporan insiden Markdown & raw IP' },
-  { key: 'approvals', label: 'Approval Center', hint: 'Review, Edit Inline, Revisi AI & Delivery Channels' },
-  { key: 'actors', label: 'Cari Actor / IP', hint: 'Pencarian IPv4/IPv6/CIDR + IP-Intel + Neuropetra' },
-  { key: 'stats', label: 'Statistik & Streak', hint: 'Leaderboard analis & streak hari kerja WIB' },
-  { key: 'wazuh', label: 'Wazuh Hit Counter', hint: 'Hitung agregasi alert 6 tenant' },
-  { key: 'studio', label: 'Pipeline Studio', hint: 'Prompt versioning, rollback, channel order & export', adminOnly: true },
-  { key: 'console', label: 'Troubleshooting Console', hint: 'Step Inspector, Audit Trail, Health Matrix & Console' },
-  { key: 'settings', label: 'Pengaturan', hint: 'GPU Hosts, Google OAuth2, Secrets, Profil & Password' },
-  { key: 'users', label: 'Manajemen User', hint: 'Kelola akun analyst & admin', adminOnly: true },
+  { key: 'queue', label: 'Antrian', hint: 'Submit batch alert, pilih GPU & pantau eksekusi antrean' },
+  { key: 'history', label: 'Riwayat Case', hint: 'Pencarian isi laporan Markdown & filter waktu WIB' },
+  { key: 'approvals', label: 'Approval', hint: 'Review laporan, Enlarge reader, Revisi AI & Delivery Channels' },
+  { key: 'stats', label: 'Statistik & Streak', hint: 'KPI personal, Burning Shield streak WIB & Leaderboard PP' },
+  { key: 'wazuh', label: 'Wazuh Hit Counter', hint: 'Agregasi alert per tenant/grup, severity & Top Agent/Rule' },
+  { key: 'actors', label: 'Cari Actor / IP', hint: 'Analitik serangan IPv4/IPv6/CIDR, riwayat kasus & Neuropetra' },
+  { key: 'studio', label: 'Pipeline Studio', hint: 'Alur stage/channel, 9 prompt modular, versi & preset GPU', adminOnly: true },
+  { key: 'console', label: 'Konsol & Health', hint: 'Health Matrix, Inspeksi Step, Konsol SSE & Audit Trail' },
+  { key: 'settings', label: 'Pengaturan', hint: 'Tenant, Wazuh, Google OAuth2 Vault, GPU Node & User', adminOnly: true },
 ];
 
 const IP_OR_CIDR_HINT = /^[0-9a-fA-F.:/]+$/;
@@ -49,7 +48,9 @@ export function CommandPalette({
 
   const q = query.trim().toLowerCase();
   const looksLikeIP = q.length >= 3 && IP_OR_CIDR_HINT.test(q) && (q.includes('.') || q.includes(':'));
-  const filteredMenus = MENU_OPTIONS.filter((m) => (!m.adminOnly || isAdmin) && (!q || m.label.toLowerCase().includes(q) || m.hint.toLowerCase().includes(q)));
+  const filteredMenus = MENU_OPTIONS.filter(
+    (m) => (!m.adminOnly || isAdmin) && (!q || m.label.toLowerCase().includes(q) || m.hint.toLowerCase().includes(q)),
+  );
 
   return (
     <div className="fixed inset-0 z-50 flex items-start justify-center pt-20 px-4" role="dialog" aria-modal="true" aria-label="Pencarian cepat">
@@ -107,7 +108,7 @@ export function CommandPalette({
             >
               <div>
                 <div className="text-xs font-semibold text-[var(--text)]">{m.label}</div>
-                <div className="text-[11px] text-[var(--muted)]">{m.hint}</div>
+                <div className="text-xs text-[var(--muted)]">{m.hint}</div>
               </div>
               <ArrowRight className="w-3.5 h-3.5 text-[var(--muted)] shrink-0" />
             </button>

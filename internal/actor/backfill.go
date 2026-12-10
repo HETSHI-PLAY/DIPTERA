@@ -54,21 +54,23 @@ func ExtractIPsFromHistory(data map[string]any) []string {
 			}
 		}
 	}
-	if md, ok := data["reportMarkdown"].(string); ok && strings.TrimSpace(md) != "" {
-		cleanMD := md
-		for i := 0; i < 4; i++ {
-			next := defangDotSimple.ReplaceAllString(cleanMD, "$1.$2")
-			next = defangColonSimple.ReplaceAllString(next, "$1:$2")
-			if next == cleanMD {
-				break
+	for _, field := range []string{"reportMarkdown", "markdown", "summary"} {
+		if md, ok := data[field].(string); ok && strings.TrimSpace(md) != "" {
+			cleanMD := md
+			for i := 0; i < 4; i++ {
+				next := defangDotSimple.ReplaceAllString(cleanMD, "$1.$2")
+				next = defangColonSimple.ReplaceAllString(next, "$1:$2")
+				if next == cleanMD {
+					break
+				}
+				cleanMD = next
 			}
-			cleanMD = next
-		}
-		for _, m := range ipv4ExtractRe.FindAllString(cleanMD, -1) {
-			addIP(m, false)
-		}
-		for _, m := range ipv6ExtractRe.FindAllString(cleanMD, -1) {
-			addIP(m, false)
+			for _, m := range ipv4ExtractRe.FindAllString(cleanMD, -1) {
+				addIP(m, false)
+			}
+			for _, m := range ipv6ExtractRe.FindAllString(cleanMD, -1) {
+				addIP(m, false)
+			}
 		}
 	}
 	return out
@@ -122,6 +124,9 @@ func BackfillFromHistory(ctx context.Context, pool *pgxpool.Pool) (BackfillResul
 		}
 		ips := ExtractIPsFromHistory(dataMap)
 		cls, _ := dataMap["reportClassification"].(string)
+		if strings.TrimSpace(cls) == "" {
+			cls, _ = dataMap["classification"].(string)
+		}
 		for _, ipStr := range ips {
 			addr, pErr := netip.ParseAddr(ipStr)
 			if pErr != nil {

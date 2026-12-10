@@ -122,8 +122,10 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Post("/api/runs/{id}/delivery/{channel}/retry", handleRunDeliveryRetry(deps))
 
 		pr.Get("/api/approvals", handleApprovalsList(deps))
+		pr.Post("/api/approvals/purge", handleApprovalPurge(deps))
 		pr.Get("/api/approvals/{id}", handleApprovalGet(deps))
 		pr.Patch("/api/approvals/{id}", handleApprovalUpdateInline(deps))
+		pr.Delete("/api/approvals/{id}", handleApprovalDelete(deps))
 		pr.Post("/api/approvals/{id}/classification", handleApprovalClassificationSync(deps))
 		pr.Post("/api/approvals/{id}/decide", handleApprovalDecide(deps))
 		pr.Post("/api/approvals/check-deadlines", handleApprovalCheckDeadlines(deps))
@@ -134,12 +136,14 @@ func NewRouter(deps Dependencies) http.Handler {
 
 		pr.Get("/api/integrations/google/status", handleGoogleOAuthStatus(deps))
 
+		pr.Get("/api/wazuh/config", handleWazuhGetConfig(deps))
 		pr.Post("/api/wazuh/hits", handleWazuhHits(deps))
 		pr.Post("/api/wazuh/test", handleWazuhTest(deps))
 
 		// Admin-only routes
 		pr.Group(func(ar chi.Router) {
 			ar.Use(auth.RequireAdmin)
+			ar.Put("/api/wazuh/config", handleWazuhSaveConfig(deps))
 			ar.Get("/api/users", handleListUsers(deps))
 			ar.Post("/api/users", handleCreateUser(deps))
 			ar.Put("/api/users/{id}", handleUpdateUser(deps))
@@ -163,6 +167,7 @@ func NewRouter(deps Dependencies) http.Handler {
 			ar.Put("/api/studio/prompts/{key}", handleStudioUpdatePrompt(deps))
 			ar.Get("/api/studio/prompts/{key}/versions", handleStudioPromptVersions(deps))
 			ar.Post("/api/studio/prompts/{key}/rollback", handleStudioRollbackPrompt(deps))
+			ar.Post("/api/studio/prompts/{key}/reset", handleStudioResetPrompt(deps))
 			ar.Get("/api/studio/secrets", handleStudioListSecrets(deps))
 			ar.Put("/api/studio/secrets/{key}", handleStudioPutSecret(deps))
 			ar.Delete("/api/studio/secrets/{key}", handleStudioDeleteSecret(deps))

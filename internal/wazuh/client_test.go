@@ -58,3 +58,65 @@ func TestQueryHitsAggregationOnly(t *testing.T) {
 		t.Fatalf("unexpected tenant breakdown: %+v", resp.Tenants)
 	}
 }
+
+func TestQueryHitsAggsGroupAndFormattedSummary(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		var q map[string]any
+		if err := json.Unmarshal(raw, &q); err != nil {
+			t.Fatal(err)
+		}
+		if q["size"] != float64(0) {
+			t.Fatalf("size must remain 0, got %v", q["size"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"hits":{"total":{"value":15}},
+			"aggregations":{
+				"by_severity":{"buckets":[
+					{"key":"low","doc_count":2},
+					{"key":"medium","doc_count":5},
+					{"key":"high","doc_count":6},
+					{"key":"critical","doc_count":2}
+				]},
+				"top_agents":{"buckets":[{"key":"web-01","doc_count":10}]},
+				"top_rules":{"buckets":[{"key":"5710","doc_count":9,"desc":{"buckets":[{"key":"SSH Auth Failed"}]}}]}
+			}
+		}`))
+	}))
+	defer srv.Close()
+
+	client := NewClient(Config{
+		IndexerURL: srv.URL,
+		TenantIndexers: []TenantIndexer{
+			{ID: "petra", Name: "Petra", Pattern: "wazuh-alerts-*4.x-petra-*"},
+			{ID: "sgu", Name: "SGU", Pattern: "wazuh-alerts-*4.x-sgu-*"},
+		},
+		TenantGroups: []TenantGroup{
+			{ID: "grp-1", Name: "Kampus Barat", TenantIDs: []string{"sgu"}},
+		},
+	})
+
+	resp, err := client.QueryHits(context.Background(), HitsRequest{
+		SelectionMode: "group",
+		GroupID:       "grp-1",
+	})
+	if err != nil {
+		t.Fatalf("QueryHits group failed: %v", err)
+	}
+	if resp.Total != 15 || resp.GroupName != "Kampus Barat" || len(resp.Tenants) != 1 {
+		t.Fatalf("unexpected group response: %+v", resp)
+	}
+	if resp.BySeverity.High != 6 || resp.BySeverity.Critical != 2 {
+		t.Fatalf("unexpected severity breakdown: %+v", resp.BySeverity)
+	}
+	if len(resp.TopAgents) != 1 || resp.TopAgents[0].Key != "web-01" {
+		t.Fatalf("unexpected topAgents: %+v", resp.TopAgents)
+	}
+	if len(resp.TopRules) != 1 || resp.TopRules[0].Label != "SSH Auth Failed" {
+		t.Fatalf("unexpected topRules: %+v", resp.TopRules)
+	}
+	if !strings.Contains(resp.FormattedShort, "Crit:2") {
+		t.Fatalf("unexpected formattedShort: %q", resp.FormattedShort)
+	}
+}

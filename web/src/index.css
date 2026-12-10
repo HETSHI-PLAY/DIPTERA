@@ -8,10 +8,16 @@
     padding: 0;
     background-color: var(--bg);
     color: var(--text);
-    font-family: "Inter", "Space Grotesk", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    font-size: 14px;
+    font-family: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    font-size: 14.5px;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
+  }
+
+  h1,
+  h2,
+  .font-display {
+    font-family: "Sora", "IBM Plex Sans", sans-serif;
   }
 
   button,
@@ -29,4 +35,32 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+@keyframes burning-pulse {
+  0%,
+  100% {
+    transform: translateY(0) scale(1);
+    opacity: 0.95;
+  }
+  50% {
+    transform: translateY(-1.5px) scale(1.04);
+    opacity: 1;
+  }
+}
+
+.animate-burning-shield {
+  animation: burning-pulse 2.4s ease-in-out infinite;
+}
+
+/* react-day-picker Glacier Sky theming */
+.rdp-glacier {
+  --rdp-accent-color: var(--primary-bg);
+  --rdp-accent-background-color: var(--ws-accent-soft);
+  --rdp-range_middle-background-color: var(--ws-accent-soft);
+  --rdp-range_middle-color: var(--text);
+  --rdp-day-height: 34px;
+  --rdp-day-width: 34px;
+  font-size: 13px;
+  color: var(--text);
 }

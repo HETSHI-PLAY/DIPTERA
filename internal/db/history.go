@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/HETSHI-PLAY/diptera/internal/stats"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -29,9 +30,23 @@ type HistoryEntry struct {
 	CreatedByName   string         `json:"createdByName,omitempty"`
 	ReviewedByName  string         `json:"reviewedByName,omitempty"`
 	ApprovalStatus  string         `json:"approvalStatus,omitempty"`
+	MatchSnippet    string         `json:"matchSnippet,omitempty"`
 	Data            map[string]any `json:"data"`
 	CreatedAt       time.Time      `json:"createdAt"`
 	UpdatedAt       time.Time      `json:"updatedAt"`
+}
+
+// HistoryFilter controls time-range, mode, creator, and full-text report body search on history_entries.
+type HistoryFilter struct {
+	Workspace string
+	Tenant    string
+	Mode      string
+	Creator   string
+	Query     string
+	From      string
+	To        string
+	Limit     int
+	Offset    int
 }
 
 // RejectionItem represents an open or completed rejection notice for Global Rejection Banner.
@@ -51,11 +66,99 @@ type RejectionItem struct {
 	UpdatedAt       time.Time      `json:"updatedAt"`
 }
 
+// NormalizeHistoryData mirrors v2 (`markdown`/`classification`) and v3 (`reportMarkdown`/`reportClassification`) JSONB keys.
+func NormalizeHistoryData(data map[string]any) map[string]any {
+	if data == nil {
+		data = map[string]any{}
+	}
+	repMD, _ := data["reportMarkdown"].(string)
+	legacyMD, _ := data["markdown"].(string)
+	if strings.TrimSpace(repMD) == "" && strings.TrimSpace(legacyMD) != "" {
+		data["reportMarkdown"] = legacyMD
+	} else if strings.TrimSpace(legacyMD) == "" && strings.TrimSpace(repMD) != "" {
+		data["markdown"] = repMD
+	}
+
+	repCls, _ := data["reportClassification"].(string)
+	legacyCls, _ := data["classification"].(string)
+	if strings.TrimSpace(repCls) == "" && strings.TrimSpace(legacyCls) != "" {
+		data["reportClassification"] = legacyCls
+	} else if strings.TrimSpace(legacyCls) == "" && strings.TrimSpace(repCls) != "" {
+		data["classification"] = repCls
+	}
+	return data
+}
+
+// ExtractReportSnippet returns a concise single-line snippet (~120 chars) when query matches report Markdown.
+func ExtractReportSnippet(markdown, query string) string {
+	md := strings.TrimSpace(markdown)
+	q := strings.TrimSpace(query)
+	if md == "" || q == "" {
+		return ""
+	}
+	lowerMD := strings.ToLower(md)
+	lowerQ := strings.ToLower(q)
+	pos := strings.Index(lowerMD, lowerQ)
+	if pos < 0 {
+		return ""
+	}
+	start := pos - 40
+	if start < 0 {
+		start = 0
+	}
+	end := pos + len(lowerQ) + 80
+	if end > len(md) {
+		end = len(md)
+	}
+	snippet := strings.Join(strings.Fields(md[start:end]), " ")
+	if start > 0 {
+		snippet = "..." + snippet
+	}
+	if end < len(md) {
+		snippet += "..."
+	}
+	return snippet
+}
+
+// ParseFlexibleWIBTime parses RFC3339 or YYYY-MM-DDTHH:MM(:SS) timestamps (defaulting naive strings to WIB UTC+7).
+func ParseFlexibleWIBTime(raw string) (time.Time, bool) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		return time.Time{}, false
+	}
+	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
+		return t, true
+	}
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t, true
+	}
+	wib := stats.WIBLocation()
+	for _, layout := range []string{"2006-01-02T15:04:05", "2006-01-02T15:04", "2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02"} {
+		if t, err := time.ParseInLocation(layout, s, wib); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
 // ListHistory queries history_entries with workspace, tenant, and search filters.
 func ListHistory(ctx context.Context, pool *pgxpool.Pool, workspace, tenant, qStr string, limit, offset int) ([]HistoryEntry, error) {
+	return ListHistoryFiltered(ctx, pool, HistoryFilter{
+		Workspace: workspace,
+		Tenant:    tenant,
+		Query:     qStr,
+		Limit:     limit,
+		Offset:    offset,
+	})
+}
+
+// ListHistoryFiltered queries history_entries with full-text report body search, date/time range, mode, and creator filters.
+func ListHistoryFiltered(ctx context.Context, pool *pgxpool.Pool, f HistoryFilter) ([]HistoryEntry, error) {
+	limit := f.Limit
 	if limit <= 0 || limit > 500 {
 		limit = 100
 	}
+	offset := f.Offset
 	if offset < 0 {
 		offset = 0
 	}
@@ -64,19 +167,47 @@ func ListHistory(ctx context.Context, pool *pgxpool.Pool, workspace, tenant, qSt
 	args := []any{}
 	idx := 1
 
-	ws := strings.TrimSpace(strings.ToLower(workspace))
+	ws := strings.TrimSpace(strings.ToLower(f.Workspace))
 	if ws != "" && ws != "all" {
 		where = append(where, fmt.Sprintf("workspace = $%d", idx))
 		args = append(args, NormalizeWorkspace(ws))
 		idx++
 	}
-	if t := strings.TrimSpace(tenant); t != "" && !strings.EqualFold(t, "all") {
+	if t := strings.TrimSpace(f.Tenant); t != "" && !strings.EqualFold(t, "all") {
 		where = append(where, fmt.Sprintf("LOWER(COALESCE(tenant,'')) = LOWER($%d)", idx))
 		args = append(args, t)
 		idx++
 	}
-	if q := strings.TrimSpace(qStr); q != "" {
-		where = append(where, fmt.Sprintf("(LOWER(COALESCE(case_name,'')) LIKE LOWER($%d) OR LOWER(COALESCE(ticket_number,'')) LIKE LOWER($%d) OR LOWER(COALESCE(iris_case_id,'')) LIKE LOWER($%d))", idx, idx, idx))
+	if m := strings.TrimSpace(strings.ToLower(f.Mode)); m != "" && m != "all" {
+		where = append(where, fmt.Sprintf("LOWER(COALESCE(mode,'')) = $%d", idx))
+		args = append(args, m)
+		idx++
+	}
+	if c := strings.TrimSpace(f.Creator); c != "" && !strings.EqualFold(c, "all") {
+		where = append(where, fmt.Sprintf("(LOWER(COALESCE(created_by_name,'')) LIKE LOWER($%d) OR LOWER(COALESCE(created_by_user_id,'')) = LOWER($%d))", idx, idx+1))
+		args = append(args, "%"+c+"%", c)
+		idx += 2
+	}
+	if fromTS, ok := ParseFlexibleWIBTime(f.From); ok {
+		where = append(where, fmt.Sprintf("created_at >= $%d", idx))
+		args = append(args, fromTS)
+		idx++
+	}
+	if toTS, ok := ParseFlexibleWIBTime(f.To); ok {
+		where = append(where, fmt.Sprintf("created_at <= $%d", idx))
+		args = append(args, toTS)
+		idx++
+	}
+	q := strings.TrimSpace(f.Query)
+	if q != "" {
+		where = append(where, fmt.Sprintf(`(
+			LOWER(COALESCE(case_name,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(ticket_number,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(iris_case_id,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(tenant,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(created_by_name,'')) LIKE LOWER($%d) OR
+			COALESCE(data->>'reportMarkdown', data->>'markdown', '') ILIKE $%d
+		)`, idx, idx, idx, idx, idx, idx))
 		args = append(args, "%"+q+"%")
 		idx++
 	}
@@ -113,6 +244,12 @@ func ListHistory(ctx context.Context, pool *pgxpool.Pool, workspace, tenant, qSt
 		if len(dataRaw) > 0 {
 			_ = json.Unmarshal(dataRaw, &h.Data)
 		}
+		h.Data = NormalizeHistoryData(h.Data)
+		if q != "" {
+			if md, _ := h.Data["reportMarkdown"].(string); md != "" {
+				h.MatchSnippet = ExtractReportSnippet(md, q)
+			}
+		}
 		out = append(out, h)
 	}
 	return out, rows.Err()
@@ -143,6 +280,7 @@ func GetHistory(ctx context.Context, pool *pgxpool.Pool, id string) (*HistoryEnt
 	if len(dataRaw) > 0 {
 		_ = json.Unmarshal(dataRaw, &h.Data)
 	}
+	h.Data = NormalizeHistoryData(h.Data)
 	return &h, nil
 }
 
@@ -157,10 +295,7 @@ func UpsertHistory(ctx context.Context, pool *pgxpool.Pool, in HistoryEntry) (*H
 	if ws == "asoc" && strings.EqualFold(strings.TrimSpace(in.Mode), "repeating") {
 		mode = "repeating"
 	}
-	dataMap := in.Data
-	if dataMap == nil {
-		dataMap = map[string]any{}
-	}
+	dataMap := NormalizeHistoryData(in.Data)
 	dataBytes, _ := json.Marshal(dataMap)
 
 	const q = `

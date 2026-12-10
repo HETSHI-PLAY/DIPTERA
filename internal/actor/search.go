@@ -5,10 +5,12 @@ import (
 	"fmt"
 	"net/netip"
 	"net/url"
+	"sort"
 	"strings"
 	"time"
 
 	"github.com/HETSHI-PLAY/diptera/internal/enrich"
+	"github.com/HETSHI-PLAY/diptera/internal/stats"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -49,6 +51,36 @@ type SearchSummary struct {
 	Severities      map[string]int `json:"severities"`
 }
 
+// TenantStat captures attack frequency and share per target tenant.
+type TenantStat struct {
+	Tenant string `json:"tenant"`
+	Count  int    `json:"count"`
+	Pct    int    `json:"pct"`
+}
+
+// CountItem represents a ranked tactic, rule, or attack type count.
+type CountItem struct {
+	Name  string `json:"name"`
+	Count int    `json:"count"`
+}
+
+// TimelinePoint captures daily event volume for an actor.
+type TimelinePoint struct {
+	Date  string `json:"date"`
+	Count int    `json:"count"`
+}
+
+// ActorAnalytics provides visual breakdown metrics (targets, MITRE tactics, rules, timeline, intent summary).
+type ActorAnalytics struct {
+	TargetTenants     []TenantStat    `json:"targetTenants"`
+	TargetHosts       []string        `json:"targetHosts"`
+	EndpointsTargeted []string        `json:"endpointsTargeted"`
+	AttackTactics     []CountItem     `json:"attackTactics"`
+	TopRules          []CountItem     `json:"topRules"`
+	Timeline          []TimelinePoint `json:"timeline"`
+	IntentSummary     string          `json:"intentSummary"`
+}
+
 // SearchResponse is returned by GET /api/actors/search.
 type SearchResponse struct {
 	Query         string           `json:"query"`
@@ -57,6 +89,7 @@ type SearchResponse struct {
 	NeuropetraURL string           `json:"neuropetraUrl,omitempty"`
 	Intel         *enrich.IPIntel  `json:"intel,omitempty"`
 	Summary       SearchSummary    `json:"summary"`
+	Analytics     ActorAnalytics   `json:"analytics"`
 	Matches       []IndicatorMatch `json:"matches"`
 }
 
@@ -215,5 +248,161 @@ func Search(ctx context.Context, pool *pgxpool.Pool, enricher *enrich.Enricher, 
 	for t := range tenantSet {
 		out.Summary.TenantsSeen = append(out.Summary.TenantsSeen, t)
 	}
+	sort.Strings(out.Summary.TenantsSeen)
+	out.Analytics = BuildActorAnalytics(out.Matches, out.Intel, out.Summary)
 	return out, nil
+}
+
+// BuildActorAnalytics derives target tenants, tactics, top rules, timeline, and intent summary.
+func BuildActorAnalytics(matches []IndicatorMatch, intel *enrich.IPIntel, summary SearchSummary) ActorAnalytics {
+	an := ActorAnalytics{
+		TargetTenants:     []TenantStat{},
+		TargetHosts:       []string{},
+		EndpointsTargeted: []string{},
+		AttackTactics:     []CountItem{},
+		TopRules:          []CountItem{},
+		Timeline:          []TimelinePoint{},
+	}
+
+	tenantCounts := map[string]int{}
+	ruleCounts := map[string]int{}
+	tacticCounts := map[string]int{}
+	dateCounts := map[string]int{}
+	wib := stats.WIBLocation()
+
+	for _, m := range matches {
+		if strings.TrimSpace(m.Tenant) != "" {
+			tenantCounts[m.Tenant]++
+		}
+		if r := strings.TrimSpace(m.RuleDescription); r != "" {
+			ruleCounts[r]++
+			if tac := inferTacticFromRule(r); tac != "" {
+				tacticCounts[tac]++
+			}
+		}
+		if strings.TrimSpace(m.Classification) != "" {
+			tacticCounts[m.Classification]++
+		}
+		dk := m.SeenAt.In(wib).Format("2006-01-02")
+		dateCounts[dk]++
+	}
+
+	if intel != nil {
+		an.TargetHosts = append(an.TargetHosts, intel.TargetHosts...)
+		an.EndpointsTargeted = append(an.EndpointsTargeted, intel.EndpointsTargeted...)
+		for _, t := range intel.MitreTactics {
+			if strings.TrimSpace(t) != "" {
+				tacticCounts[t] += maxInt(1, intel.TotalAlertCount)
+			}
+		}
+		for _, a := range intel.AttackTypes {
+			if strings.TrimSpace(a) != "" {
+				tacticCounts[a]++
+			}
+		}
+	}
+
+	totalTenants := len(matches)
+	for ten, cnt := range tenantCounts {
+		pct := 0
+		if totalTenants > 0 {
+			pct = (cnt * 100) / totalTenants
+		}
+		an.TargetTenants = append(an.TargetTenants, TenantStat{Tenant: ten, Count: cnt, Pct: pct})
+	}
+	sort.Slice(an.TargetTenants, func(i, j int) bool {
+		if an.TargetTenants[i].Count != an.TargetTenants[j].Count {
+			return an.TargetTenants[i].Count > an.TargetTenants[j].Count
+		}
+		return an.TargetTenants[i].Tenant < an.TargetTenants[j].Tenant
+	})
+
+	for k, v := range tacticCounts {
+		an.AttackTactics = append(an.AttackTactics, CountItem{Name: k, Count: v})
+	}
+	sort.Slice(an.AttackTactics, func(i, j int) bool {
+		if an.AttackTactics[i].Count != an.AttackTactics[j].Count {
+			return an.AttackTactics[i].Count > an.AttackTactics[j].Count
+		}
+		return an.AttackTactics[i].Name < an.AttackTactics[j].Name
+	})
+	if len(an.AttackTactics) > 8 {
+		an.AttackTactics = an.AttackTactics[:8]
+	}
+
+	for k, v := range ruleCounts {
+		an.TopRules = append(an.TopRules, CountItem{Name: k, Count: v})
+	}
+	sort.Slice(an.TopRules, func(i, j int) bool {
+		if an.TopRules[i].Count != an.TopRules[j].Count {
+			return an.TopRules[i].Count > an.TopRules[j].Count
+		}
+		return an.TopRules[i].Name < an.TopRules[j].Name
+	})
+	if len(an.TopRules) > 8 {
+		an.TopRules = an.TopRules[:8]
+	}
+
+	dates := make([]string, 0, len(dateCounts))
+	for d := range dateCounts {
+		dates = append(dates, d)
+	}
+	sort.Strings(dates)
+	for _, d := range dates {
+		an.Timeline = append(an.Timeline, TimelinePoint{Date: d, Count: dateCounts[d]})
+	}
+
+	// Build concise Bahasa Indonesia intent summary from verified facts only
+	parts := []string{}
+	if len(matches) > 0 {
+		topTen := ""
+		if len(an.TargetTenants) > 0 {
+			topTen = fmt.Sprintf(" paling sering menargetkan tenant %s (%d/%d kasus)", an.TargetTenants[0].Tenant, an.TargetTenants[0].Count, len(matches))
+		}
+		parts = append(parts, fmt.Sprintf("Tercatat pada %d kasus unik (%d kemunculan)%s.", summary.UniqueCases, summary.TotalMatches, topTen))
+	} else if intel != nil && intel.TotalAlertCount > 0 {
+		parts = append(parts, fmt.Sprintf("Belum ada riwayat kasus Diptera, namun tercatat %d alert pada Neuropetra IP-Intel.", intel.TotalAlertCount))
+	} else {
+		parts = append(parts, "Belum ada riwayat aktivitas pada kasus Diptera maupun Neuropetra IP-Intel.")
+	}
+	if len(an.TopRules) > 0 {
+		parts = append(parts, fmt.Sprintf("Indikasi dominan: %s.", an.TopRules[0].Name))
+	}
+	if len(an.EndpointsTargeted) > 0 {
+		parts = append(parts, fmt.Sprintf("Endpoint target teramati: %s.", strings.Join(limitSlice(an.EndpointsTargeted, 3), ", ")))
+	}
+	an.IntentSummary = strings.Join(parts, " ")
+	return an
+}
+
+func inferTacticFromRule(rule string) string {
+	low := strings.ToLower(rule)
+	switch {
+	case strings.Contains(low, "brute") || strings.Contains(low, "auth") || strings.Contains(low, "ssh") || strings.Contains(low, "login"):
+		return "Credential Access / Brute Force"
+	case strings.Contains(low, "sqli") || strings.Contains(low, "sql") || strings.Contains(low, "xss") || strings.Contains(low, "rce") || strings.Contains(low, "exploit") || strings.Contains(low, "injection"):
+		return "Exploitation / Web Attack"
+	case strings.Contains(low, "scan") || strings.Contains(low, "recon") || strings.Contains(low, "probe") || strings.Contains(low, "404"):
+		return "Reconnaissance / Scanning"
+	case strings.Contains(low, "ddos") || strings.Contains(low, "flood") || strings.Contains(low, "dos"):
+		return "Impact / DoS"
+	case strings.Contains(low, "malware") || strings.Contains(low, "trojan") || strings.Contains(low, "webshell"):
+		return "Execution / Malware"
+	default:
+		return ""
+	}
+}
+
+func limitSlice(s []string, n int) []string {
+	if len(s) <= n {
+		return s
+	}
+	return s[:n]
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }

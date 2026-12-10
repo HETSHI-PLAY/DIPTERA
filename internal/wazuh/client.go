@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 )
@@ -20,6 +21,13 @@ type TenantIndexer struct {
 	ID      string `json:"id"`
 	Name    string `json:"name"`
 	Pattern string `json:"pattern"`
+}
+
+// TenantGroup defines a named reusable group of tenant IDs for Wazuh Hit queries.
+type TenantGroup struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name"`
+	TenantIDs []string `json:"tenantIds"`
 }
 
 // DefaultTenantIndexers matches Diptera v2's 6 production tenant index patterns.
@@ -56,22 +64,26 @@ var (
 type Config struct {
 	IndexerURL     string          `json:"indexerUrl"`
 	Username       string          `json:"username"`
-	Password       string          `json:"password"`
+	Password       string          `json:"password,omitempty"`
+	HasPassword    bool            `json:"hasPassword,omitempty"`
 	IndexPattern   string          `json:"indexPattern"`
 	VerifyTLS      bool            `json:"verifyTls"`
 	TenantIndexers []TenantIndexer `json:"tenantIndexers"`
+	TenantGroups   []TenantGroup   `json:"tenantGroups,omitempty"`
 }
 
 // HitsRequest defines query parameters for aggregation-only hit counting (no raw logs).
 type HitsRequest struct {
-	From       string   `json:"from"`
-	To         string   `json:"to"`
-	Severities []string `json:"severities"`
-	MinLevel   *int     `json:"minLevel"`
-	MaxLevel   *int     `json:"maxLevel"`
-	Agent      string   `json:"agentFilter"`
-	RuleID     string   `json:"ruleId"`
-	TenantIDs  []string `json:"tenantIds"`
+	From          string   `json:"from"`
+	To            string   `json:"to"`
+	Severities    []string `json:"severities"`
+	MinLevel      *int     `json:"minLevel"`
+	MaxLevel      *int     `json:"maxLevel"`
+	Agent         string   `json:"agentFilter"`
+	RuleID        string   `json:"ruleId"`
+	SelectionMode string   `json:"selectionMode"` // all | tenants | group
+	GroupID       string   `json:"groupId"`
+	TenantIDs     []string `json:"tenantIds"`
 }
 
 // TenantHitResult holds aggregated hit count for one tenant.
@@ -83,12 +95,35 @@ type TenantHitResult struct {
 	Error   string `json:"error,omitempty"`
 }
 
-// HitsResponse summarizes total and per-tenant Wazuh alert counts.
+// SeverityBreakdown summarizes OpenSearch rule.level buckets across queried indices.
+type SeverityBreakdown struct {
+	Low      int64 `json:"low"`
+	Medium   int64 `json:"medium"`
+	High     int64 `json:"high"`
+	Critical int64 `json:"critical"`
+}
+
+// TopBucket summarizes top agents or top rules aggregated via OpenSearch terms aggs (size=0).
+type TopBucket struct {
+	Key   string `json:"key"`
+	Label string `json:"label,omitempty"`
+	Count int64  `json:"count"`
+}
+
+// HitsResponse summarizes total, per-tenant, severity, top agents, top rules, and copyable report text.
 type HitsResponse struct {
 	OK              bool              `json:"ok"`
 	Total           int64             `json:"total"`
 	SeveritySummary string            `json:"severitySummary"`
+	SelectionMode   string            `json:"selectionMode"`
+	GroupName       string            `json:"groupName,omitempty"`
 	Tenants         []TenantHitResult `json:"tenants"`
+	BySeverity      SeverityBreakdown `json:"bySeverity"`
+	TopAgents       []TopBucket       `json:"topAgents"`
+	TopRules        []TopBucket       `json:"topRules"`
+	FormattedFull   string            `json:"formattedFull"`
+	FormattedShort  string            `json:"formattedShort"`
+	QueriedAt       time.Time         `json:"queriedAt"`
 }
 
 // Client queries OpenSearch _search with size=0 and track_total_hits=true only.
@@ -202,6 +237,39 @@ func BuildHitQuery(req HitsRequest) (map[string]any, string, error) {
 		"size":             0,
 		"track_total_hits": true,
 		"query":            q,
+		"aggs": map[string]any{
+			"by_severity": map[string]any{
+				"range": map[string]any{
+					"field": "rule.level",
+					"ranges": []map[string]any{
+						{"key": "low", "from": 0, "to": 7},
+						{"key": "medium", "from": 7, "to": 12},
+						{"key": "high", "from": 12, "to": 15},
+						{"key": "critical", "from": 15},
+					},
+				},
+			},
+			"top_agents": map[string]any{
+				"terms": map[string]any{
+					"field": "agent.name",
+					"size":  5,
+				},
+			},
+			"top_rules": map[string]any{
+				"terms": map[string]any{
+					"field": "rule.id",
+					"size":  5,
+				},
+				"aggs": map[string]any{
+					"desc": map[string]any{
+						"terms": map[string]any{
+							"field": "rule.description",
+							"size":  1,
+						},
+					},
+				},
+			},
+		},
 	}
 	return body, sevSummary, nil
 }
@@ -212,10 +280,14 @@ func (c *Client) TestConnection(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	body := map[string]any{"size": 0, "track_total_hits": true, "query": map[string]any{"match_all": map[string]any{}}}
-	return c.queryIndexTotal(ctx, c.cfg.IndexPattern, body)
+	res, err := c.queryIndexAggs(ctx, c.cfg.IndexPattern, body)
+	if err != nil {
+		return 0, err
+	}
+	return res.total, nil
 }
 
-// QueryHits aggregates total alert hits across selected tenant index patterns without fetching raw rows.
+// QueryHits aggregates total alert hits, severity breakdown, top 5 agents, and top 5 rules across selected tenant indices (strictly size=0).
 func (c *Client) QueryHits(ctx context.Context, req HitsRequest) (HitsResponse, error) {
 	if err := c.validateURL(); err != nil {
 		return HitsResponse{}, err
@@ -225,31 +297,110 @@ func (c *Client) QueryHits(ctx context.Context, req HitsRequest) (HitsResponse, 
 		return HitsResponse{}, err
 	}
 
-	targets := c.resolveTargets(req.TenantIDs)
+	mode := strings.ToLower(strings.TrimSpace(req.SelectionMode))
+	if mode == "" {
+		if len(req.TenantIDs) > 0 {
+			mode = "tenants"
+		} else {
+			mode = "all"
+		}
+	}
+	selectedIDs := req.TenantIDs
+	groupName := ""
+	if mode == "group" && strings.TrimSpace(req.GroupID) != "" {
+		for _, g := range c.cfg.TenantGroups {
+			if strings.EqualFold(g.ID, strings.TrimSpace(req.GroupID)) {
+				selectedIDs = g.TenantIDs
+				groupName = g.Name
+				break
+			}
+		}
+	} else if mode == "all" {
+		selectedIDs = nil
+	}
+
+	targets := c.resolveTargets(selectedIDs)
 	results := make([]TenantHitResult, 0, len(targets))
 	var grandTotal int64
+	var sevTot SeverityBreakdown
+	agentTotals := map[string]int64{}
+	ruleTotals := map[string]int64{}
+	ruleLabels := map[string]string{}
 
 	for _, t := range targets {
-		cnt, err := c.queryIndexTotal(ctx, t.Pattern, body)
+		aggRes, err := c.queryIndexAggs(ctx, t.Pattern, body)
 		row := TenantHitResult{
 			ID:      t.ID,
 			Name:    t.Name,
 			Pattern: t.Pattern,
-			Count:   cnt,
+			Count:   aggRes.total,
 		}
 		if err != nil {
 			row.Error = err.Error()
 		} else {
-			grandTotal += cnt
+			grandTotal += aggRes.total
+			sevTot.Low += aggRes.sev.Low
+			sevTot.Medium += aggRes.sev.Medium
+			sevTot.High += aggRes.sev.High
+			sevTot.Critical += aggRes.sev.Critical
+			for k, v := range aggRes.agents {
+				agentTotals[k] += v
+			}
+			for k, v := range aggRes.rules {
+				ruleTotals[k] += v
+				if lbl := aggRes.ruleLabels[k]; lbl != "" && ruleLabels[k] == "" {
+					ruleLabels[k] = lbl
+				}
+			}
 		}
 		results = append(results, row)
 	}
+
+	topAgents := rankBuckets(agentTotals, nil, 5)
+	topRules := rankBuckets(ruleTotals, ruleLabels, 5)
+	queriedAt := time.Now().UTC()
+
+	scopeLabel := "Semua Tenant"
+	if groupName != "" {
+		scopeLabel = "Grup: " + groupName
+	} else if mode == "tenants" && len(results) > 0 {
+		names := make([]string, 0, len(results))
+		for _, r := range results {
+			names = append(names, r.Name)
+		}
+		scopeLabel = strings.Join(names, ", ")
+	}
+
+	var sbFull strings.Builder
+	fmt.Fprintf(&sbFull, "Wazuh Hit Summary (%s)\n", scopeLabel)
+	fmt.Fprintf(&sbFull, "Total Hit: %d | Severity: %s\n", grandTotal, sevSummary)
+	if req.From != "" || req.To != "" {
+		fmt.Fprintf(&sbFull, "Rentang: %s -> %s (WIB)\n", nonEmptyWazuh(req.From, "-"), nonEmptyWazuh(req.To, "now"))
+	}
+	fmt.Fprintf(&sbFull, "Breakdown Severity: Low=%d, Medium=%d, High=%d, Critical=%d\n", sevTot.Low, sevTot.Medium, sevTot.High, sevTot.Critical)
+	for _, r := range results {
+		if r.Error != "" {
+			fmt.Fprintf(&sbFull, "- %s: ERROR (%s)\n", r.Name, r.Error)
+		} else {
+			fmt.Fprintf(&sbFull, "- %s: %d\n", r.Name, r.Count)
+		}
+	}
+	shortStr := fmt.Sprintf("[%s] Total %d alert (%s) | Crit:%d High:%d Med:%d Low:%d",
+		scopeLabel, grandTotal, sevSummary, sevTot.Critical, sevTot.High, sevTot.Medium, sevTot.Low)
 
 	return HitsResponse{
 		OK:              true,
 		Total:           grandTotal,
 		SeveritySummary: sevSummary,
+		SelectionMode:   mode,
+		GroupName:       groupName,
 		Tenants:         results,
+		BySeverity:      sevTot,
+		TopAgents:       topAgents,
+		TopRules:        topRules,
+		FormattedFull:   strings.TrimSpace(sbFull.String()),
+		FormattedShort:  shortStr,
+		QueriedAt:       queriedAt,
 	}, nil
 }
 
@@ -285,18 +436,31 @@ func (c *Client) resolveTargets(selected []string) []TenantIndexer {
 	return out
 }
 
-func (c *Client) queryIndexTotal(ctx context.Context, pattern string, body map[string]any) (int64, error) {
+type indexAggResult struct {
+	total      int64
+	sev        SeverityBreakdown
+	agents     map[string]int64
+	rules      map[string]int64
+	ruleLabels map[string]string
+}
+
+func (c *Client) queryIndexAggs(ctx context.Context, pattern string, body map[string]any) (indexAggResult, error) {
+	out := indexAggResult{
+		agents:     map[string]int64{},
+		rules:      map[string]int64{},
+		ruleLabels: map[string]string{},
+	}
 	if !indexPatternRe.MatchString(pattern) {
-		return 0, fmt.Errorf("pola indeks tidak valid: %s", pattern)
+		return out, fmt.Errorf("pola indeks tidak valid: %s", pattern)
 	}
 	payload, err := json.Marshal(body)
 	if err != nil {
-		return 0, err
+		return out, err
 	}
 	endpoint := strings.TrimRight(c.cfg.IndexerURL, "/") + "/" + pattern + "/_search"
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return 0, err
+		return out, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
@@ -306,19 +470,19 @@ func (c *Client) queryIndexTotal(ctx context.Context, pattern string, body map[s
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return 0, fmt.Errorf("koneksi wazuh gagal: %w", err)
+		return out, fmt.Errorf("koneksi wazuh gagal: %w", err)
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1024*1024))
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 2*1024*1024))
 	if err != nil {
-		return 0, err
+		return out, err
 	}
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return 0, errors.New("autentikasi wazuh ditolak")
+		return out, errors.New("autentikasi wazuh ditolak")
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return 0, fmt.Errorf("wazuh HTTP %d", resp.StatusCode)
+		return out, fmt.Errorf("wazuh HTTP %d", resp.StatusCode)
 	}
 
 	var parsed struct {
@@ -327,11 +491,90 @@ func (c *Client) queryIndexTotal(ctx context.Context, pattern string, body map[s
 				Value int64 `json:"value"`
 			} `json:"total"`
 		} `json:"hits"`
+		Aggregations struct {
+			BySeverity struct {
+				Buckets []struct {
+					Key      string `json:"key"`
+					DocCount int64  `json:"doc_count"`
+				} `json:"buckets"`
+			} `json:"by_severity"`
+			TopAgents struct {
+				Buckets []struct {
+					Key      string `json:"key"`
+					DocCount int64  `json:"doc_count"`
+				} `json:"buckets"`
+			} `json:"top_agents"`
+			TopRules struct {
+				Buckets []struct {
+					Key      string `json:"key"`
+					DocCount int64  `json:"doc_count"`
+					Desc     struct {
+						Buckets []struct {
+							Key string `json:"key"`
+						} `json:"buckets"`
+					} `json:"desc"`
+				} `json:"buckets"`
+			} `json:"top_rules"`
+		} `json:"aggregations"`
 	}
 	if err := json.Unmarshal(raw, &parsed); err != nil {
-		return 0, fmt.Errorf("respons wazuh bukan JSON valid")
+		return out, fmt.Errorf("respons wazuh bukan JSON valid")
 	}
-	return parsed.Hits.Total.Value, nil
+	out.total = parsed.Hits.Total.Value
+	for _, b := range parsed.Aggregations.BySeverity.Buckets {
+		switch b.Key {
+		case "low":
+			out.sev.Low += b.DocCount
+		case "medium":
+			out.sev.Medium += b.DocCount
+		case "high":
+			out.sev.High += b.DocCount
+		case "critical":
+			out.sev.Critical += b.DocCount
+		}
+	}
+	for _, b := range parsed.Aggregations.TopAgents.Buckets {
+		if strings.TrimSpace(b.Key) != "" {
+			out.agents[b.Key] += b.DocCount
+		}
+	}
+	for _, b := range parsed.Aggregations.TopRules.Buckets {
+		if strings.TrimSpace(b.Key) != "" {
+			out.rules[b.Key] += b.DocCount
+			if len(b.Desc.Buckets) > 0 && b.Desc.Buckets[0].Key != "" {
+				out.ruleLabels[b.Key] = b.Desc.Buckets[0].Key
+			}
+		}
+	}
+	return out, nil
+}
+
+func rankBuckets(counts map[string]int64, labels map[string]string, limit int) []TopBucket {
+	out := make([]TopBucket, 0, len(counts))
+	for k, v := range counts {
+		lbl := ""
+		if labels != nil {
+			lbl = labels[k]
+		}
+		out = append(out, TopBucket{Key: k, Label: lbl, Count: v})
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Key < out[j].Key
+	})
+	if len(out) > limit {
+		return out[:limit]
+	}
+	return out
+}
+
+func nonEmptyWazuh(s, fallback string) string {
+	if strings.TrimSpace(s) == "" {
+		return fallback
+	}
+	return strings.TrimSpace(s)
 }
 
 func normalizeTimestamp(raw string) (string, error) {

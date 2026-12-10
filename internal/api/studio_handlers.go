@@ -316,6 +316,29 @@ func handleStudioRollbackPrompt(deps Dependencies) http.HandlerFunc {
 	}
 }
 
+func handleStudioResetPrompt(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) || deps.Studio == nil {
+			return
+		}
+		key := chi.URLParam(r, "key")
+		user := auth.UserFromContext(r.Context())
+		updated, err := deps.Studio.ResetPromptToDefault(r.Context(), key, user.DisplayName)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if deps.Audit != nil {
+			_ = deps.Audit.Record(r.Context(), audit.Entry{
+				ActorID: user.ID, ActorName: user.DisplayName,
+				Action: "studio.prompt_reset", ResourceType: "prompt_template", ResourceID: key,
+				After: map[string]any{"newVersion": updated.CurrentVersion}, IPAddress: clientIP(r),
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "prompt": updated})
+	}
+}
+
 func handleStudioListSecrets(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requireDB(deps, w) || deps.Secrets == nil {
