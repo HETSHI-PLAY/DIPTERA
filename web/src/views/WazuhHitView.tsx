@@ -390,29 +390,31 @@ export function WazuhHitView({
         </div>
       </SectionCard>
 
-      {/* Results: 44px Hero Counter + 2x2 Breakdown Grid */}
-      {result && (
-        <div className="space-y-4">
-          <div className="rounded-xl border border-[var(--ws-accent-line)] bg-[var(--surface)] p-5 shadow-[var(--shadow)] flex flex-wrap items-center justify-between gap-4">
-            <div>
-              <div className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
-                Total Agregasi Alert {result.groupName ? `(${result.groupName})` : ''}
-              </div>
-              <div className="text-[44px] leading-none font-bold font-mono-tabular text-[var(--text)] mt-1">
-                {result.total.toLocaleString('id-ID')}
-              </div>
-              <div className="text-xs font-mono-tabular text-[var(--ws-accent-text)] mt-2">{result.severitySummary}</div>
+      {/* Results: 44px Hero Counter + 2x2 Breakdown Grid (Always Rendered) */}
+      <div className="space-y-4">
+        <div className="rounded-xl border border-[var(--ws-accent-line)] bg-[var(--surface)] p-5 shadow-[var(--shadow)] flex flex-wrap items-center justify-between gap-4">
+          <div>
+            <div className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
+              Total Agregasi Alert {result?.groupName ? `(${result.groupName})` : ''}
             </div>
-            {result.formattedShort && (
-              <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-3.5 py-2.5 font-mono-tabular text-xs text-[var(--text-2)] max-w-md">
-                {result.formattedShort}
-              </div>
-            )}
+            <div className="text-[44px] leading-none font-bold font-mono-tabular text-[var(--text)] mt-1">
+              {(result?.total ?? 0).toLocaleString('id-ID')}
+            </div>
+            <div className="text-xs font-mono-tabular text-[var(--ws-accent-text)] mt-2">
+              {result?.severitySummary ?? 'Belum ada data ditarik — pilih rentang waktu lalu klik Hitung Alert'}
+            </div>
           </div>
+          {result?.formattedShort && (
+            <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-3.5 py-2.5 font-mono-tabular text-xs text-[var(--text-2)] max-w-md">
+              {result.formattedShort}
+            </div>
+          )}
+        </div>
 
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-            {/* 1. Hit per Tenant */}
-            <SectionCard title="Hit per Tenant">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          {/* 1. Hit per Tenant */}
+          <SectionCard title="Hit per Tenant">
+            {result ? (
               <div className="space-y-2.5">
                 {result.tenants.map((t) => {
                   const pct = Math.round((t.count / maxTenantCount) * 100);
@@ -432,71 +434,87 @@ export function WazuhHitView({
                   );
                 })}
               </div>
-            </SectionCard>
-
-            {/* 2. Distribusi Severity */}
-            <SectionCard title="Distribusi Severity (rule.level)">
-              <div className="grid grid-cols-2 gap-3">
-                {(
-                  [
-                    ['Low (0–6)', result.bySeverity?.low ?? 0, 'text-[#0369a1] bg-[var(--ws-accent-soft)] border-[var(--ws-accent-line)]'],
-                    ['Medium (7–11)', result.bySeverity?.medium ?? 0, 'text-[var(--amber)] bg-[var(--amber-bg)] border-[var(--amber-line)]'],
-                    ['High (12–14)', result.bySeverity?.high ?? 0, 'text-[var(--orange)] bg-[var(--orange-bg)] border-[var(--orange-line)]'],
-                    ['Critical (15+)', result.bySeverity?.critical ?? 0, 'text-[var(--rose)] bg-[var(--rose-bg)] border-[var(--rose-line)]'],
-                  ] as const
-                ).map(([lbl, cnt, cls]) => (
-                  <div key={lbl} className={`rounded-xl border p-3.5 ${cls}`}>
-                    <div className="text-xs font-semibold">{lbl}</div>
-                    <div className="text-2xl font-bold font-mono-tabular mt-1">{cnt.toLocaleString('id-ID')}</div>
+            ) : tenantIndexers.length > 0 ? (
+              <div className="space-y-2.5">
+                {tenantIndexers.map((t) => (
+                  <div key={t.id} className="space-y-1">
+                    <div className="flex items-center justify-between text-xs">
+                      <span className="font-semibold text-[var(--text)]">{t.name}</span>
+                      <span className="font-mono-tabular font-bold text-[var(--muted)]">0</span>
+                    </div>
+                    <div className="h-2 rounded-full bg-[var(--control)] overflow-hidden">
+                      <div className="h-full bg-[var(--ws-accent)] rounded-full" style={{ width: '0%' }} />
+                    </div>
                   </div>
                 ))}
               </div>
-            </SectionCard>
+            ) : (
+              <div className="text-xs text-[var(--muted)] py-4 text-center">Belum ada data tenant ditarik</div>
+            )}
+          </SectionCard>
 
-            {/* 3. Top 5 Agent */}
-            <SectionCard title="Top 5 Agent">
-              {(result.topAgents ?? []).length === 0 ? (
-                <div className="text-xs text-[var(--muted)] py-4 text-center">Tidak ada data agent</div>
-              ) : (
-                <div className="divide-y divide-[var(--line)]">
-                  {result.topAgents!.map((ag) => (
-                    <div key={ag.key} className="py-2 flex items-center justify-between text-xs">
-                      <span className="font-mono-tabular text-[var(--text)] truncate pr-2 flex items-center gap-2">
-                        <Activity className="w-3.5 h-3.5 text-[var(--ws-accent-text)] shrink-0" />
-                        {ag.key}
-                      </span>
-                      <span className="font-mono-tabular font-bold text-[var(--text)]">
-                        {ag.count.toLocaleString('id-ID')}
-                      </span>
-                    </div>
-                  ))}
+          {/* 2. Distribusi Severity */}
+          <SectionCard title="Distribusi Severity (rule.level)">
+            <div className="grid grid-cols-2 gap-3">
+              {(
+                [
+                  ['Low (0–6)', result?.bySeverity?.low ?? 0, 'text-[#0369a1] bg-[var(--ws-accent-soft)] border-[var(--ws-accent-line)]'],
+                  ['Medium (7–11)', result?.bySeverity?.medium ?? 0, 'text-[var(--amber)] bg-[var(--amber-bg)] border-[var(--amber-line)]'],
+                  ['High (12–14)', result?.bySeverity?.high ?? 0, 'text-[var(--orange)] bg-[var(--orange-bg)] border-[var(--orange-line)]'],
+                  ['Critical (15+)', result?.bySeverity?.critical ?? 0, 'text-[var(--rose)] bg-[var(--rose-bg)] border-[var(--rose-line)]'],
+                ] as const
+              ).map(([lbl, cnt, cls]) => (
+                <div key={lbl} className={`rounded-xl border p-3.5 ${cls}`}>
+                  <div className="text-xs font-semibold">{lbl}</div>
+                  <div className="text-2xl font-bold font-mono-tabular mt-1">{cnt.toLocaleString('id-ID')}</div>
                 </div>
-              )}
-            </SectionCard>
+              ))}
+            </div>
+          </SectionCard>
 
-            {/* 4. Top 5 Rule */}
-            <SectionCard title="Top 5 Rule">
-              {(result.topRules ?? []).length === 0 ? (
-                <div className="text-xs text-[var(--muted)] py-4 text-center">Tidak ada data rule</div>
-              ) : (
-                <div className="divide-y divide-[var(--line)]">
-                  {result.topRules!.map((rl) => (
-                    <div key={rl.key} className="py-2 flex items-center justify-between gap-2 text-xs">
-                      <div className="min-w-0">
-                        <div className="font-mono-tabular font-bold text-[var(--ws-accent-text)]">Rule {rl.key}</div>
-                        {rl.label && <div className="text-[var(--muted)] truncate">{rl.label}</div>}
-                      </div>
-                      <span className="font-mono-tabular font-bold text-[var(--text)] shrink-0">
-                        {rl.count.toLocaleString('id-ID')}
-                      </span>
+          {/* 3. Top 5 Agent */}
+          <SectionCard title="Top 5 Agent">
+            {(result?.topAgents ?? []).length === 0 ? (
+              <div className="text-xs text-[var(--muted)] py-4 text-center">Tidak ada data agent</div>
+            ) : (
+              <div className="divide-y divide-[var(--line)]">
+                {result!.topAgents!.map((ag) => (
+                  <div key={ag.key} className="py-2 flex items-center justify-between text-xs">
+                    <span className="font-mono-tabular text-[var(--text)] truncate pr-2 flex items-center gap-2">
+                      <Activity className="w-3.5 h-3.5 text-[var(--ws-accent-text)] shrink-0" />
+                      {ag.key}
+                    </span>
+                    <span className="font-mono-tabular font-bold text-[var(--text)]">
+                      {ag.count.toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </SectionCard>
+
+          {/* 4. Top 5 Rule */}
+          <SectionCard title="Top 5 Rule">
+            {(result?.topRules ?? []).length === 0 ? (
+              <div className="text-xs text-[var(--muted)] py-4 text-center">Tidak ada data rule</div>
+            ) : (
+              <div className="divide-y divide-[var(--line)]">
+                {result!.topRules!.map((rl) => (
+                  <div key={rl.key} className="py-2 flex items-center justify-between gap-2 text-xs">
+                    <div className="min-w-0">
+                      <div className="font-mono-tabular font-bold text-[var(--ws-accent-text)]">Rule {rl.key}</div>
+                      {rl.label && <div className="text-[var(--muted)] truncate">{rl.label}</div>}
                     </div>
-                  ))}
-                </div>
-              )}
-            </SectionCard>
-          </div>
+                    <span className="font-mono-tabular font-bold text-[var(--text)] shrink-0">
+                      {rl.count.toLocaleString('id-ID')}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </SectionCard>
         </div>
-      )}
+      </div>
     </div>
   );
 }

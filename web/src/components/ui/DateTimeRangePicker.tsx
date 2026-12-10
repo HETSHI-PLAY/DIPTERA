@@ -96,7 +96,7 @@ export function DateTimeRangePicker({
     };
   }, [open]);
 
-  const applyPreset = (kind: '1h' | '6h' | '24h' | 'today' | 'yesterday' | '7d' | '30d') => {
+  const applyPreset = (kind: '1h' | '6h' | '24h' | 'workday' | 'today' | 'yesterday' | '7d' | '30d') => {
     const end = nowWIB();
     let start = new Date(end.getTime());
     let finalEnd = new Date(end.getTime());
@@ -111,6 +111,12 @@ export function DateTimeRangePicker({
       case '24h':
         start = new Date(end.getTime() - 24 * 3600000);
         break;
+      case 'workday': {
+        const y = new Date(end.getTime() - 24 * 3600000);
+        start = new Date(y.getFullYear(), y.getMonth(), y.getDate(), 17, 0);
+        finalEnd = new Date(end.getFullYear(), end.getMonth(), end.getDate(), 17, 0);
+        break;
+      }
       case 'today':
         start = new Date(end.getFullYear(), end.getMonth(), end.getDate(), 0, 0);
         finalEnd = new Date(end.getFullYear(), end.getMonth(), end.getDate(), 23, 59);
@@ -202,6 +208,7 @@ export function DateTimeRangePicker({
                   ['1h', '1 Jam Terakhir'],
                   ['6h', '6 Jam Terakhir'],
                   ['24h', '24 Jam Terakhir'],
+                  ['workday', 'Jam Kerja (17:00 – 17:00)'],
                   ['today', 'Hari Ini'],
                   ['yesterday', 'Kemarin'],
                   ['7d', '7 Hari Terakhir'],

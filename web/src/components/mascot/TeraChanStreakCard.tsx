@@ -31,36 +31,36 @@ const SPRITE_URLS: Record<MascotSpriteKey, string> = {
 
 const CHOREOGRAPHY: Record<CompanionMode, ChoreoStep[]> = {
   lit_low: [
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
-    { kind: 'sprite', sprite: 'lit_happy', durationMs: 3000 },
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'lit_happy', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
     { kind: 'talk', sprite: 'talk_happy' },
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
-    { kind: 'sprite', sprite: 'lit_smug', durationMs: 3000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'lit_smug', durationMs: 6000 },
   ],
   lit_high: [
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
-    { kind: 'sprite', sprite: 'lit_smug', durationMs: 3000 },
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'lit_smug', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
     { kind: 'talk', sprite: 'talk_happy' },
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
-    { kind: 'sprite', sprite: 'lit_happy', durationMs: 3000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'lit_happy', durationMs: 6000 },
   ],
   pending: [
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 4500 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
     { kind: 'sprite', sprite: 'pending_work', durationMs: 6000 },
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 4000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
     { kind: 'talk', sprite: 'talk_nag' },
   ],
   broken: [
     { kind: 'sprite', sprite: 'broken_pout', durationMs: 6000 },
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 3000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
     { kind: 'talk', sprite: 'talk_nag' },
   ],
   weekend: [
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 7500 },
-    { kind: 'sprite', sprite: 'lit_smug', durationMs: 3000 },
-    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 7500 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'lit_smug', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6000 },
     { kind: 'talk', sprite: 'talk_happy' },
   ],
 };
@@ -262,7 +262,7 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
     setDisplayedText(line);
     stepTimerRef.current = window.setTimeout(() => {
       scheduleNextChoreo(mode, lines, 0);
-    }, 2800);
+    }, 3000);
   };
 
   const dotCls =
