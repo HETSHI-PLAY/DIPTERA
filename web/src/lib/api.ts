@@ -765,7 +765,7 @@ export const reportPdfUrl = (source: 'approval' | 'history' | 'run', id: string,
 export const reportDocxUrl = (source: 'approval' | 'history' | 'run', id: string) =>
   `/api/reports/${encodeURIComponent(source)}/${encodeURIComponent(id)}/docx`;
 export const checkApprovalDeadlines = () =>
-  request<{ ok: boolean; result: { checked: number; expiredDeleted: number; expiredPreserved: number } }>(
+  request<{ ok: boolean; result: { checked: number; expired: number } }>(
     '/api/approvals/check-deadlines',
     { method: 'POST', body: JSON.stringify({}) },
   );

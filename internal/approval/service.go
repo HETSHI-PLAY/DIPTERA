@@ -207,7 +207,9 @@ func (s *Service) ListPaginated(ctx context.Context, workspace, status, qStr str
 		idx++
 	}
 	st := strings.ToLower(strings.TrimSpace(status))
-	if st != "" && st != "all" {
+	if st == "expired" {
+		where = append(where, "status IN ('expired', 'expired_preserved')")
+	} else if st != "" && st != "all" {
 		where = append(where, fmt.Sprintf("status = $%d", idx))
 		args = append(args, st)
 		idx++
@@ -313,8 +315,8 @@ func (s *Service) UpdateInline(ctx context.Context, id string, in InlineUpdateIn
 	if cur == nil {
 		return nil, &auth.APIError{Status: 404, Message: "Approval tidak ditemukan"}
 	}
-	if cur.Status != "pending" && cur.Status != "revising" {
-		return nil, &auth.APIError{Status: 409, Message: "Hanya approval berstatus pending yang dapat diedit"}
+	if cur.Status != "pending" && cur.Status != "revising" && cur.Status != "expired" && cur.Status != "expired_preserved" {
+		return nil, &auth.APIError{Status: 409, Message: "Hanya approval berstatus pending atau kedaluwarsa yang dapat diedit"}
 	}
 
 	before := map[string]any{
@@ -448,18 +450,18 @@ func (s *Service) Decide(ctx context.Context, id string, in DecideInput, actorID
 		return nil, &auth.APIError{Status: 404, Message: "Approval tidak ditemukan"}
 	}
 
-	// Atomic compare-and-swap on pending status prevents concurrent double-approval races.
+	// Atomic compare-and-swap on pending/expired status prevents concurrent double-approval races.
 	tag, err := s.pool.Exec(ctx, `
 		UPDATE approvals
 		SET status = $1, decision = $1, reason = NULLIF($2,''),
 		    decided_by_user_id = $3, decided_by = $4, decided_at = NOW(), updated_at = NOW()
-		WHERE id = $5 AND status = 'pending'`,
+		WHERE id = $5 AND status IN ('pending', 'expired', 'expired_preserved')`,
 		dec, strings.TrimSpace(in.Reason), nullIfEmptyStr(actorID), nonEmptyStr(actorName, "Reviewer"), id)
 	if err != nil {
 		return nil, err
 	}
 	if tag.RowsAffected() == 0 {
-		return nil, &auth.APIError{Status: 409, Message: "Approval sudah diproses atau melewati batas waktu"}
+		return nil, &auth.APIError{Status: 409, Message: "Approval sudah diproses"}
 	}
 
 	durMS := time.Since(cur.CreatedAt).Milliseconds()
@@ -575,19 +577,20 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 		return nil, &auth.APIError{Status: 404, Message: "Approval tidak ditemukan"}
 	}
 
-	tag, err := s.pool.Exec(ctx, `UPDATE approvals SET status = 'revising', updated_at = NOW() WHERE id = $1 AND status = 'pending'`, id)
+	prevStatus := cur.Status
+	tag, err := s.pool.Exec(ctx, `UPDATE approvals SET status = 'revising', updated_at = NOW() WHERE id = $1 AND status IN ('pending', 'expired', 'expired_preserved')`, id)
 	if err != nil {
 		return nil, err
 	}
 	if tag.RowsAffected() == 0 {
-		return nil, &auth.APIError{Status: 409, Message: "Approval tidak dalam status pending"}
+		return nil, &auth.APIError{Status: 409, Message: "Approval tidak dalam status pending atau kedaluwarsa"}
 	}
 
-	// Ensure failure during revision restores pending state rather than stranding record in revising.
+	// Ensure failure during revision restores previous actionable state rather than stranding record in revising.
 	restoredPending := false
 	defer func() {
 		if !restoredPending {
-			_, _ = s.pool.Exec(context.Background(), `UPDATE approvals SET status = 'pending', updated_at = NOW() WHERE id = $1 AND status = 'revising'`, id)
+			_, _ = s.pool.Exec(context.Background(), `UPDATE approvals SET status = $1, updated_at = NOW() WHERE id = $2 AND status = 'revising'`, prevStatus, id)
 		}
 	}()
 

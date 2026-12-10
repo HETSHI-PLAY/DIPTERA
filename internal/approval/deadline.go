@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -138,12 +137,11 @@ func (d *DeadlineScheduler) Wait() {
 
 // DeadlineSweepResult summarizes expired approvals processed in one pass.
 type DeadlineSweepResult struct {
-	Checked          int `json:"checked"`
-	ExpiredDeleted   int `json:"expiredDeleted"`
-	ExpiredPreserved int `json:"expiredPreserved"`
+	Checked int `json:"checked"`
+	Expired int `json:"expired"`
 }
 
-// ProcessExpiredApprovals checks pending approvals past deadline_at and runs Pre-Delete Guard before deleting IRIS cases.
+// ProcessExpiredApprovals checks pending approvals past deadline_at and moves them to the Kedaluwarsa (expired) tab without auto-deleting IRIS cases.
 func (d *DeadlineScheduler) ProcessExpiredApprovals(ctx context.Context, now time.Time) (DeadlineSweepResult, error) {
 	var res DeadlineSweepResult
 	if d == nil || d.pool == nil {
@@ -181,6 +179,8 @@ func (d *DeadlineScheduler) ProcessExpiredApprovals(ctx context.Context, now tim
 	rows.Close()
 
 	res.Checked = len(list)
+	const auditReason = "Approval melewati batas waktu WIB; dipindahkan ke tab Kedaluwarsa (IRIS case tidak dihapus otomatis)"
+
 	for _, item := range list {
 		itemDry := d.isSandbox() || item.isDry
 		if !itemDry && item.jobID != "" {
@@ -189,49 +189,20 @@ func (d *DeadlineScheduler) ProcessExpiredApprovals(ctx context.Context, now tim
 				itemDry = true
 			}
 		}
-		irisCtx := iris.WithDryRun(ctx, itemDry)
-
-		preserved := false
-		var irisDetails iris.CaseDetails
-		if item.irisCaseID != "" && d.iris != nil {
-			if det, gErr := d.iris.GetCaseDetails(irisCtx, item.irisCaseID); gErr == nil {
-				irisDetails = det
-				preserved = ShouldPreserveClosedIRISCase(det)
-			}
-		}
-
-		newStatus := "expired"
-		auditAction := "approval.expired_deleted"
-		note := "Approval melewati batas waktu; IRIS case dihapus otomatis"
-
-		if preserved {
-			newStatus = "expired_preserved"
-			auditAction = "approval.expired_preserved"
-			note = fmt.Sprintf("Approval expired namun IRIS #%s sudah Closed (%s), case dipertahankan", item.irisCaseID, irisDetails.StateName)
-		} else if item.irisCaseID != "" && d.iris != nil {
-			if delErr := d.iris.DeleteCase(irisCtx, item.irisCaseID); delErr != nil {
-				log.Printf("[WARN] delete expired IRIS case #%s failed: %v", item.irisCaseID, delErr)
-				note = "Approval expired; gagal menghapus IRIS case: " + delErr.Error()
-			}
-		}
 
 		tag, uErr := d.pool.Exec(ctx, `
 			UPDATE approvals
-			SET status = $1, decision = $1, reason = $2, expired_at = NOW(), decided_at = NOW(), updated_at = NOW()
-			WHERE id = $3 AND status = 'pending'`, newStatus, note, item.id)
+			SET status = 'expired', expired_at = COALESCE(expired_at, NOW()), updated_at = NOW()
+			WHERE id = $1 AND status = 'pending'`, item.id)
 		if uErr != nil || tag.RowsAffected() == 0 {
 			continue
 		}
 
-		if preserved {
-			res.ExpiredPreserved++
-		} else {
-			res.ExpiredDeleted++
-		}
+		res.Expired++
 
 		if item.jobID != "" {
-			_, _ = d.pool.Exec(ctx, `UPDATE pipeline_runs SET status = $1, current_step = $1, updated_at = NOW() WHERE id = $2`, newStatus, item.jobID)
-			_, _ = d.pool.Exec(ctx, `UPDATE history_entries SET approval_status = $1, status = $1, updated_at = NOW() WHERE id = $2`, newStatus, item.jobID)
+			_, _ = d.pool.Exec(ctx, `UPDATE pipeline_runs SET status = 'expired', current_step = 'expired', updated_at = NOW() WHERE id = $1`, item.jobID)
+			_, _ = d.pool.Exec(ctx, `UPDATE history_entries SET approval_status = 'expired', status = 'expired', updated_at = NOW() WHERE id = $1`, item.jobID)
 		}
 
 		if d.audit != nil {
@@ -239,27 +210,25 @@ func (d *DeadlineScheduler) ProcessExpiredApprovals(ctx context.Context, now tim
 				ActorID:      "system_scheduler",
 				ActorName:    "Deadline Scheduler (18:00 WIB)",
 				ActorType:    "system",
-				Action:       auditAction,
+				Action:       "approval.expired",
 				ResourceType: "approval",
 				ResourceID:   item.id,
 				After: map[string]any{
-					"status":     newStatus,
+					"status":     "expired",
 					"irisCaseId": item.irisCaseID,
-					"preserved":  preserved,
 				},
-				Reason: note,
+				Reason: auditReason,
 			})
 		}
 		if d.delivery != nil {
-			d.delivery.NotifyTelegramEvent(ctx, fmt.Sprintf("[Diptera Deadline] %s (%s) -> %s", item.caseName, nonEmptyStr(item.irisCaseID, "-"), note), itemDry)
+			d.delivery.NotifyTelegramEvent(ctx, fmt.Sprintf("[Diptera Deadline] %s (%s) melewati batas deadline -> dipindahkan ke tab Kedaluwarsa (menunggu aksi manual analis)", item.caseName, nonEmptyStr(item.irisCaseID, "-")), itemDry)
 		}
 		if d.sseHub != nil {
 			d.sseHub.Publish("approval.expired", map[string]any{
 				"approvalId": item.id,
 				"runId":      item.jobID,
 				"irisCaseId": item.irisCaseID,
-				"status":     newStatus,
-				"preserved":  preserved,
+				"status":     "expired",
 			})
 		}
 	}

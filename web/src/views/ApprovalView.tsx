@@ -167,12 +167,12 @@ export function ApprovalView({
     mutationFn: checkApprovalDeadlines,
     onSuccess: (r) => {
       void qc.invalidateQueries({ queryKey: ['approvals'] });
-      if (r.result.checked === 0) {
+      if (r.result.expired === 0) {
         onToast('info', 'Tidak ada case pending yang melewati batas deadline saat ini.');
       } else {
         onToast(
           'info',
-          `Sweep deadline: ${r.result.checked} dicek, ${r.result.expiredDeleted} expired dihapus, ${r.result.expiredPreserved} closed dipertahankan`,
+          `${r.result.expired} case melewati deadline dan dipindahkan ke tab Kedaluwarsa (IRIS case tidak dihapus otomatis).`,
         );
       }
     },
@@ -224,6 +224,8 @@ export function ApprovalView({
       return <div className="p-8 text-center text-xs font-mono-tabular text-[var(--muted)]">Memuat detail laporan...</div>;
     }
     if (!detail) return null;
+    const isActionable = detail.status === 'pending' || detail.status === 'expired' || detail.status === 'expired_preserved';
+    const isExpiredStatus = detail.status === 'expired' || detail.status === 'expired_preserved';
     const pdfPreviewLink = reportPdfUrl('approval', detail.id, false);
     const docxDownloadLink = reportDocxUrl('approval', detail.id);
 
@@ -274,7 +276,7 @@ export function ApprovalView({
                 {enlarged ? 'Kecilkan' : 'Perbesar'}
               </button>
 
-              {detail.status === 'pending' && (
+              {isActionable && (
                 <button
                   type="button"
                   onClick={() => setEditing((v) => !v)}
@@ -370,8 +372,13 @@ export function ApprovalView({
           />
         )}
 
-        {detail.status === 'pending' && (
+        {isActionable && (
           <div className="p-4 border-t border-[var(--line)] bg-[var(--surface-2)] space-y-2.5">
+            {isExpiredStatus && (
+              <div className="px-3 py-2 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-xs text-[var(--amber)]">
+                Case ini melewati batas deadline (Kedaluwarsa). IRIS case tidak dihapus otomatis — Anda masih dapat menyetujui, menolak, merevisi, atau menghapusnya manual via Hapus Case (3FA).
+              </div>
+            )}
             <input
               type="text"
               value={reason}
@@ -471,7 +478,7 @@ export function ApprovalView({
           <button
             type="button"
             disabled={deadlineMut.isPending}
-            title="Periksa case pending yang sudah melewati batas deadline WIB lalu hapus case Open di IRIS (case Closed tetap dilindungi)."
+            title="Periksa case pending yang melewati batas deadline WIB dan pindahkan ke tab Kedaluwarsa tanpa menghapus case di DFIR-IRIS."
             onClick={() => deadlineMut.mutate()}
             className="h-[36px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium disabled:opacity-60"
           >
