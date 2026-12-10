@@ -463,7 +463,14 @@ export function SettingsView({
 
   const configuredKeys = new Set((secretsQ.data?.items ?? []).map((s) => s.key));
   const fillSecretTemplate = (
-    key: 'iris_api_key' | 'soc_iris_api_key' | 'smtp_config' | 'soc_smtp_config' | 'telegram_config' | 'abuseipdb_api_key',
+    key:
+      | 'iris_api_key'
+      | 'soc_iris_api_key'
+      | 'smtp_config'
+      | 'soc_smtp_config'
+      | 'telegram_config'
+      | 'abuseipdb_api_key'
+      | 'virustotal_api_key',
   ) => {
     setSecKey(key);
     switch (key) {
@@ -520,6 +527,10 @@ export function SettingsView({
       case 'abuseipdb_api_key':
         setSecVal('');
         setSecDesc('AbuseIPDB API Key (opsional untuk live lookup sidecar)');
+        break;
+      case 'virustotal_api_key':
+        setSecVal('');
+        setSecDesc('VirusTotal API v3 Key (fallback reputasi IP & lookup file hash bersama AbuseIPDB)');
         break;
     }
   };
@@ -1193,6 +1204,7 @@ export function SettingsView({
                           ['soc_smtp_config', 'SMTP Email SOC'],
                           ['telegram_config', 'Telegram JSON'],
                           ['abuseipdb_api_key', 'AbuseIPDB (Opsional)'],
+                          ['virustotal_api_key', 'VirusTotal API Key'],
                         ] as const
                       ).map(([k, lbl]) => {
                         const ok = configuredKeys.has(k);

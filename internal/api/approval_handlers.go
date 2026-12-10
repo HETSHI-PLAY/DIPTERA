@@ -28,7 +28,21 @@ func handleApprovalsList(deps Dependencies) http.HandlerFunc {
 		if offset < 0 {
 			offset = 0
 		}
-		res, err := deps.Approvals.ListPaginated(r.Context(), q.Get("workspace"), q.Get("status"), q.Get("q"), limit, offset)
+		res, err := deps.Approvals.ListFiltered(r.Context(), approval.ApprovalListFilter{
+			Workspace:      q.Get("workspace"),
+			Status:         q.Get("status"),
+			Query:          q.Get("q"),
+			Tenant:         q.Get("tenant"),
+			Severity:       q.Get("severity"),
+			Classification: q.Get("classification"),
+			Creator:        q.Get("creator"),
+			From:           q.Get("from"),
+			To:             q.Get("to"),
+			SortBy:         q.Get("sortBy"),
+			SortDir:        q.Get("sortDir"),
+			Limit:          limit,
+			Offset:         offset,
+		})
 		if err != nil {
 			writeError(w, err)
 			return

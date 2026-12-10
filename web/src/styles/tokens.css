@@ -1,17 +1,29 @@
-/* Glacier Sky Craft v3 Design Tokens (Light Glacier default + Dark Glacier toggle) */
+/* Glacier Sky Craft v3 Design Tokens (Frosted 35% + Architectural Grid + Light/Dark Toggle) */
 
 :root {
-  --bg: #f0f9ff;
-  --shell: #e0f2fe;
-  --topbar-bg: rgba(248, 252, 255, 0.92);
-  --surface: #ffffff;
-  --surface-2: #f4faff;
-  --surface-hover: #e8f5fe;
-  --control: #e0f2fe;
-  --control-hover: #bae6fd;
+  --bg: #e6f4fe;
+  --shell: rgba(232, 246, 255, 0.56);
+  --topbar-bg: rgba(248, 252, 255, 0.54);
+  --surface: rgba(255, 255, 255, 0.35);
+  --surface-2: rgba(244, 250, 255, 0.44);
+  --surface-solid: rgba(255, 255, 255, 0.94);
+  --surface-hover: rgba(224, 242, 254, 0.58);
+  --control: rgba(224, 242, 254, 0.62);
+  --control-hover: rgba(186, 230, 253, 0.78);
 
-  --line: rgba(2, 132, 199, 0.16);
-  --line-strong: rgba(2, 132, 199, 0.30);
+  --glass-blur: 24px;
+  --glass-sat: 140%;
+  --glass-border: rgba(255, 255, 255, 0.64);
+  --glass-specular: inset 0 1px 0 rgba(255, 255, 255, 0.90);
+  --frost-corner: rgba(186, 230, 253, 0.32);
+  --frost-rim-mid: rgba(125, 211, 252, 0.78);
+  --grid-line: rgba(2, 132, 199, 0.095);
+  --aurora-1: rgba(56, 189, 248, 0.32);
+  --aurora-2: rgba(14, 165, 233, 0.20);
+  --aurora-3: rgba(125, 211, 252, 0.25);
+
+  --line: rgba(2, 132, 199, 0.18);
+  --line-strong: rgba(2, 132, 199, 0.32);
 
   --text: #082f49;
   --text-2: #0c4a6e;
@@ -24,24 +36,24 @@
   /* ASOC default accent (Glacier Sky) */
   --ws-accent: #0ea5e9;
   --ws-accent-text: #0369a1;
-  --ws-accent-soft: #e0f2fe;
+  --ws-accent-soft: rgba(224, 242, 254, 0.72);
   --ws-accent-line: rgba(14, 165, 233, 0.42);
 
   /* Semantic Status (WCAG AA >=4.5:1) */
   --green: #047857;
-  --green-bg: #ecfdf5;
+  --green-bg: rgba(236, 253, 245, 0.85);
   --green-line: #6ee7b7;
 
   --amber: #b45309;
-  --amber-bg: #fffbeb;
+  --amber-bg: rgba(255, 251, 235, 0.85);
   --amber-line: #fcd34d;
 
   --orange: #c2410c;
-  --orange-bg: #fff7ed;
+  --orange-bg: rgba(255, 247, 237, 0.85);
   --orange-line: #fdba74;
 
   --rose: #be123c;
-  --rose-bg: #fff1f2;
+  --rose-bg: rgba(255, 241, 242, 0.85);
   --rose-line: #fda4af;
 
   --radius-card: 12px;
@@ -49,26 +61,36 @@
   --radius-pill: 999px;
   --topbar-h: 56px;
   --sidebar-w: 228px;
-  --shadow: 0 10px 26px rgba(15, 23, 42, 0.06);
+  --shadow: 0 12px 30px rgba(8, 47, 73, 0.08);
 
-  --mascot-screen-bg: radial-gradient(circle at 50% 35%, #ffffff 0%, #e0f2fe 70%, #bae6fd 100%);
+  --mascot-screen-bg: radial-gradient(circle at 50% 35%, rgba(255, 255, 255, 0.82) 0%, rgba(224, 242, 254, 0.72) 70%, rgba(186, 230, 253, 0.72) 100%);
   --mascot-screen-grid: rgba(2, 132, 199, 0.09);
-  --mascot-bezel: #dbeafe;
-  --mascot-bezel-bar: rgba(255, 255, 255, 0.78);
+  --mascot-bezel: rgba(219, 234, 254, 0.65);
+  --mascot-bezel-bar: rgba(255, 255, 255, 0.76);
 }
 
 :root[data-theme="dark"] {
-  --bg: #061826;
-  --shell: #091e30;
-  --topbar-bg: rgba(9, 30, 48, 0.92);
-  --surface: #0b253a;
-  --surface-2: #0f304a;
-  --surface-hover: #143b59;
-  --control: #133956;
-  --control-hover: #1b4b70;
+  --bg: #051624;
+  --shell: rgba(9, 30, 48, 0.58);
+  --topbar-bg: rgba(9, 30, 48, 0.58);
+  --surface: rgba(11, 37, 58, 0.38);
+  --surface-2: rgba(15, 48, 74, 0.46);
+  --surface-solid: rgba(11, 37, 58, 0.94);
+  --surface-hover: rgba(20, 59, 89, 0.62);
+  --control: rgba(19, 57, 86, 0.54);
+  --control-hover: rgba(27, 75, 112, 0.72);
 
-  --line: rgba(125, 211, 252, 0.14);
-  --line-strong: rgba(125, 211, 252, 0.28);
+  --glass-border: rgba(186, 230, 253, 0.20);
+  --glass-specular: inset 0 1px 0 rgba(186, 230, 253, 0.22);
+  --frost-corner: rgba(56, 189, 248, 0.14);
+  --frost-rim-mid: rgba(125, 211, 252, 0.45);
+  --grid-line: rgba(56, 189, 248, 0.085);
+  --aurora-1: rgba(14, 165, 233, 0.28);
+  --aurora-2: rgba(37, 99, 235, 0.22);
+  --aurora-3: rgba(6, 182, 212, 0.20);
+
+  --line: rgba(125, 211, 252, 0.16);
+  --line-strong: rgba(125, 211, 252, 0.30);
 
   --text: #f0f9ff;
   --text-2: #bae6fd;
@@ -80,30 +102,30 @@
 
   --ws-accent: #38bdf8;
   --ws-accent-text: #7dd3fc;
-  --ws-accent-soft: rgba(14, 165, 233, 0.16);
-  --ws-accent-line: rgba(56, 189, 248, 0.36);
+  --ws-accent-soft: rgba(14, 165, 233, 0.18);
+  --ws-accent-line: rgba(56, 189, 248, 0.38);
 
   --green: #34d399;
-  --green-bg: rgba(52, 211, 153, 0.14);
+  --green-bg: rgba(52, 211, 153, 0.16);
   --green-line: rgba(52, 211, 153, 0.35);
 
   --amber: #fbbf24;
-  --amber-bg: rgba(251, 191, 36, 0.14);
+  --amber-bg: rgba(251, 191, 36, 0.16);
   --amber-line: rgba(251, 191, 36, 0.35);
 
   --orange: #fb923c;
-  --orange-bg: rgba(251, 146, 60, 0.14);
+  --orange-bg: rgba(251, 146, 60, 0.16);
   --orange-line: rgba(251, 146, 60, 0.35);
 
   --rose: #fb7185;
-  --rose-bg: rgba(251, 113, 133, 0.14);
+  --rose-bg: rgba(251, 113, 133, 0.16);
   --rose-line: rgba(251, 113, 133, 0.35);
 
-  --shadow: 0 12px 28px rgba(0, 0, 0, 0.36);
+  --shadow: 0 14px 32px rgba(0, 0, 0, 0.38);
 
-  --mascot-screen-bg: radial-gradient(circle at 50% 35%, #164063 0%, #0a2236 68%, #041320 100%);
+  --mascot-screen-bg: radial-gradient(circle at 50% 35%, rgba(22, 64, 99, 0.78) 0%, rgba(10, 34, 54, 0.74) 68%, rgba(4, 19, 32, 0.80) 100%);
   --mascot-screen-grid: rgba(56, 189, 248, 0.10);
-  --mascot-bezel: #0d2b45;
+  --mascot-bezel: rgba(13, 43, 69, 0.72);
   --mascot-bezel-bar: rgba(6, 24, 38, 0.78);
 }
 

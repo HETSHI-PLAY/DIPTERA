@@ -1,7 +1,16 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Clock, Copy, Download, Eye, FileText, Search, Trash2 } from 'lucide-react';
+import { Clock, Copy, Download, Eye, FileJson, FileText, RotateCcw, Search, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
-import { deleteHistory, getStudioOverview, listHistory, reportDocxUrl, reportPdfUrl, type HistoryEntry } from '../lib/api';
+import {
+  deleteHistory,
+  getHistoryRawLog,
+  getStudioOverview,
+  listHistory,
+  listUserDirectory,
+  reportDocxUrl,
+  reportPdfUrl,
+  type HistoryEntry,
+} from '../lib/api';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
 import { formatIrisID } from '../lib/numbering';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
@@ -12,23 +21,26 @@ export function HistoryView({
   workspace,
   onInspectRun,
   onInspectIP,
+  onRepeatCase,
   onToast,
 }: {
   workspace: 'asoc' | 'soc';
   onInspectRun: (runId: string) => void;
   onInspectIP: (ip: string) => void;
+  onRepeatCase?: (meta: { workspace: string; tenant?: string; ticketNumber?: string; irisCaseId?: string }) => void;
   onToast: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const qc = useQueryClient();
   const [search, setSearch] = useState('');
   const [tenant, setTenant] = useState('all');
   const [mode, setMode] = useState('all');
-  const [creator, setCreator] = useState('');
+  const [creator, setCreator] = useState('all');
   const [range, setRange] = useState<{ from: string; to: string }>({ from: '', to: '' });
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [drawerEntry, setDrawerEntry] = useState<HistoryEntry | null>(null);
   const [pdfOpen, setPdfOpen] = useState(false);
+  const [copyingLogId, setCopyingLogId] = useState<string | null>(null);
 
   useEffect(() => {
     setTenant('all');
@@ -41,6 +53,7 @@ export function HistoryView({
   }, [workspace, tenant, mode, creator, search, range.from, range.to, pageSize]);
 
   const studioQ = useQuery({ queryKey: ['studio-overview'], queryFn: getStudioOverview });
+  const usersQ = useQuery({ queryKey: ['users-directory'], queryFn: listUserDirectory });
   const tenants = useMemo(() => {
     const wp = studioQ.data?.workspaceProfiles.find((w) => w.workspace === workspace);
     if (wp) return wp.tenants ?? [];
@@ -62,7 +75,7 @@ export function HistoryView({
         workspace,
         tenant,
         mode,
-        creator,
+        creator: creator === 'all' ? '' : creator,
         q: search,
         from: range.from,
         to: range.to,
@@ -81,11 +94,25 @@ export function HistoryView({
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal menghapus riwayat'),
   });
 
+  const handleCopyRawLog = async (entryId: string) => {
+    setCopyingLogId(entryId);
+    try {
+      const res = await getHistoryRawLog(entryId);
+      await navigator.clipboard.writeText(res.rawLog);
+      onToast('success', 'Raw log alert berhasil disalin ke clipboard');
+    } catch (err) {
+      onToast('error', err instanceof Error ? err.message : 'Raw log tidak tersedia untuk entri ini');
+    } finally {
+      setCopyingLogId(null);
+    }
+  };
+
   const items = histQ.data?.items ?? [];
   const total = histQ.data?.total ?? items.length;
   const drawerMD = drawerEntry?.data?.reportMarkdown ?? drawerEntry?.data?.markdown ?? '';
   const drawerCls = drawerEntry?.data?.reportClassification ?? drawerEntry?.data?.classification ?? '-';
   const drawerIPs = extractIPsFromText(drawerMD);
+  const repeatLabel = workspace === 'asoc' ? 'Ulangi' : 'Duplikat';
 
   return (
     <div className="space-y-4">
@@ -95,7 +122,7 @@ export function HistoryView({
       </div>
 
       {/* Unified Filter Bar */}
-      <search className="rounded-xl border border-[var(--line)] bg-[var(--surface)] p-3 shadow-[var(--shadow)] flex flex-wrap items-center gap-2.5">
+      <search className="rounded-xl glass-card p-3 flex flex-wrap items-center gap-2.5">
         <div className="relative flex-1 min-w-[230px]">
           <Search className="w-4 h-4 text-[var(--muted)] absolute left-3 top-2.5" />
           <input
@@ -113,6 +140,7 @@ export function HistoryView({
         <select
           value={tenant}
           onChange={(e) => setTenant(e.target.value)}
+          aria-label="Filter tenant"
           className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] text-xs text-[var(--text)]"
         >
           <option value="all">Semua Tenant</option>
@@ -127,6 +155,7 @@ export function HistoryView({
           <select
             value={mode}
             onChange={(e) => setMode(e.target.value)}
+            aria-label="Filter mode"
             className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] text-xs text-[var(--text)]"
           >
             <option value="all">Semua Mode</option>
@@ -135,23 +164,29 @@ export function HistoryView({
           </select>
         )}
 
-        <input
-          type="text"
+        <select
           value={creator}
           onChange={(e) => setCreator(e.target.value)}
-          placeholder="Analis / Pembuat..."
-          className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] text-xs text-[var(--text)] w-40"
-        />
+          aria-label="Filter pembuat"
+          className="h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] text-xs text-[var(--text)] min-w-[165px]"
+        >
+          <option value="all">Semua Pembuat</option>
+          {(usersQ.data?.users ?? []).map((u) => (
+            <option key={u.id} value={u.displayName || u.username}>
+              {u.displayName || u.username} (@{u.username})
+            </option>
+          ))}
+        </select>
       </search>
 
-      {/* 9-Column Diptera v2 Table */}
+      {/* Diptera v2 Parity History Table */}
       <SectionCard noPadding>
         {items.length === 0 ? (
           <div className="p-6">
             <EmptyState
               icon={<Clock className="w-5 h-5" />}
               title="Riwayat tidak ditemukan"
-              description="Coba ubah kata kunci pencarian, tenant, atau rentang waktu WIB."
+              description="Coba ubah kata kunci pencarian, pembuat, tenant, atau rentang waktu WIB."
             />
           </div>
         ) : (
@@ -167,6 +202,7 @@ export function HistoryView({
                   <th className="py-3 px-3 font-semibold whitespace-nowrap">Severity</th>
                   <th className="py-3 px-3 font-semibold whitespace-nowrap">Klasifikasi</th>
                   <th className="py-3 px-3 font-semibold whitespace-nowrap">Status</th>
+                  <th className="py-3 px-3 font-semibold whitespace-nowrap">Analis (Buat / Review)</th>
                   <th className="py-3 px-4 font-semibold text-right whitespace-nowrap">Aksi</th>
                 </tr>
               </thead>
@@ -196,9 +232,7 @@ export function HistoryView({
                       </td>
                       <td className="py-3 px-3 max-w-md">
                         <div className="font-medium text-[var(--text)] line-clamp-1">{h.caseName || 'Incident Case'}</div>
-                        <div className="text-xs text-[var(--muted)] mt-0.5">
-                          Oleh {h.createdByName || '-'} · {h.mode}
-                        </div>
+                        <div className="text-xs font-mono-tabular text-[var(--muted)] mt-0.5 capitalize">{h.mode}</div>
                         {h.matchSnippet && (
                           <div className="mt-1 px-2 py-1 rounded bg-[var(--ws-accent-soft)] border border-[var(--ws-accent-line)] text-xs text-[var(--ws-accent-text)] font-mono-tabular line-clamp-2">
                             {h.matchSnippet}
@@ -214,20 +248,67 @@ export function HistoryView({
                       <td className="py-3 px-3 whitespace-nowrap">
                         <StatusPill status={h.approvalStatus || h.status} />
                       </td>
+                      <td className="py-3 px-3 whitespace-nowrap">
+                        <div className="space-y-0.5 text-xs">
+                          <div className="flex items-center gap-1.5">
+                            <span className="px-1.5 py-0.2 rounded bg-[var(--control)] text-[var(--muted)] font-mono-tabular">Buat</span>
+                            <span className="font-medium text-[var(--text)]">{h.createdByName || '-'}</span>
+                          </div>
+                          {h.reviewedByName ? (
+                            <div className="flex items-center gap-1.5">
+                              <span className="px-1.5 py-0.2 rounded bg-[var(--green-bg)] text-[var(--green)] font-mono-tabular">Review</span>
+                              <span className="font-medium text-[var(--text-2)]">{h.reviewedByName}</span>
+                            </div>
+                          ) : (
+                            <div className="text-[var(--muted)] font-mono-tabular">Belum direview</div>
+                          )}
+                        </div>
+                      </td>
                       <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                         <div className="inline-flex items-center gap-1.5">
                           <button
                             type="button"
                             onClick={() => setDrawerEntry(h)}
-                            className="px-2.5 py-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs text-[var(--text-2)]"
+                            className="h-[30px] px-2.5 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text)]"
                           >
                             Buka
                           </button>
+                          {h.hasRawLog && (
+                            <button
+                              type="button"
+                              disabled={copyingLogId === h.id}
+                              onClick={() => void handleCopyRawLog(h.id)}
+                              title="Salin raw alert log JSON ke clipboard"
+                              className="h-[30px] inline-flex items-center gap-1 px-2.5 rounded-lg border border-[var(--line)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text-2)] disabled:opacity-60"
+                            >
+                              <FileJson className="w-3.5 h-3.5" />
+                              {copyingLogId === h.id ? 'Menyalin...' : 'Salin Log'}
+                            </button>
+                          )}
+                          {onRepeatCase && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                onRepeatCase({
+                                  workspace: h.workspace,
+                                  tenant: h.tenant,
+                                  ticketNumber: h.ticketNumber,
+                                  irisCaseId: h.irisCaseId,
+                                })
+                              }
+                              title={workspace === 'asoc' ? 'Ulangi case ini sebagai Repeating draft' : 'Duplikat metadata case ke antrean'}
+                              className="h-[30px] inline-flex items-center gap-1 px-2.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] hover:opacity-90 text-xs font-semibold text-[var(--ws-accent-text)]"
+                            >
+                              <RotateCcw className="w-3.5 h-3.5" />
+                              {repeatLabel}
+                            </button>
+                          )}
                           <button
                             type="button"
                             onClick={() => onInspectRun(h.id)}
+                            title="Inspeksi Step Eksekusi"
                             aria-label="Inspeksi Step"
-                            className="p-1.5 rounded-lg border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[var(--text-2)]"
+                            className="h-[30px] w-[30px] inline-flex items-center justify-center rounded-lg border border-[var(--line)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[var(--text-2)]"
                           >
                             <Eye className="w-3.5 h-3.5" />
                           </button>
@@ -269,10 +350,17 @@ export function HistoryView({
         {drawerEntry && (
           <div className="space-y-4">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--line)]">
-              <div className="flex flex-wrap items-center gap-2">
-                <SeverityBadge severity={drawerEntry.severity} />
-                <StatusPill status={drawerCls} label={drawerCls} />
-                <StatusPill status={drawerEntry.approvalStatus || drawerEntry.status} />
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <SeverityBadge severity={drawerEntry.severity} />
+                  <StatusPill status={drawerCls} label={drawerCls} />
+                  <StatusPill status={drawerEntry.approvalStatus || drawerEntry.status} />
+                </div>
+                <div className="text-xs font-mono-tabular text-[var(--muted)]">
+                  Pembuat: <strong className="text-[var(--text)]">{drawerEntry.createdByName || '-'}</strong>
+                  {' · '}
+                  Reviewer: <strong className="text-[var(--text)]">{drawerEntry.reviewedByName || 'Belum direview'}</strong>
+                </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {drawerMD && (
@@ -306,6 +394,36 @@ export function HistoryView({
                   <Copy className="w-3.5 h-3.5" />
                   Salin MD
                 </button>
+                {drawerEntry.hasRawLog && (
+                  <button
+                    type="button"
+                    disabled={copyingLogId === drawerEntry.id}
+                    onClick={() => void handleCopyRawLog(drawerEntry.id)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium"
+                  >
+                    <FileJson className="w-3.5 h-3.5" />
+                    {copyingLogId === drawerEntry.id ? 'Menyalin...' : 'Salin Log'}
+                  </button>
+                )}
+                {onRepeatCase && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = drawerEntry;
+                      setDrawerEntry(null);
+                      onRepeatCase({
+                        workspace: target.workspace,
+                        tenant: target.tenant,
+                        ticketNumber: target.ticketNumber,
+                        irisCaseId: target.irisCaseId,
+                      });
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
+                  >
+                    <RotateCcw className="w-3.5 h-3.5" />
+                    {repeatLabel}
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => {

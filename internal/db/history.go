@@ -30,6 +30,7 @@ type HistoryEntry struct {
 	CreatedByName   string         `json:"createdByName,omitempty"`
 	ReviewedByName  string         `json:"reviewedByName,omitempty"`
 	ApprovalStatus  string         `json:"approvalStatus,omitempty"`
+	HasRawLog       bool           `json:"hasRawLog"`
 	MatchSnippet    string         `json:"matchSnippet,omitempty"`
 	Data            map[string]any `json:"data"`
 	CreatedAt       time.Time      `json:"createdAt"`
@@ -165,44 +166,44 @@ func buildHistoryWhere(f HistoryFilter) (string, []any, int) {
 
 	ws := strings.TrimSpace(strings.ToLower(f.Workspace))
 	if ws != "" && ws != "all" {
-		where = append(where, fmt.Sprintf("workspace = $%d", idx))
+		where = append(where, fmt.Sprintf("history_entries.workspace = $%d", idx))
 		args = append(args, NormalizeWorkspace(ws))
 		idx++
 	}
 	if t := strings.TrimSpace(f.Tenant); t != "" && !strings.EqualFold(t, "all") {
-		where = append(where, fmt.Sprintf("LOWER(COALESCE(tenant,'')) = LOWER($%d)", idx))
+		where = append(where, fmt.Sprintf("LOWER(COALESCE(history_entries.tenant,'')) = LOWER($%d)", idx))
 		args = append(args, t)
 		idx++
 	}
 	if m := strings.TrimSpace(strings.ToLower(f.Mode)); m != "" && m != "all" {
-		where = append(where, fmt.Sprintf("LOWER(COALESCE(mode,'')) = $%d", idx))
+		where = append(where, fmt.Sprintf("LOWER(COALESCE(history_entries.mode,'')) = $%d", idx))
 		args = append(args, m)
 		idx++
 	}
 	if c := strings.TrimSpace(f.Creator); c != "" && !strings.EqualFold(c, "all") {
-		where = append(where, fmt.Sprintf("(LOWER(COALESCE(created_by_name,'')) LIKE LOWER($%d) OR LOWER(COALESCE(created_by_user_id,'')) = LOWER($%d))", idx, idx+1))
+		where = append(where, fmt.Sprintf("(LOWER(COALESCE(history_entries.created_by_name,'')) LIKE LOWER($%d) OR LOWER(COALESCE(history_entries.created_by_user_id,'')) = LOWER($%d))", idx, idx+1))
 		args = append(args, "%"+c+"%", c)
 		idx += 2
 	}
 	if fromTS, ok := ParseFlexibleWIBTime(f.From); ok {
-		where = append(where, fmt.Sprintf("created_at >= $%d", idx))
+		where = append(where, fmt.Sprintf("history_entries.created_at >= $%d", idx))
 		args = append(args, fromTS)
 		idx++
 	}
 	if toTS, ok := ParseFlexibleWIBTime(f.To); ok {
-		where = append(where, fmt.Sprintf("created_at <= $%d", idx))
+		where = append(where, fmt.Sprintf("history_entries.created_at <= $%d", idx))
 		args = append(args, toTS)
 		idx++
 	}
 	q := strings.TrimSpace(f.Query)
 	if q != "" {
 		where = append(where, fmt.Sprintf(`(
-			LOWER(COALESCE(case_name,'')) LIKE LOWER($%d) OR
-			LOWER(COALESCE(ticket_number,'')) LIKE LOWER($%d) OR
-			LOWER(COALESCE(iris_case_id,'')) LIKE LOWER($%d) OR
-			LOWER(COALESCE(tenant,'')) LIKE LOWER($%d) OR
-			LOWER(COALESCE(created_by_name,'')) LIKE LOWER($%d) OR
-			COALESCE(data->>'reportMarkdown', data->>'markdown', '') ILIKE $%d
+			LOWER(COALESCE(history_entries.case_name,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(history_entries.ticket_number,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(history_entries.iris_case_id,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(history_entries.tenant,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(history_entries.created_by_name,'')) LIKE LOWER($%d) OR
+			COALESCE(history_entries.data->>'reportMarkdown', history_entries.data->>'markdown', '') ILIKE $%d
 		)`, idx, idx, idx, idx, idx, idx))
 		args = append(args, "%"+q+"%")
 		idx++
@@ -231,13 +232,17 @@ func ListHistoryPaginated(ctx context.Context, pool *pgxpool.Pool, f HistoryFilt
 
 	queryArgs := append(append([]any(nil), baseArgs...), limit, offset)
 	sqlQ := fmt.Sprintf(`
-		SELECT id, workspace, mode, COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
-		       COALESCE(case_name,''), COALESCE(severity,''), COALESCE(status,''),
-		       COALESCE(created_by_user_id,''), COALESCE(created_by_name,''), COALESCE(reviewed_by_name,''),
-		       COALESCE(approval_status,''), data, created_at, updated_at
+		SELECT history_entries.id, history_entries.workspace, history_entries.mode,
+		       COALESCE(history_entries.tenant,''), COALESCE(history_entries.ticket_number,''), COALESCE(history_entries.iris_case_id,''),
+		       COALESCE(history_entries.case_name,''), COALESCE(history_entries.severity,''), COALESCE(history_entries.status,''),
+		       COALESCE(history_entries.created_by_user_id,''), COALESCE(history_entries.created_by_name,''), COALESCE(history_entries.reviewed_by_name,''),
+		       COALESCE(history_entries.approval_status,''),
+		       (COALESCE(LENGTH(pr.raw_alert), 0) > 0 OR COALESCE(LENGTH(history_entries.data->>'rawAlert'), 0) > 0) AS has_raw_log,
+		       history_entries.data, history_entries.created_at, history_entries.updated_at
 		FROM history_entries
+		LEFT JOIN pipeline_runs pr ON pr.id = history_entries.id
 		WHERE %s
-		ORDER BY created_at DESC
+		ORDER BY history_entries.created_at DESC
 		LIMIT $%d OFFSET $%d`, whereSQL, idx, idx+1)
 
 	rows, err := pool.Query(ctx, sqlQ, queryArgs...)
@@ -254,7 +259,7 @@ func ListHistoryPaginated(ctx context.Context, pool *pgxpool.Pool, f HistoryFilt
 		if err := rows.Scan(
 			&h.ID, &h.Workspace, &h.Mode, &h.Tenant, &h.TicketNumber, &h.IRISCaseID,
 			&h.CaseName, &h.Severity, &h.Status, &h.CreatedByUserID, &h.CreatedByName,
-			&h.ReviewedByName, &h.ApprovalStatus, &dataRaw, &h.CreatedAt, &h.UpdatedAt,
+			&h.ReviewedByName, &h.ApprovalStatus, &h.HasRawLog, &dataRaw, &h.CreatedAt, &h.UpdatedAt,
 		); err != nil {
 			return nil, 0, err
 		}
@@ -278,15 +283,20 @@ func GetHistory(ctx context.Context, pool *pgxpool.Pool, id string) (*HistoryEnt
 	var h HistoryEntry
 	var dataRaw []byte
 	const q = `
-		SELECT id, workspace, mode, COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
-		       COALESCE(case_name,''), COALESCE(severity,''), COALESCE(status,''),
-		       COALESCE(created_by_user_id,''), COALESCE(created_by_name,''), COALESCE(reviewed_by_name,''),
-		       COALESCE(approval_status,''), data, created_at, updated_at
-		FROM history_entries WHERE id = $1`
+		SELECT history_entries.id, history_entries.workspace, history_entries.mode,
+		       COALESCE(history_entries.tenant,''), COALESCE(history_entries.ticket_number,''), COALESCE(history_entries.iris_case_id,''),
+		       COALESCE(history_entries.case_name,''), COALESCE(history_entries.severity,''), COALESCE(history_entries.status,''),
+		       COALESCE(history_entries.created_by_user_id,''), COALESCE(history_entries.created_by_name,''), COALESCE(history_entries.reviewed_by_name,''),
+		       COALESCE(history_entries.approval_status,''),
+		       (COALESCE(LENGTH(pr.raw_alert), 0) > 0 OR COALESCE(LENGTH(history_entries.data->>'rawAlert'), 0) > 0) AS has_raw_log,
+		       history_entries.data, history_entries.created_at, history_entries.updated_at
+		FROM history_entries
+		LEFT JOIN pipeline_runs pr ON pr.id = history_entries.id
+		WHERE history_entries.id = $1`
 	err := pool.QueryRow(ctx, q, id).Scan(
 		&h.ID, &h.Workspace, &h.Mode, &h.Tenant, &h.TicketNumber, &h.IRISCaseID,
 		&h.CaseName, &h.Severity, &h.Status, &h.CreatedByUserID, &h.CreatedByName,
-		&h.ReviewedByName, &h.ApprovalStatus, &dataRaw, &h.CreatedAt, &h.UpdatedAt,
+		&h.ReviewedByName, &h.ApprovalStatus, &h.HasRawLog, &dataRaw, &h.CreatedAt, &h.UpdatedAt,
 	)
 	if err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -300,6 +310,24 @@ func GetHistory(ctx context.Context, pool *pgxpool.Pool, id string) (*HistoryEnt
 	}
 	h.Data = NormalizeHistoryData(h.Data)
 	return &h, nil
+}
+
+// GetHistoryRawLog returns the stored raw alert payload for a history entry (from pipeline_runs or data.rawAlert).
+func GetHistoryRawLog(ctx context.Context, pool *pgxpool.Pool, id string) (string, bool, error) {
+	var rawLog string
+	const q = `
+		SELECT COALESCE(NULLIF(pr.raw_alert, ''), NULLIF(h.data->>'rawAlert', ''), '')
+		FROM history_entries h
+		LEFT JOIN pipeline_runs pr ON pr.id = h.id
+		WHERE h.id = $1`
+	err := pool.QueryRow(ctx, q, id).Scan(&rawLog)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	return rawLog, strings.TrimSpace(rawLog) != "", nil
 }
 
 // UpsertHistory saves or updates a history entry.

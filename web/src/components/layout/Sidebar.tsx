@@ -47,6 +47,7 @@ const SYS_ITEMS: NavItem[] = [
 
 interface SidebarProps {
   open: boolean;
+  onCloseMobile?: () => void;
   activeNav: NavKey;
   onSelectNav: (key: NavKey) => void;
   isAdmin: boolean;
@@ -56,13 +57,13 @@ interface SidebarProps {
 
 export function Sidebar({
   open,
+  onCloseMobile,
   activeNav,
   onSelectNav,
   isAdmin,
   queueCount,
   pendingApprovalCount,
 }: SidebarProps) {
-  if (!open) return null;
 
   const getBadge = (key: NavKey): string | undefined => {
     if (key === 'queue') return String(queueCount);
@@ -130,12 +131,30 @@ export function Sidebar({
   };
 
   return (
-    <aside className="w-full lg:w-[228px] shrink-0 border-b lg:border-b-0 lg:border-r border-[var(--line)] bg-[var(--shell)] p-3">
-      <nav aria-label="Navigasi utama" className="space-y-5">
-        {renderGroup('Operasi', OPS_ITEMS)}
-        <div className="border-t border-[var(--line)]" />
-        {renderGroup('Intelijen & Sistem', SYS_ITEMS)}
-      </nav>
-    </aside>
+    <>
+      <div
+        onClick={onCloseMobile}
+        aria-hidden="true"
+        className={`fixed inset-x-0 top-14 bottom-0 z-20 bg-slate-950/35 backdrop-blur-[2px] lg:hidden transition-opacity duration-300 ${
+          open ? 'opacity-100' : 'opacity-0 pointer-events-none'
+        }`}
+      />
+      <aside
+        aria-hidden={!open}
+        className={`fixed top-14 bottom-0 left-0 z-30 lg:static lg:z-auto shrink-0 border-r border-[var(--line)] bg-[var(--shell)] backdrop-blur-2xl overflow-hidden transition-[width,opacity,transform,border-color] duration-300 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+          open
+            ? 'w-[228px] opacity-100 translate-x-0'
+            : 'w-[228px] -translate-x-full opacity-0 pointer-events-none lg:w-0 lg:translate-x-0 lg:border-r-transparent'
+        }`}
+      >
+        <div className="w-[228px] h-full overflow-y-auto p-3">
+          <nav aria-label="Navigasi utama" className="space-y-5">
+            {renderGroup('Operasi', OPS_ITEMS)}
+            <div className="border-t border-[var(--line)]" />
+            {renderGroup('Intelijen & Sistem', SYS_ITEMS)}
+          </nav>
+        </div>
+      </aside>
+    </>
   );
 }

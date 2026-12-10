@@ -79,6 +79,12 @@ func main() {
 		}
 		return os.Getenv("ABUSEIPDB_API_KEY")
 	})
+	enricher.SetVirusTotalKeyResolver(func(c context.Context) string {
+		if k, ok, err := secretStore.Get(c, "virustotal_api_key"); err == nil && ok && strings.TrimSpace(k) != "" {
+			return k
+		}
+		return os.Getenv("VIRUSTOTAL_API_KEY")
+	})
 
 	irisClient := iris.NewClient(cfg.IRISBaseURL, os.Getenv("IRIS_API_KEY"), cfg.SandboxMode)
 	irisClient.SetSandboxResolver(runtimeState.IsSandbox)

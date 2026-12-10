@@ -56,6 +56,7 @@ type BatchParseResult struct {
 	Endpoints        []string      `json:"endpoints"`
 	RuleIDs          []string      `json:"ruleIds"`
 	CVEs             []string      `json:"cves"`
+	FileHashes       []string      `json:"fileHashes,omitempty"`
 	AffectedAgents   []string      `json:"affectedAgents"`
 }
 
@@ -64,6 +65,7 @@ var (
 	combinedHTTPRe = regexp.MustCompile(`"(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+([^"\s]+)\s+HTTP/[^"]+"\s+(\d{3})\s+\d+(?:\s+"[^"]*"\s+"([^"]*)")?`)
 	cveRe          = regexp.MustCompile(`(?i)\bCVE-\d{4}-\d{4,7}\b`)
 	uaHeaderRe     = regexp.MustCompile(`(?i)user-agent[:=]\s*([^\r\n"]+)`)
+	hexHashRe      = regexp.MustCompile(`^[0-9a-fA-F]{32,64}$`)
 )
 
 // ParseHAProxyClient extracts client IP (IPv4 or bracketed IPv6), port, status, method, and endpoint.
@@ -111,6 +113,7 @@ func ParseRawAlerts(raw string) (BatchParseResult, error) {
 	endpointSet := map[string]struct{}{}
 	ruleSet := map[string]struct{}{}
 	cveSet := map[string]struct{}{}
+	hashSet := map[string]struct{}{}
 	agentSet := map[string]struct{}{}
 
 	var res BatchParseResult
@@ -154,6 +157,12 @@ func ParseRawAlerts(raw string) (BatchParseResult, error) {
 			if _, ok := agentSet[p.AgentName]; !ok {
 				agentSet[p.AgentName] = struct{}{}
 				res.AffectedAgents = append(res.AffectedAgents, p.AgentName)
+			}
+		}
+		for _, h := range extractAlertHashes(obj) {
+			if _, ok := hashSet[h]; !ok {
+				hashSet[h] = struct{}{}
+				res.FileHashes = append(res.FileHashes, h)
 			}
 		}
 	}
@@ -435,6 +444,36 @@ func intVal(m map[string]any, key string) int {
 	default:
 		return 0
 	}
+}
+
+func extractAlertHashes(m map[string]any) []string {
+	dataMap := mapVal(m, "data")
+	vtMap := mapVal(dataMap, "virustotal")
+	vtSrcMap := mapVal(vtMap, "source")
+	vtFileMap := mapVal(vtSrcMap, "file")
+	dataFileMap := mapVal(dataMap, "file")
+	syscheckMap := mapVal(m, "syscheck")
+
+	candidates := []string{
+		strVal(vtFileMap, "sha256"),
+		strVal(vtFileMap, "sha1"),
+		strVal(vtFileMap, "md5"),
+		strVal(syscheckMap, "sha256_after"),
+		strVal(syscheckMap, "sha1_after"),
+		strVal(syscheckMap, "md5_after"),
+		strVal(dataFileMap, "sha256"),
+		strVal(dataFileMap, "hash"),
+		strVal(dataMap, "hash"),
+	}
+	var out []string
+	for _, c := range candidates {
+		h := strings.ToLower(strings.TrimSpace(c))
+		n := len(h)
+		if (n == 32 || n == 40 || n == 64) && hexHashRe.MatchString(h) {
+			out = append(out, h)
+		}
+	}
+	return out
 }
 
 func firstNonEmpty(vals ...string) string {

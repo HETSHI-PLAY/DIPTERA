@@ -392,7 +392,7 @@ export function WazuhHitView({
 
       {/* Results: 44px Hero Counter + 2x2 Breakdown Grid (Always Rendered) */}
       <div className="space-y-4">
-        <div className="rounded-xl border border-[var(--ws-accent-line)] bg-[var(--surface)] p-5 shadow-[var(--shadow)] flex flex-wrap items-center justify-between gap-4">
+        <div className="rounded-xl glass-card border-[var(--ws-accent-line)] p-5">
           <div>
             <div className="text-xs font-semibold uppercase tracking-wider text-[var(--muted)]">
               Total Agregasi Alert {result?.groupName ? `(${result.groupName})` : ''}
@@ -404,11 +404,6 @@ export function WazuhHitView({
               {result?.severitySummary ?? 'Belum ada data ditarik — pilih rentang waktu lalu klik Hitung Alert'}
             </div>
           </div>
-          {result?.formattedShort && (
-            <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-3.5 py-2.5 font-mono-tabular text-xs text-[var(--text-2)] max-w-md">
-              {result.formattedShort}
-            </div>
-          )}
         </div>
 
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">

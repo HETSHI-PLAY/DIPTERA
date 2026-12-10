@@ -80,6 +80,7 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Use(auth.RequireAuth(deps.Auth, deps.Config.AuthEnabled))
 
 		pr.Get("/api/auth/me", handleAuthMe(deps))
+		pr.Get("/api/users/directory", handleUserDirectory(deps))
 		pr.Post("/api/auth/password", handleChangePassword(deps))
 		pr.Get("/api/auth/avatar", handleGetAvatar(deps))
 		pr.Put("/api/auth/avatar", handlePutAvatar(deps))
@@ -106,6 +107,7 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Get("/api/history", handleHistoryList(deps))
 		pr.Post("/api/history", handleHistoryUpsert(deps))
 		pr.Get("/api/history/{id}", handleHistoryGet(deps))
+		pr.Get("/api/history/{id}/log", handleHistoryLog(deps))
 		pr.Delete("/api/history/{id}", handleHistoryDelete(deps))
 
 		pr.Get("/api/rejections", handleRejectionsList(deps))

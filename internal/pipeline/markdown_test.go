@@ -72,4 +72,18 @@ Klasifikasi Final: **True Positive**`
 	if len(warnings) < 2 {
 		t.Fatalf("expected guardrail warnings, got %v", warnings)
 	}
+
+	hashTable := BuildIOCTableWithHashes(nil, nil, []string{"44d88612fea8a8f36de82e1278abb02f"}, map[string]enrich.HashIntel{
+		"44d88612fea8a8f36de82e1278abb02f": {
+			Hash:           "44d88612fea8a8f36de82e1278abb02f",
+			HashType:       "MD5",
+			Malicious:      58,
+			TotalEngines:   70,
+			MeaningfulName: "eicar.com",
+			Source:         "virustotal",
+		},
+	})
+	if !strings.Contains(hashTable, "| Hash (MD5) | 44d88612fea8a8f36de82e1278abb02f | - | VT: 58/70 |") {
+		t.Fatalf("expected hash row in IoC table:\n%s", hashTable)
+	}
 }

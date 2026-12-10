@@ -196,7 +196,7 @@ export function DateTimeRangePicker({
       </div>
 
       {open && (
-        <div className="absolute right-0 mt-2 z-50 w-[min(94vw,640px)] rounded-xl border border-[var(--line-strong)] bg-[var(--surface)] shadow-2xl overflow-hidden">
+        <div className="absolute right-0 mt-2 z-50 w-[min(94vw,640px)] rounded-xl border border-[var(--line-strong)] bg-[var(--surface-solid)] backdrop-blur-2xl shadow-2xl overflow-hidden">
           <div className="grid grid-cols-1 md:grid-cols-12">
             {/* Left quick presets panel (Grafana/Datadog style) */}
             <div className="md:col-span-4 border-b md:border-b-0 md:border-r border-[var(--line)] bg-[var(--surface-2)] p-3 flex flex-col gap-1">

@@ -55,6 +55,18 @@ const PERIOD_LABELS: Array<{ key: StatsPeriodKey; label: string }> = [
   { key: 'year', label: 'Tahun Ini' },
 ];
 
+function formatDurationCompact(ms?: number): string {
+  if (!ms || ms <= 0) return '-';
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}d`;
+  const mins = Math.floor(totalSec / 60);
+  const remSec = totalSec % 60;
+  if (mins < 60) return remSec > 0 ? `${mins}m ${remSec}d` : `${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `${hours}j ${remMins}m` : `${hours}j`;
+}
+
 export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
   const [period, setPeriod] = useState<StatsPeriodKey>('week');
   const [wsScope, setWsScope] = useState<'all' | 'asoc' | 'soc'>(workspace);
@@ -80,6 +92,22 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
   }, [data?.users, sortBy]);
 
   const personalStreak = personal?.streak ?? data?.users?.[0]?.streak;
+  const personalRank = useMemo(() => {
+    if (!personal?.user || !sortedLeaderboard.length) return null;
+    const idx = sortedLeaderboard.findIndex((u) => u.userId === personal.user.userId);
+    return idx >= 0 ? { rank: idx + 1, total: sortedLeaderboard.length } : null;
+  }, [personal?.user, sortedLeaderboard]);
+
+  const personalAlerts = personal?.user.alertsSubmitted ?? data?.totals.alertsSubmitted ?? 0;
+  const personalCases = personal?.user.casesCreated ?? data?.totals.casesCreated ?? 0;
+  const personalReviews = personal?.user.reviewsCompleted ?? data?.totals.reviewsCompleted ?? 0;
+  const teamAlerts = Math.max(0, data?.totals.alertsSubmitted ?? personalAlerts);
+  const teamCases = Math.max(0, data?.totals.casesCreated ?? personalCases);
+  const teamReviews = Math.max(0, data?.totals.reviewsCompleted ?? personalReviews);
+  const avgAlertsPerCase = personalCases > 0 ? Math.round(personalAlerts / personalCases) : 0;
+  const shareAlertsPct = teamAlerts > 0 ? Math.min(100, Math.round((personalAlerts / teamAlerts) * 100)) : 0;
+  const shareCasesPct = teamCases > 0 ? Math.min(100, Math.round((personalCases / teamCases) * 100)) : 0;
+  const shareReviewsPct = teamReviews > 0 ? Math.min(100, Math.round((personalReviews / teamReviews) * 100)) : 0;
 
   return (
     <div className="space-y-4">
@@ -118,7 +146,18 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
 
       {/* Balanced 6:6 Top Grid: Personal KPI + Tera-Chan Streak Companion */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-stretch">
-        <SectionCard className="lg:col-span-6 h-full" title="Performa Personal & Tim">
+        <SectionCard
+          className="lg:col-span-6 h-full"
+          title="Performa Personal & Tim"
+          bodyClassName="flex flex-col justify-between gap-4"
+          action={
+            personalRank ? (
+              <span className="px-2.5 py-0.5 rounded-full text-xs font-mono-tabular font-semibold bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)]">
+                Peringkat #{personalRank.rank} dari {personalRank.total}
+              </span>
+            ) : undefined
+          }
+        >
           <div className="space-y-4">
             {personal?.user && (
               <div className="flex items-center justify-between gap-3 pb-3 border-b border-[var(--line)]">
@@ -135,9 +174,12 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
                     </div>
                   </div>
                 </div>
-                <span className="text-xs font-mono-tabular text-[var(--muted)]">
-                  Avg review: {personal.user.avgReviewDurationMs > 0 ? `${Math.round(personal.user.avgReviewDurationMs / 1000)}d` : '-'}
-                </span>
+                <div className="text-right shrink-0">
+                  <div className="text-xs text-[var(--muted)]">Kecepatan Review</div>
+                  <div className="text-sm font-bold font-mono-tabular text-[var(--text)]">
+                    {formatDurationCompact(personal.user.avgReviewDurationMs)}
+                  </div>
+                </div>
               </div>
             )}
 
@@ -147,10 +189,13 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
                 <div className="w-10 h-10 rounded-lg bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] flex items-center justify-center shrink-0">
                   <ShieldAlert className="w-5 h-5" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="text-xs text-[var(--muted)]">Alert Dikirim</div>
                   <div className="text-xl font-bold font-mono-tabular text-[var(--text)]">
-                    {personal?.user.alertsSubmitted ?? data?.totals.alertsSubmitted ?? 0}
+                    {personalAlerts.toLocaleString('id-ID')}
+                  </div>
+                  <div className="text-xs font-mono-tabular text-[var(--muted)]">
+                    {avgAlertsPerCase > 0 ? `~${avgAlertsPerCase} / case` : 'Total periode'}
                   </div>
                 </div>
               </div>
@@ -159,11 +204,12 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
                 <div className="w-10 h-10 rounded-lg bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] flex items-center justify-center shrink-0">
                   <FileText className="w-5 h-5" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="text-xs text-[var(--muted)]">Case Dibuat</div>
                   <div className="text-xl font-bold font-mono-tabular text-[var(--text)]">
-                    {personal?.user.casesCreated ?? data?.totals.casesCreated ?? 0}
+                    {personalCases.toLocaleString('id-ID')}
                   </div>
+                  <div className="text-xs font-mono-tabular text-[var(--muted)]">Laporan selesai</div>
                 </div>
               </div>
 
@@ -171,10 +217,13 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
                 <div className="w-10 h-10 rounded-lg bg-[var(--green-bg)] text-[var(--green)] flex items-center justify-center shrink-0">
                   <CheckCircle2 className="w-5 h-5" />
                 </div>
-                <div>
+                <div className="min-w-0">
                   <div className="text-xs text-[var(--muted)]">Review Selesai</div>
                   <div className="text-xl font-bold font-mono-tabular text-[var(--text)]">
-                    {personal?.user.reviewsCompleted ?? data?.totals.reviewsCompleted ?? 0}
+                    {personalReviews.toLocaleString('id-ID')}
+                  </div>
+                  <div className="text-xs font-mono-tabular text-[var(--muted)]">
+                    Avg {formatDurationCompact(personal?.user.avgReviewDurationMs)}
                   </div>
                 </div>
               </div>
@@ -197,15 +246,67 @@ export function StatsView({ workspace }: { workspace: 'asoc' | 'soc' }) {
                     }`}
                   >
                     <div className="text-xs font-semibold text-[var(--text-2)]">{p.label}</div>
-                    <div className="mt-1 font-mono-tabular text-sm font-bold text-[var(--text)]">
-                      {counts ? `${counts.alertsSubmitted} alert` : `${data?.totals.alertsSubmitted ?? 0} total`}
+                    <div className="mt-1 font-mono-tabular text-xs font-bold text-[var(--text)] whitespace-nowrap">
+                      {counts
+                        ? `${counts.alertsSubmitted.toLocaleString('id-ID')} alert`
+                        : `${teamAlerts.toLocaleString('id-ID')} total`}
                     </div>
-                    <div className="text-xs font-mono-tabular text-[var(--muted)]">
-                      {counts ? `${counts.casesCreated} case` : `${data?.totals.casesCreated ?? 0} case`}
+                    <div className="text-xs font-mono-tabular text-[var(--muted)] whitespace-nowrap">
+                      {counts ? `${counts.casesCreated} case` : `${teamCases} case`}
                     </div>
                   </button>
                 );
               })}
+            </div>
+          </div>
+
+          {/* Symmetrical Personal vs Team Contribution Strip */}
+          <div className="pt-3 border-t border-[var(--line)] space-y-2">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[var(--text-2)]">
+                Kontribusi Personal vs Total Tim ({PERIOD_LABELS.find((x) => x.key === period)?.label})
+              </span>
+              <span className="font-mono-tabular text-[var(--muted)]">Pangsa beban kerja</span>
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-2.5 space-y-1.5">
+                <div className="flex justify-between text-xs font-mono-tabular">
+                  <span className="text-[var(--muted)]">Alert</span>
+                  <span className="font-bold text-[var(--text)]">{shareAlertsPct}%</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-[var(--control)] overflow-hidden">
+                  <div className="h-full rounded-full bg-[var(--ws-accent)] transition-all duration-300" style={{ width: `${shareAlertsPct}%` }} />
+                </div>
+                <div className="text-xs font-mono-tabular text-[var(--muted)]">
+                  {personalAlerts.toLocaleString('id-ID')} / {teamAlerts.toLocaleString('id-ID')}
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-2.5 space-y-1.5">
+                <div className="flex justify-between text-xs font-mono-tabular">
+                  <span className="text-[var(--muted)]">Case</span>
+                  <span className="font-bold text-[var(--text)]">{shareCasesPct}%</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-[var(--control)] overflow-hidden">
+                  <div className="h-full rounded-full bg-[var(--ws-accent)] transition-all duration-300" style={{ width: `${shareCasesPct}%` }} />
+                </div>
+                <div className="text-xs font-mono-tabular text-[var(--muted)]">
+                  {personalCases} / {teamCases} case
+                </div>
+              </div>
+
+              <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] p-2.5 space-y-1.5">
+                <div className="flex justify-between text-xs font-mono-tabular">
+                  <span className="text-[var(--muted)]">Review</span>
+                  <span className="font-bold text-[var(--green)]">{shareReviewsPct}%</span>
+                </div>
+                <div className="h-1.5 rounded-full bg-[var(--control)] overflow-hidden">
+                  <div className="h-full rounded-full bg-[var(--green)] transition-all duration-300" style={{ width: `${shareReviewsPct}%` }} />
+                </div>
+                <div className="text-xs font-mono-tabular text-[var(--muted)]">
+                  {personalReviews} / {teamReviews} review
+                </div>
+              </div>
             </div>
           </div>
         </SectionCard>

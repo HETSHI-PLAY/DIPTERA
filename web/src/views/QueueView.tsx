@@ -204,6 +204,29 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
   }, []);
 
   useEffect(() => {
+    const onExternalDrafts = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ draftId?: string; mode?: 'reporting' | 'repeating' }>).detail;
+      void loadDrafts().then(({ drafts: stored }) => {
+        if (stored.length === 0) return;
+        setDrafts(stored);
+        if (detail?.mode && workspace === 'asoc') {
+          setBatchMode(detail.mode);
+        }
+        if (detail?.draftId) {
+          const nextCollapsed: Record<string, boolean> = {};
+          for (const d of stored) {
+            nextCollapsed[d.id] = d.id !== detail.draftId;
+          }
+          setCollapsedMap(nextCollapsed);
+        }
+        setDraftsLoaded(true);
+      });
+    };
+    window.addEventListener('diptera:drafts-updated', onExternalDrafts);
+    return () => window.removeEventListener('diptera:drafts-updated', onExternalDrafts);
+  }, [workspace]);
+
+  useEffect(() => {
     if (!draftsLoaded) return;
     setDrafts((prev) => recomputeDraftAutoNumbers(prev, countersQ.data, workspace, tenants));
   }, [draftsLoaded, countersQ.data, workspace, tenants]);

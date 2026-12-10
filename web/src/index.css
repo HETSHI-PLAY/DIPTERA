@@ -12,6 +12,33 @@
     font-size: 14.5px;
     line-height: 1.5;
     -webkit-font-smoothing: antialiased;
+    min-height: 100vh;
+    position: relative;
+  }
+
+  body::before {
+    content: '';
+    position: fixed;
+    inset: 0;
+    pointer-events: none;
+    z-index: 0;
+    background-image:
+      radial-gradient(680px 440px at 14% 16%, var(--aurora-1), transparent 70%),
+      radial-gradient(600px 400px at 85% 24%, var(--aurora-2), transparent 72%),
+      radial-gradient(540px 400px at 54% 86%, var(--aurora-3), transparent 70%),
+      linear-gradient(to right, var(--grid-line) 1px, transparent 1px),
+      linear-gradient(to bottom, var(--grid-line) 1px, transparent 1px);
+    background-size: 100% 100%, 100% 100%, 100% 100%, 24px 24px, 24px 24px;
+  }
+
+  #root {
+    position: relative;
+    z-index: 2;
+  }
+
+  select option {
+    background-color: var(--surface-solid);
+    color: var(--text);
   }
 
   h1,
@@ -35,6 +62,36 @@
 
 .tabular-nums {
   font-variant-numeric: tabular-nums;
+}
+
+.glass-card {
+  position: relative;
+  background: var(--surface);
+  backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  -webkit-backdrop-filter: blur(var(--glass-blur)) saturate(var(--glass-sat));
+  border: 1px solid var(--glass-border);
+  box-shadow: var(--glass-specular), var(--shadow);
+}
+
+.glass-card::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(220px 90px at 0% 0%, var(--frost-corner), transparent 72%);
+  opacity: 0.72;
+}
+
+.glass-card::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  left: 10%;
+  right: 10%;
+  height: 1px;
+  pointer-events: none;
+  background: linear-gradient(90deg, transparent, rgba(255, 255, 255, 0.92) 28%, var(--frost-rim-mid) 52%, rgba(255, 255, 255, 0.88) 76%, transparent);
 }
 
 @keyframes burning-pulse {

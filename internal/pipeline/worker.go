@@ -334,17 +334,21 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 		return
 	}
 
-	// Step 2: Enrich IP-Intel & CVEs
+	// Step 2: Enrich IP-Intel, File Hashes & CVEs
 	startEnrich := time.Now()
 	w.updateCurrentStep(ctx, run.ID, "enrich_intel")
 	ipIntelMap := map[string]enrich.IPIntel{}
+	hashIntelMap := map[string]enrich.HashIntel{}
 	var maxAbuseScore int
 	var cveMap map[string]enrich.CVEIntel
 	if isStageEnabled(stageEnabled, "enrich") {
 		ipIntelMap, maxAbuseScore = w.enricher.EnrichIPs(enrichCtx, batch.SourceIPs)
+		if len(batch.FileHashes) > 0 {
+			hashIntelMap = w.enricher.EnrichHashes(enrichCtx, batch.FileHashes)
+		}
 		cveMap = w.enricher.EnrichCVEs(enrichCtx, batch.CVEs)
 		w.recordStep(ctx, run.ID, "enrich_intel", "ok", time.Since(startEnrich).Milliseconds(), "", "", 0,
-			map[string]any{"ipsCount": len(ipIntelMap), "maxAbuseScore": maxAbuseScore, "cvesCount": len(cveMap)}, "", "enriched", "")
+			map[string]any{"ipsCount": len(ipIntelMap), "hashesCount": len(hashIntelMap), "maxAbuseScore": maxAbuseScore, "cvesCount": len(cveMap)}, "", "enriched", "")
 	} else {
 		cveMap = map[string]enrich.CVEIntel{}
 		w.recordStep(ctx, run.ID, "enrich_intel", "skipped", 0, "", "", 0, nil, "", "Dinonaktifkan di Pipeline Studio", "")
@@ -460,7 +464,7 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 	reportRules := RenderTemplate(prompts["report_structure_rules"], map[string]string{
 		"locked_classification": caseCtx.Classification,
 	})
-	iocTable := BuildIOCTable(batch.SourceIPs, ipIntelMap)
+	iocTable := BuildIOCTableWithHashes(batch.SourceIPs, ipIntelMap, batch.FileHashes, hashIntelMap)
 	deterministicDraft := BuildDeterministicReport(renderedHeader, caseCtx, batch, iocTable)
 
 	prompt1 := RenderTemplate(prompts["stage1_red_sage"], map[string]string{

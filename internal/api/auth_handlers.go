@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
@@ -223,6 +224,42 @@ func handleListUsers(deps Dependencies) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"items": users})
+	}
+}
+
+func handleUserDirectory(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) {
+			return
+		}
+		users, err := deps.Auth.ListUsers(r.Context())
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		type dirEntry struct {
+			ID              string     `json:"id"`
+			Username        string     `json:"username"`
+			DisplayName     string     `json:"displayName"`
+			Role            string     `json:"role"`
+			HasAvatar       bool       `json:"hasAvatar"`
+			AvatarUpdatedAt *time.Time `json:"avatarUpdatedAt,omitempty"`
+		}
+		out := make([]dirEntry, 0, len(users))
+		for _, u := range users {
+			if !u.IsActive {
+				continue
+			}
+			out = append(out, dirEntry{
+				ID:              u.ID,
+				Username:        u.Username,
+				DisplayName:     u.DisplayName,
+				Role:            u.Role,
+				HasAvatar:       u.HasAvatar,
+				AvatarUpdatedAt: u.AvatarUpdatedAt,
+			})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "users": out})
 	}
 }
 

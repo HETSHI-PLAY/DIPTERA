@@ -1,6 +1,7 @@
 package approval
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -52,5 +53,35 @@ func TestRecomputeCaseNamePrefix(t *testing.T) {
 	want := "[HIGH] [True Positive] Web scan on srv-1"
 	if got != want {
 		t.Fatalf("RecomputeCaseName = %q, want %q", got, want)
+	}
+}
+
+func TestBuildApprovalQueryPartsFilterAndSafeSort(t *testing.T) {
+	where, orderSQL, args, nextIdx := buildApprovalQueryParts(ApprovalListFilter{
+		Workspace:      "asoc",
+		Status:         "pending",
+		Tenant:         "sgu",
+		Severity:       "High",
+		Classification: "True Positive",
+		Creator:        "usr_1",
+		From:           "2026-12-09T17:00",
+		To:             "2026-12-10T17:00",
+		Query:          "brute force",
+		SortBy:         "severity; DROP TABLE approvals", // SQLi attempt must fall back safely
+		SortDir:        "ASC",
+	})
+	if strings.Contains(orderSQL, "DROP TABLE") {
+		t.Fatalf("unsafe sort expression leaked: %s", orderSQL)
+	}
+	if orderSQL != "created_at ASC" {
+		t.Fatalf("expected fallback safe orderSQL=created_at ASC, got %q", orderSQL)
+	}
+	if !strings.Contains(where, "LIKE '%true%'") || !strings.Contains(where, "created_at >=") || len(args) != 9 || nextIdx != 10 {
+		t.Fatalf("unexpected where/args: %s (len=%d, nextIdx=%d)", where, len(args), nextIdx)
+	}
+
+	_, sevOrder, _, _ := buildApprovalQueryParts(ApprovalListFilter{SortBy: "severity", SortDir: "desc"})
+	if !strings.Contains(sevOrder, "WHEN 'critical' THEN 4") || !strings.Contains(sevOrder, "DESC") {
+		t.Fatalf("unexpected severity orderSQL: %s", sevOrder)
 	}
 }

@@ -457,6 +457,24 @@ func handleHistoryGet(deps Dependencies) http.HandlerFunc {
 	}
 }
 
+func handleHistoryLog(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) {
+			return
+		}
+		rawLog, ok, err := db.GetHistoryRawLog(r.Context(), deps.Pool, chi.URLParam(r, "id"))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if !ok {
+			writeError(w, &auth.APIError{Status: http.StatusNotFound, Message: "Raw log alert tidak tersedia atau sudah dibersihkan"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "rawLog": rawLog})
+	}
+}
+
 func handleHistoryUpsert(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requireDB(deps, w) {

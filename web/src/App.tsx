@@ -8,6 +8,7 @@ import { CommandPalette } from './components/layout/CommandPalette';
 import { RejectionBanner } from './components/layout/RejectionBanner';
 import { Sidebar, type NavKey } from './components/layout/Sidebar';
 import { Topbar, type ThemeMode, type WorkspaceKey } from './components/layout/Topbar';
+import { GlacierSnowCanvas } from './components/ui/GlacierSnowCanvas';
 import { ErrorBoundary, ToastStack, type ToastItem } from './components/ui/Primitives';
 import {
   fetchHealthz,
@@ -18,6 +19,7 @@ import {
   listRejections,
   logout,
 } from './lib/api';
+import { createEmptyDraft, loadDrafts, saveDrafts } from './lib/draftsDb';
 import { useAppRouter } from './lib/router';
 import { useDipteraSSE, type SSEConsoleLogEvent } from './lib/sse';
 
@@ -165,6 +167,31 @@ export function App() {
 
   useDipteraSSE(isAuthenticated, handleConsoleEvent);
 
+  const handleRepeatFromMeta = useCallback(
+    async (meta: { workspace?: string; tenant?: string; ticketNumber?: string; irisCaseId?: string }) => {
+      const targetWs: WorkspaceKey = meta.workspace === 'soc' ? 'soc' : 'asoc';
+      const { drafts: existing } = await loadDrafts();
+      const card = createEmptyDraft(targetWs, meta.tenant ?? '');
+      card.mode = targetWs === 'asoc' ? 'repeating' : 'reporting';
+      card.ticketNumber = (meta.ticketNumber ?? '').trim();
+      card.ticketAuto = !card.ticketNumber;
+      card.autoNumber = !card.ticketNumber;
+      card.irisCaseId = (meta.irisCaseId ?? '').trim();
+      card.caseIdAuto = false;
+      card.forceManualCaseId = Boolean(card.irisCaseId);
+      await saveDrafts([card, ...existing]);
+
+      setWorkspace(targetWs);
+      setActiveNav('queue');
+      window.dispatchEvent(new CustomEvent('diptera:drafts-updated', { detail: { draftId: card.id, mode: card.mode } }));
+      pushToast(
+        'success',
+        `${targetWs === 'asoc' ? 'Draft Repeating' : 'Draft Duplikat'} disiapkan (${card.tenant || targetWs.toUpperCase()}${card.irisCaseId ? ` · IRIS #${card.irisCaseId}` : ''}) — silakan tempel raw log`,
+      );
+    },
+    [pushToast, setActiveNav],
+  );
+
   const handleLogout = async () => {
     await logout();
     qc.clear();
@@ -173,19 +200,25 @@ export function App() {
 
   if (authQ.isLoading) {
     return (
-      <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center text-xs font-mono-tabular text-[var(--muted)]">
-        Memuat sesi Diptera...
-      </div>
+      <>
+        <GlacierSnowCanvas />
+        <div className="min-h-screen bg-transparent flex items-center justify-center text-xs font-mono-tabular text-[var(--muted)]">
+          Memuat sesi Diptera...
+        </div>
+      </>
     );
   }
 
   if (!user) {
     return (
-      <LoginView
-        onSuccess={() => {
-          void qc.invalidateQueries({ queryKey: ['auth-me'] });
-        }}
-      />
+      <>
+        <GlacierSnowCanvas />
+        <LoginView
+          onSuccess={() => {
+            void qc.invalidateQueries({ queryKey: ['auth-me'] });
+          }}
+        />
+      </>
     );
   }
 
@@ -195,7 +228,9 @@ export function App() {
   const pendingApprovalCount = approvalsQ.data?.counts.pending ?? 0;
 
   return (
-    <div className="min-h-screen flex flex-col bg-[var(--bg)] text-[var(--text)]">
+    <>
+      <GlacierSnowCanvas />
+      <div className="min-h-screen flex flex-col bg-transparent text-[var(--text)]">
       <a
         href="#main-content"
         className="sr-only focus:not-sr-only focus:fixed focus:top-2 focus:left-2 focus:z-50 focus:px-3 focus:py-2 focus:rounded-lg focus:bg-[var(--primary-bg)] focus:text-[var(--primary-ink)] focus:text-xs focus:font-semibold"
@@ -222,8 +257,12 @@ export function App() {
       <div className="flex-1 flex flex-col lg:flex-row">
         <Sidebar
           open={sidebarOpen}
+          onCloseMobile={() => setSidebarOpen(false)}
           activeNav={activeNav}
-          onSelectNav={setActiveNav}
+          onSelectNav={(k) => {
+            setActiveNav(k);
+            if (window.innerWidth < 1024) setSidebarOpen(false);
+          }}
           isAdmin={isAdmin}
           queueCount={activeQueueCount}
           pendingApprovalCount={pendingApprovalCount}
@@ -254,17 +293,20 @@ export function App() {
                     workspace={workspace}
                     onInspectRun={setInspectRunId}
                     onInspectIP={setInspectIP}
+                    onRepeatCase={(meta) => void handleRepeatFromMeta(meta)}
                     onToast={pushToast}
                   />
                 )}
                 {activeNav === 'approvals' && (
                   <ApprovalView
                     workspace={workspace}
+                    currentUserId={user.id}
                     initialApprovalId={route.approvalId}
                     onSelectApprovalId={(id) =>
                       navigate('approvals', { approvalId: id ?? undefined, replace: true })
                     }
                     onInspectIP={setInspectIP}
+                    onRepeatCase={(meta) => void handleRepeatFromMeta(meta)}
                     onToast={pushToast}
                   />
                 )}
@@ -332,6 +374,7 @@ export function App() {
       <RunInspectorDrawer runId={inspectRunId} onClose={() => setInspectRunId(null)} onToast={pushToast} />
       <ToastStack toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((x) => x.id !== id))} />
     </div>
+    </>
   );
 }
 

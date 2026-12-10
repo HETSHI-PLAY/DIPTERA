@@ -31,15 +31,16 @@ func RenderTemplate(tpl string, vars map[string]string) string {
 
 // BuildIOCTable formats extracted source IPs into the SOC LAB 5-column table using RAW IPs (zero defang).
 func BuildIOCTable(ips []string, intelMap map[string]enrich.IPIntel) string {
+	return BuildIOCTableWithHashes(ips, intelMap, nil, nil)
+}
+
+// BuildIOCTableWithHashes formats extracted source IPs and optional file hashes into the SOC LAB 5-column IoC table.
+func BuildIOCTableWithHashes(ips []string, intelMap map[string]enrich.IPIntel, hashes []string, hashIntel map[string]enrich.HashIntel) string {
 	var b strings.Builder
 	b.WriteString("| Tipe IoC | Nilai | Negara (ASN) | AbuseIPDB | Keterangan |\n")
 	b.WriteString("| :--- | :--- | :--- | :--- | :--- |\n")
 
-	if len(ips) == 0 {
-		b.WriteString("| - | Tidak ada IP eksternal | - | - | Event internal/sistem |\n")
-		return b.String()
-	}
-
+	rowCount := 0
 	for _, rawIP := range ips {
 		addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
 		if err != nil {
@@ -64,10 +65,49 @@ func BuildIOCTable(ips []string, intelMap map[string]enrich.IPIntel) string {
 			default:
 				if intel.Score > 0 {
 					note = fmt.Sprintf("Malicious Score (%s)", intel.ReputationSource)
+				} else if intel.ReputationSource == "virustotal" {
+					note = "Verified via VirusTotal"
 				}
 			}
 		}
 		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n", ipType, addr.String(), geo, scoreStr, note))
+		rowCount++
+	}
+
+	for _, rawHash := range hashes {
+		h := strings.ToLower(strings.TrimSpace(rawHash))
+		if h == "" {
+			continue
+		}
+		hi, ok := hashIntel[h]
+		hType := "File"
+		rep := "VirusTotal: 0/0"
+		note := "Observed File Hash"
+		if ok {
+			if hi.HashType != "" {
+				hType = hi.HashType
+			}
+			if hi.TotalEngines > 0 {
+				rep = fmt.Sprintf("VT: %d/%d", hi.Malicious, hi.TotalEngines)
+			} else {
+				rep = "VT: -"
+			}
+			if hi.MeaningfulName != "" && hi.Malicious > 0 {
+				note = fmt.Sprintf("VirusTotal: %d malicious (%s)", hi.Malicious, hi.MeaningfulName)
+			} else if hi.Malicious > 0 {
+				note = fmt.Sprintf("VirusTotal: %d malicious detections", hi.Malicious)
+			} else if hi.MeaningfulName != "" {
+				note = fmt.Sprintf("File: %s (%s)", hi.MeaningfulName, hi.Source)
+			} else if hi.Source == "virustotal" {
+				note = "Clean / Undetected (VirusTotal)"
+			}
+		}
+		b.WriteString(fmt.Sprintf("| Hash (%s) | %s | - | %s | %s |\n", hType, h, rep, note))
+		rowCount++
+	}
+
+	if rowCount == 0 {
+		b.WriteString("| - | Tidak ada IP eksternal | - | - | Event internal/sistem |\n")
 	}
 	return b.String()
 }

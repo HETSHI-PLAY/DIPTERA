@@ -237,6 +237,7 @@ export interface HistoryEntry {
   createdByName?: string;
   reviewedByName?: string;
   approvalStatus?: string;
+  hasRawLog?: boolean;
   matchSnippet?: string;
   data: {
     reportMarkdown?: string;
@@ -614,6 +615,16 @@ export const login = (username: string, password: string) =>
     body: JSON.stringify({ username, password }),
   });
 export const logout = () => request<{ ok: boolean }>('/api/auth/logout', { method: 'POST' });
+export interface UserDirectoryItem {
+  id: string;
+  username: string;
+  displayName: string;
+  role: string;
+  hasAvatar: boolean;
+  avatarUpdatedAt?: string;
+}
+
+export const listUserDirectory = () => request<{ ok: boolean; users: UserDirectoryItem[] }>('/api/users/directory');
 export const changePassword = (currentPassword: string, newPassword: string) =>
   request<{ ok: boolean }>('/api/auth/password', {
     method: 'POST',
@@ -725,6 +736,7 @@ export const listHistory = (
   return request<{ items: HistoryEntry[]; total: number; limit: number; offset: number }>(`/api/history?${sp.toString()}`);
 };
 export const getHistory = (id: string) => request<HistoryEntry>(`/api/history/${id}`);
+export const getHistoryRawLog = (id: string) => request<{ ok: boolean; rawLog: string }>(`/api/history/${encodeURIComponent(id)}/log`);
 export const deleteHistory = (id: string) => request<{ ok: boolean }>(`/api/history/${id}`, { method: 'DELETE' });
 export const listRejections = (status = 'open') =>
   request<{ items: RejectionItem[] }>(`/api/rejections?status=${encodeURIComponent(status)}`);
@@ -734,16 +746,43 @@ export const completeRejection = (id: string) =>
 // ---------- Approvals ----------
 
 export const listApprovals = (
-  params: { workspace?: string; status?: string; q?: string; limit?: number; offset?: number } = {},
+  params: {
+    workspace?: string;
+    status?: string;
+    q?: string;
+    tenant?: string;
+    severity?: string;
+    classification?: string;
+    creator?: string;
+    from?: string;
+    to?: string;
+    sortBy?: 'time' | 'case' | 'severity';
+    sortDir?: 'desc' | 'asc';
+    limit?: number;
+    offset?: number;
+  } = {},
 ) => {
   const sp = new URLSearchParams();
   if (params.workspace) sp.set('workspace', params.workspace);
   if (params.status) sp.set('status', params.status);
   if (params.q) sp.set('q', params.q);
+  if (params.tenant && params.tenant !== 'all') sp.set('tenant', params.tenant);
+  if (params.severity && params.severity !== 'all') sp.set('severity', params.severity);
+  if (params.classification && params.classification !== 'all') sp.set('classification', params.classification);
+  if (params.creator && params.creator !== 'all') sp.set('creator', params.creator);
+  if (params.from) sp.set('from', params.from);
+  if (params.to) sp.set('to', params.to);
+  if (params.sortBy) sp.set('sortBy', params.sortBy);
+  if (params.sortDir) sp.set('sortDir', params.sortDir);
   sp.set('limit', String(params.limit ?? 10));
   sp.set('offset', String(params.offset ?? 0));
   return request<ApprovalListResult>(`/api/approvals?${sp.toString()}`);
 };
+export const syncApprovalClassification = (id: string, payload: { classification?: string; severity?: string }) =>
+  request<{ ok: boolean; approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}/classification`, {
+    method: 'POST',
+    body: JSON.stringify(payload),
+  });
 export const getApproval = (id: string) =>
   request<{ ok: boolean; approval: ApprovalItem }>(`/api/approvals/${encodeURIComponent(id)}`);
 export const updateApprovalInline = (

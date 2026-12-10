@@ -181,6 +181,23 @@ func (s *Service) Wait() {
 	}
 }
 
+// ApprovalListFilter controls filtering, sorting, and pagination on approvals.
+type ApprovalListFilter struct {
+	Workspace      string
+	Status         string
+	Query          string
+	Tenant         string
+	Severity       string
+	Classification string
+	Creator        string
+	From           string
+	To             string
+	SortBy         string // "time" | "case" | "severity"
+	SortDir        string // "desc" | "asc"
+	Limit          int
+	Offset         int
+}
+
 // List queries approvals filtered by workspace, status, and search query, plus status counts.
 func (s *Service) List(ctx context.Context, workspace, status, qStr string, limit int) (ApprovalListResult, error) {
 	return s.ListPaginated(ctx, workspace, status, qStr, limit, 0)
@@ -188,39 +205,114 @@ func (s *Service) List(ctx context.Context, workspace, status, qStr string, limi
 
 // ListPaginated queries approvals with server-side limit/offset pagination, filtered total count, and workspace status counts.
 func (s *Service) ListPaginated(ctx context.Context, workspace, status, qStr string, limit, offset int) (ApprovalListResult, error) {
-	if limit <= 0 || limit > 200 {
-		limit = 10
-	}
-	if offset < 0 {
-		offset = 0
-	}
-	res := ApprovalListResult{Items: []ApprovalItem{}, Limit: limit, Offset: offset}
+	return s.ListFiltered(ctx, ApprovalListFilter{
+		Workspace: workspace,
+		Status:    status,
+		Query:     qStr,
+		Limit:     limit,
+		Offset:    offset,
+	})
+}
 
+func buildApprovalQueryParts(f ApprovalListFilter) (string, string, []any, int) {
 	where := []string{"1=1"}
 	args := []any{}
 	idx := 1
 
-	ws := strings.ToLower(strings.TrimSpace(workspace))
+	ws := strings.ToLower(strings.TrimSpace(f.Workspace))
 	if ws != "" && ws != "all" {
 		where = append(where, fmt.Sprintf("workspace = $%d", idx))
 		args = append(args, db.NormalizeWorkspace(ws))
 		idx++
 	}
-	st := strings.ToLower(strings.TrimSpace(status))
+	st := strings.ToLower(strings.TrimSpace(f.Status))
 	if st == "expired" {
 		where = append(where, "status IN ('expired', 'expired_preserved')")
+	} else if st == "rejected" {
+		where = append(where, "status IN ('rejected', 'denied')")
 	} else if st != "" && st != "all" {
 		where = append(where, fmt.Sprintf("status = $%d", idx))
 		args = append(args, st)
 		idx++
 	}
-	if q := strings.TrimSpace(qStr); q != "" {
-		where = append(where, fmt.Sprintf("(LOWER(COALESCE(case_name,'')) LIKE LOWER($%d) OR LOWER(COALESCE(iris_case_id,'')) LIKE LOWER($%d) OR LOWER(COALESCE(tenant,'')) LIKE LOWER($%d))", idx, idx, idx))
+	if t := strings.TrimSpace(f.Tenant); t != "" && !strings.EqualFold(t, "all") {
+		where = append(where, fmt.Sprintf("LOWER(COALESCE(tenant,'')) = LOWER($%d)", idx))
+		args = append(args, t)
+		idx++
+	}
+	if sev := strings.TrimSpace(f.Severity); sev != "" && !strings.EqualFold(sev, "all") {
+		where = append(where, fmt.Sprintf("LOWER(COALESCE(severity,'')) = LOWER($%d)", idx))
+		args = append(args, sev)
+		idx++
+	}
+	if cls := strings.ToLower(strings.TrimSpace(f.Classification)); cls != "" && cls != "all" {
+		clsExpr := "LOWER(COALESCE(data->>'classification', data->>'lockedClassification', ''))"
+		if cls == "tp" || strings.Contains(cls, "true") {
+			where = append(where, clsExpr+" LIKE '%true%'")
+		} else if cls == "fp" || strings.Contains(cls, "false") {
+			where = append(where, clsExpr+" LIKE '%false%'")
+		}
+	}
+	if cr := strings.TrimSpace(f.Creator); cr != "" && !strings.EqualFold(cr, "all") {
+		if strings.EqualFold(cr, "unknown") {
+			where = append(where, "(COALESCE(created_by_name,'') = '' AND COALESCE(created_by_user_id,'') = '')")
+		} else {
+			where = append(where, fmt.Sprintf("(LOWER(COALESCE(created_by_user_id,'')) = LOWER($%d) OR LOWER(COALESCE(created_by_name,'')) LIKE LOWER($%d))", idx, idx+1))
+			args = append(args, cr, "%"+cr+"%")
+			idx += 2
+		}
+	}
+	if fromTS, ok := db.ParseFlexibleWIBTime(f.From); ok {
+		where = append(where, fmt.Sprintf("created_at >= $%d", idx))
+		args = append(args, fromTS)
+		idx++
+	}
+	if toTS, ok := db.ParseFlexibleWIBTime(f.To); ok {
+		where = append(where, fmt.Sprintf("created_at <= $%d", idx))
+		args = append(args, toTS)
+		idx++
+	}
+	if q := strings.TrimSpace(f.Query); q != "" {
+		where = append(where, fmt.Sprintf(`(
+			LOWER(COALESCE(case_name,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(iris_case_id,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(tenant,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(created_by_name,'')) LIKE LOWER($%d) OR
+			LOWER(COALESCE(data->>'ticketNumber','')) LIKE LOWER($%d)
+		)`, idx, idx, idx, idx, idx))
 		args = append(args, "%"+q+"%")
 		idx++
 	}
 
-	whereSQL := strings.Join(where, " AND ")
+	dir := "DESC"
+	if strings.EqualFold(strings.TrimSpace(f.SortDir), "asc") {
+		dir = "ASC"
+	}
+	var orderSQL string
+	switch strings.ToLower(strings.TrimSpace(f.SortBy)) {
+	case "case", "iris":
+		orderSQL = fmt.Sprintf("NULLIF(regexp_replace(COALESCE(iris_case_id,''), '[^0-9]', '', 'g'), '')::bigint %s NULLS LAST, created_at %s", dir, dir)
+	case "severity":
+		orderSQL = fmt.Sprintf("CASE LOWER(COALESCE(severity,'')) WHEN 'critical' THEN 4 WHEN 'high' THEN 3 WHEN 'medium' THEN 2 WHEN 'low' THEN 1 ELSE 0 END %s, created_at DESC", dir)
+	default:
+		orderSQL = fmt.Sprintf("created_at %s", dir)
+	}
+	return strings.Join(where, " AND "), orderSQL, args, idx
+}
+
+// ListFiltered queries approvals with full v2-parity filtering, safe allowlisted sorting, and pagination.
+func (s *Service) ListFiltered(ctx context.Context, f ApprovalListFilter) (ApprovalListResult, error) {
+	limit := f.Limit
+	if limit <= 0 || limit > 200 {
+		limit = 10
+	}
+	offset := f.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	res := ApprovalListResult{Items: []ApprovalItem{}, Limit: limit, Offset: offset}
+
+	whereSQL, orderSQL, args, idx := buildApprovalQueryParts(f)
 	countQ := fmt.Sprintf(`SELECT COUNT(*) FROM approvals WHERE %s`, whereSQL)
 	if err := s.pool.QueryRow(ctx, countQ, args...).Scan(&res.Total); err != nil {
 		return res, err
@@ -234,8 +326,8 @@ func (s *Service) ListPaginated(ctx context.Context, workspace, status, qStr str
 		       COALESCE(reason,''), deadline_at, expired_at, revision_count, data, created_at, updated_at
 		FROM approvals
 		WHERE %s
-		ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC
-		LIMIT $%d OFFSET $%d`, whereSQL, idx, idx+1)
+		ORDER BY %s
+		LIMIT $%d OFFSET $%d`, whereSQL, orderSQL, idx, idx+1)
 
 	rows, err := s.pool.Query(ctx, sqlQ, queryArgs...)
 	if err != nil {
@@ -254,6 +346,7 @@ func (s *Service) ListPaginated(ctx context.Context, workspace, status, qStr str
 		return res, err
 	}
 
+	ws := strings.ToLower(strings.TrimSpace(f.Workspace))
 	countWhere := ""
 	countArgs := []any{}
 	if ws != "" && ws != "all" {

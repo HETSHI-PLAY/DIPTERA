@@ -1,54 +1,82 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertTriangle,
+  ArrowDownWideNarrow,
+  ArrowUpNarrowWide,
   CheckCircle2,
   Clock,
+  Copy,
   Download,
   Edit3,
   FileText,
+  Filter,
   Maximize2,
   Minimize2,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Sparkles,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   checkApprovalDeadlines,
   decideApproval,
   deleteApproval,
   getApproval,
+  getStudioOverview,
   listApprovals,
+  listUserDirectory,
   purgeApprovals,
   reportDocxUrl,
   reportPdfUrl,
   retryDeliveryChannel,
+  syncApprovalClassification,
   updateApprovalInline,
 } from '../lib/api';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
 import { formatIrisID } from '../lib/numbering';
+import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
 import { PurgeConfirmModal } from '../components/ui/PurgeConfirmModal';
 import { ReportPreviewModal } from '../components/ui/ReportPreviewModal';
 import { EmptyState, PaginationBar, SectionCard, SeverityBadge, StatusPill } from '../components/ui/Primitives';
 
+type SortByKey = 'time' | 'case' | 'severity';
+type SortDirKey = 'desc' | 'asc';
+
 export function ApprovalView({
   workspace,
+  currentUserId,
   initialApprovalId,
   onSelectApprovalId,
   onInspectIP,
+  onRepeatCase,
   onToast,
 }: {
   workspace: 'asoc' | 'soc';
+  currentUserId?: string;
   initialApprovalId?: string;
   onSelectApprovalId?: (id: string | null) => void;
   onInspectIP: (ip: string) => void;
+  onRepeatCase?: (meta: { workspace: string; tenant?: string; ticketNumber?: string; irisCaseId?: string }) => void;
   onToast: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const qc = useQueryClient();
   const [statusFilter, setStatusFilter] = useState<'pending' | 'all' | 'approved' | 'rejected' | 'expired'>('pending');
   const [searchQ, setSearchQ] = useState('');
+  const [tenantFilter, setTenantFilter] = useState('all');
+  const [severityFilter, setSeverityFilter] = useState('all');
+  const [classificationFilter, setClassificationFilter] = useState('all');
+  const [creatorFilter, setCreatorFilter] = useState('all');
+  const [range, setRange] = useState<{ from: string; to: string }>({ from: '', to: '' });
+  const [sortBy, setSortBy] = useState<SortByKey>('time');
+  const [sortDir, setSortDir] = useState<SortDirKey>('desc');
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterPopRef = useRef<HTMLDivElement>(null);
+
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(10);
   const [selectedId, setSelectedId] = useState<string | null>(initialApprovalId ?? null);
@@ -64,6 +92,26 @@ export function ApprovalView({
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [purgeOpen, setPurgeOpen] = useState(false);
 
+  const studioQ = useQuery({ queryKey: ['studio-overview'], queryFn: getStudioOverview });
+  const usersQ = useQuery({ queryKey: ['users-directory'], queryFn: listUserDirectory });
+  const tenants = useMemo(() => {
+    const wp = studioQ.data?.workspaceProfiles.find((w) => w.workspace === workspace);
+    if (wp) return wp.tenants ?? [];
+    if (workspace === 'soc') return [];
+    return [
+      { key: 'petra', label: 'Petra' },
+      { key: 'sgu', label: 'SGU' },
+      { key: 'praditauniversity', label: 'Pradita' },
+      { key: 'ikmicirebon', label: 'IKMI' },
+      { key: 'wicida', label: 'Wicida' },
+      { key: 'instikibali', label: 'InstikiBali' },
+    ];
+  }, [studioQ.data, workspace]);
+
+  useEffect(() => {
+    setTenantFilter('all');
+  }, [workspace]);
+
   useEffect(() => {
     if (initialApprovalId) {
       setSelectedId(initialApprovalId);
@@ -72,20 +120,97 @@ export function ApprovalView({
 
   useEffect(() => {
     setPage(1);
-  }, [workspace, statusFilter, searchQ, pageSize]);
+  }, [
+    workspace,
+    statusFilter,
+    searchQ,
+    tenantFilter,
+    severityFilter,
+    classificationFilter,
+    creatorFilter,
+    range.from,
+    range.to,
+    sortBy,
+    sortDir,
+    pageSize,
+  ]);
+
+  useEffect(() => {
+    if (!filterOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (filterPopRef.current && !filterPopRef.current.contains(e.target as Node)) {
+        setFilterOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFilterOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [filterOpen]);
 
   const listQ = useQuery({
-    queryKey: ['approvals', workspace, statusFilter, searchQ, page, pageSize],
+    queryKey: [
+      'approvals',
+      workspace,
+      statusFilter,
+      searchQ,
+      tenantFilter,
+      severityFilter,
+      classificationFilter,
+      creatorFilter,
+      range.from,
+      range.to,
+      sortBy,
+      sortDir,
+      page,
+      pageSize,
+    ],
     queryFn: () =>
       listApprovals({
         workspace,
         status: statusFilter,
         q: searchQ,
+        tenant: tenantFilter,
+        severity: severityFilter,
+        classification: classificationFilter,
+        creator: creatorFilter,
+        from: range.from,
+        to: range.to,
+        sortBy,
+        sortDir,
         limit: pageSize,
         offset: (page - 1) * pageSize,
       }),
     refetchInterval: 10000,
   });
+
+  const activeFilterCount =
+    (tenantFilter !== 'all' ? 1 : 0) +
+    (severityFilter !== 'all' ? 1 : 0) +
+    (classificationFilter !== 'all' ? 1 : 0) +
+    (creatorFilter !== 'all' ? 1 : 0) +
+    (range.from || range.to ? 1 : 0);
+
+  const resetAllFilters = () => {
+    setTenantFilter('all');
+    setSeverityFilter('all');
+    setClassificationFilter('all');
+    setCreatorFilter('all');
+    setRange({ from: '', to: '' });
+    setSortBy('time');
+    setSortDir('desc');
+  };
+
+  const quickSortLabel = useMemo(() => {
+    if (sortBy === 'case') return sortDir === 'asc' ? 'IRIS: Kecil -> Besar' : 'IRIS: Besar -> Kecil';
+    if (sortBy === 'severity') return sortDir === 'desc' ? 'Severity: Tertinggi' : 'Severity: Terendah';
+    return sortDir === 'desc' ? 'Waktu: Terbaru -> Terlama' : 'Waktu: Terlama -> Terbaru';
+  }, [sortBy, sortDir]);
 
   const items = listQ.data?.items ?? [];
   const total = listQ.data?.total ?? items.length;
@@ -132,6 +257,16 @@ export function ApprovalView({
       onToast('success', 'Perubahan Markdown & klasifikasi tersinkron ke DFIR-IRIS');
     },
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal update inline'),
+  });
+
+  const quickClsMut = useMutation({
+    mutationFn: ({ id, classification }: { id: string; classification: string }) =>
+      syncApprovalClassification(id, { classification }),
+    onSuccess: (_res, vars) => {
+      void qc.invalidateQueries({ queryKey: ['approvals'] });
+      onToast('success', `Klasifikasi diubah ke ${vars.classification} & disinkronkan ke DFIR-IRIS`);
+    },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal sinkron klasifikasi'),
   });
 
   const decideMut = useMutation({
@@ -226,6 +361,8 @@ export function ApprovalView({
     if (!detail) return null;
     const isActionable = detail.status === 'pending' || detail.status === 'expired' || detail.status === 'expired_preserved';
     const isExpiredStatus = detail.status === 'expired' || detail.status === 'expired_preserved';
+    const isOwnCase = Boolean(currentUserId && detail.createdByUserId && detail.createdByUserId === currentUserId);
+    const curClassification = String(detail.data?.classification || detail.data?.lockedClassification || 'True Positive');
     const pdfPreviewLink = reportPdfUrl('approval', detail.id, false);
     const docxDownloadLink = reportDocxUrl('approval', detail.id);
 
@@ -240,13 +377,40 @@ export function ApprovalView({
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div className="min-w-0">
               <h2 className="text-base font-bold text-[var(--text)] font-display">{detail.caseName}</h2>
-              <div className="text-xs font-mono-tabular text-[var(--muted)] mt-0.5">
-                {detail.tenant} · IRIS {formatIrisID(detail.irisCaseId)} · Analis: {detail.createdByName || '-'}
-                {detail.deadlineAt && ` · Deadline: ${new Date(detail.deadlineAt).toLocaleString('id-ID')}`}
+              <div className="text-xs font-mono-tabular text-[var(--muted)] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                <span>{detail.tenant || '-'}</span>
+                <span>· IRIS {formatIrisID(detail.irisCaseId)}</span>
+                <span>
+                  · Pembuat: <strong className="text-[var(--text)]">{detail.createdByName || 'Otomatis'}</strong>
+                </span>
+                {detail.decidedBy && (
+                  <span>
+                    · Reviewer: <strong className="text-[var(--text)]">{detail.decidedBy}</strong>
+                  </span>
+                )}
+                {detail.deadlineAt && <span>· Deadline: {new Date(detail.deadlineAt).toLocaleString('id-ID')}</span>}
               </div>
             </div>
 
             <div className="flex flex-wrap items-center gap-1.5">
+              {isActionable && !editing && (
+                <select
+                  value={curClassification.toLowerCase().includes('false') ? 'False Positive' : 'True Positive'}
+                  disabled={quickClsMut.isPending}
+                  onChange={(e) => quickClsMut.mutate({ id: detail.id, classification: e.target.value })}
+                  title="Ubah cepat TP/FP & sinkron ke DFIR-IRIS"
+                  aria-label="Ubah cepat klasifikasi"
+                  className={`h-[34px] px-2.5 rounded-lg border text-xs font-semibold transition-colors ${
+                    curClassification.toLowerCase().includes('false')
+                      ? 'border-[var(--amber-line)] bg-[var(--amber-bg)] text-[var(--amber)]'
+                      : 'border-[var(--green-line)] bg-[var(--green-bg)] text-[var(--green)]'
+                  }`}
+                >
+                  <option value="True Positive">True Positive</option>
+                  <option value="False Positive">False Positive</option>
+                </select>
+              )}
+
               <button
                 type="button"
                 onClick={() => setPdfPreviewOpen(true)}
@@ -269,6 +433,18 @@ export function ApprovalView({
 
               <button
                 type="button"
+                onClick={() => {
+                  void navigator.clipboard.writeText(mdText);
+                  onToast('success', 'Markdown laporan disalin');
+                }}
+                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                Salin MD
+              </button>
+
+              <button
+                type="button"
                 onClick={() => setEnlarged((v) => !v)}
                 className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
               >
@@ -287,6 +463,24 @@ export function ApprovalView({
                 </button>
               )}
 
+              {(detail.status === 'rejected' || detail.status === 'denied') && onRepeatCase && detail.workspace === 'asoc' && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onRepeatCase({
+                      workspace: detail.workspace,
+                      tenant: detail.tenant,
+                      ticketNumber: String(detail.data?.ticketNumber || ''),
+                      irisCaseId: detail.irisCaseId,
+                    })
+                  }
+                  className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] text-xs font-semibold"
+                >
+                  <RotateCcw className="w-3.5 h-3.5" />
+                  Ulangi
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setDeleteTargetId(detail.id)}
@@ -298,6 +492,23 @@ export function ApprovalView({
               </button>
             </div>
           </div>
+
+          {isActionable && isOwnCase && (
+            <div className="px-3 py-2 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-xs text-[var(--amber)] flex items-center gap-2">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>Case ini dibuat oleh Anda sendiri — sebaiknya di-review dan disetujui oleh analis lain.</span>
+            </div>
+          )}
+
+          {!isActionable && (detail.decidedBy || detail.reason) && (
+            <div className="px-3 py-2 rounded-lg border border-[var(--line)] bg-[var(--surface)] text-xs text-[var(--text-2)] flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Keputusan oleh <strong>{detail.decidedBy || '-'}</strong>
+                {detail.decidedAt && ` pada ${new Date(detail.decidedAt).toLocaleString('id-ID')} WIB`}
+              </span>
+              {detail.reason && <span className="font-mono-tabular text-[var(--muted)]">Catatan: {detail.reason}</span>}
+            </div>
+          )}
 
           <ReportPreviewModal
             open={pdfPreviewOpen}
@@ -469,11 +680,188 @@ export function ApprovalView({
               type="search"
               value={searchQ}
               onChange={(e) => setSearchQ(e.target.value)}
-              placeholder="Cari case atau IRIS..."
+              placeholder="Cari case, IRIS, tenant, pembuat..."
               aria-label="Cari case atau IRIS"
-              className="h-[36px] pl-8 pr-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs w-48"
+              className="h-[36px] pl-8 pr-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] text-xs w-56"
             />
           </search>
+
+          <button
+            type="button"
+            onClick={() => setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))}
+            title="Klik untuk membalik arah urutan ASC <-> DESC"
+            className="h-[36px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium"
+          >
+            {sortDir === 'desc' ? <ArrowDownWideNarrow className="w-3.5 h-3.5" /> : <ArrowUpNarrowWide className="w-3.5 h-3.5" />}
+            <span>{quickSortLabel}</span>
+          </button>
+
+          <div ref={filterPopRef} className="relative">
+            <button
+              type="button"
+              onClick={() => setFilterOpen((v) => !v)}
+              aria-expanded={filterOpen}
+              className={`h-[36px] inline-flex items-center gap-1.5 px-3 rounded-lg border text-xs font-semibold transition-colors ${
+                filterOpen || activeFilterCount > 0
+                  ? 'border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)]'
+                  : 'border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[var(--text)]'
+              }`}
+            >
+              <Filter className="w-3.5 h-3.5" />
+              <span>Filter &amp; Urutkan</span>
+              {activeFilterCount > 0 && (
+                <span className="px-1.5 py-0.2 rounded-full bg-[var(--primary-bg)] text-[var(--primary-ink)] font-mono-tabular text-xs">
+                  {activeFilterCount}
+                </span>
+              )}
+            </button>
+
+            {filterOpen && (
+              <div className="absolute right-0 mt-2 z-50 w-[min(94vw,430px)] rounded-xl border border-[var(--line-strong)] bg-[var(--surface-solid)] backdrop-blur-2xl shadow-2xl p-4 space-y-3.5 text-xs">
+                <div className="flex items-center justify-between border-b border-[var(--line)] pb-2">
+                  <span className="font-bold text-[var(--text)]">Filter &amp; Pengurutan Approval</span>
+                  <button
+                    type="button"
+                    onClick={() => setFilterOpen(false)}
+                    aria-label="Tutup popover filter"
+                    className="p-1 rounded hover:bg-[var(--surface-hover)] text-[var(--muted)]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+
+                <div className="space-y-1.5">
+                  <div className="font-semibold text-[var(--text-2)]">Urutkan Berdasarkan</div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(
+                      [
+                        ['time', 'Waktu'],
+                        ['case', 'IRIS ID'],
+                        ['severity', 'Severity'],
+                      ] as const
+                    ).map(([k, lbl]) => (
+                      <button
+                        key={k}
+                        type="button"
+                        onClick={() => setSortBy(k)}
+                        className={`px-2.5 py-1.5 rounded-lg border font-medium ${
+                          sortBy === k
+                            ? 'border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] font-semibold'
+                            : 'border-[var(--line)] bg-[var(--surface-2)] text-[var(--text-2)]'
+                        }`}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'))}
+                      className="ml-auto px-2.5 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular font-semibold"
+                    >
+                      {sortDir === 'desc' ? 'DESC' : 'ASC'}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2.5">
+                  {tenants.length > 0 && (
+                    <label className="space-y-1">
+                      <span className="block font-semibold text-[var(--text-2)]">Tenant</span>
+                      <select
+                        value={tenantFilter}
+                        onChange={(e) => setTenantFilter(e.target.value)}
+                        className="w-full h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)]"
+                      >
+                        <option value="all">Semua Tenant</option>
+                        {tenants.map((t) => (
+                          <option key={t.key} value={t.key}>
+                            {t.label}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                  )}
+
+                  <label className="space-y-1">
+                    <span className="block font-semibold text-[var(--text-2)]">Severity</span>
+                    <select
+                      value={severityFilter}
+                      onChange={(e) => setSeverityFilter(e.target.value)}
+                      className="w-full h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)]"
+                    >
+                      <option value="all">Semua Severity</option>
+                      <option value="Critical">Critical</option>
+                      <option value="High">High</option>
+                      <option value="Medium">Medium</option>
+                      <option value="Low">Low</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="block font-semibold text-[var(--text-2)]">Klasifikasi</span>
+                    <select
+                      value={classificationFilter}
+                      onChange={(e) => setClassificationFilter(e.target.value)}
+                      className="w-full h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)]"
+                    >
+                      <option value="all">Semua Klasifikasi</option>
+                      <option value="True Positive">True Positive</option>
+                      <option value="False Positive">False Positive</option>
+                    </select>
+                  </label>
+
+                  <label className="space-y-1">
+                    <span className="block font-semibold text-[var(--text-2)]">Pembuat</span>
+                    <select
+                      value={creatorFilter}
+                      onChange={(e) => setCreatorFilter(e.target.value)}
+                      className="w-full h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)]"
+                    >
+                      <option value="all">Semua Pembuat</option>
+                      {(usersQ.data?.users ?? []).map((u) => (
+                        <option key={u.id} value={u.displayName || u.username}>
+                          {u.displayName || u.username}
+                        </option>
+                      ))}
+                      <option value="unknown">n8n / Otomatis</option>
+                    </select>
+                  </label>
+                </div>
+
+                <div className="space-y-1">
+                  <span className="block font-semibold text-[var(--text-2)]">Rentang Waktu (WIB)</span>
+                  <DateTimeRangePicker from={range.from} to={range.to} onChange={setRange} />
+                </div>
+
+                <div className="flex items-center justify-between pt-2 border-t border-[var(--line)]">
+                  <button
+                    type="button"
+                    onClick={resetAllFilters}
+                    className="px-3 py-1.5 rounded-lg border border-[var(--line)] hover:bg-[var(--surface-hover)] text-[var(--muted)] font-medium"
+                  >
+                    Reset Filter
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setFilterOpen(false)}
+                    className="px-3.5 py-1.5 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] font-semibold"
+                  >
+                    Terapkan
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => void listQ.refetch()}
+            title="Segarkan daftar approval"
+            aria-label="Segarkan"
+            className="h-[36px] w-[36px] inline-flex items-center justify-center rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)]"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 ${listQ.isFetching ? 'animate-spin' : ''}`} />
+          </button>
 
           <button
             type="button"
@@ -498,30 +886,95 @@ export function ApprovalView({
       </div>
 
       {/* Status Filter Tabs */}
-      <div className="flex flex-wrap items-center gap-2">
-        {(
-          [
-            ['pending', `Pending (${counts.pending})`],
-            ['approved', `Disetujui (${counts.approved})`],
-            ['rejected', `Ditolak (${counts.rejected})`],
-            ['expired', `Kedaluwarsa (${counts.expired})`],
-            ['all', 'Semua'],
-          ] as const
-        ).map(([k, lbl]) => (
-          <button
-            key={k}
-            type="button"
-            onClick={() => setStatusFilter(k)}
-            className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
-              statusFilter === k
-                ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border-[var(--ws-accent-line)]'
-                : 'bg-[var(--surface)] text-[var(--text-2)] border-[var(--line)] hover:bg-[var(--surface-hover)]'
-            }`}
-          >
-            {lbl}
-          </button>
-        ))}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {(
+            [
+              ['pending', `Pending (${counts.pending})`],
+              ['approved', `Disetujui (${counts.approved})`],
+              ['rejected', `Ditolak (${counts.rejected})`],
+              ['expired', `Kedaluwarsa (${counts.expired})`],
+              ['all', 'Semua'],
+            ] as const
+          ).map(([k, lbl]) => (
+            <button
+              key={k}
+              type="button"
+              onClick={() => setStatusFilter(k)}
+              className={`px-3 py-1.5 rounded-lg text-xs font-semibold border transition-colors ${
+                statusFilter === k
+                  ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border-[var(--ws-accent-line)]'
+                  : 'bg-[var(--surface)] text-[var(--text-2)] border-[var(--line)] hover:bg-[var(--surface-hover)]'
+              }`}
+            >
+              {lbl}
+            </button>
+          ))}
+        </div>
       </div>
+
+      {/* Active Filter Summary Pills */}
+      {activeFilterCount > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 text-xs">
+          {tenantFilter !== 'all' && (
+            <button
+              type="button"
+              onClick={() => setTenantFilter('all')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)] font-medium"
+            >
+              <span>Tenant: {tenantFilter}</span>
+              <X className="w-3 h-3" />
+            </button>
+          )}
+          {severityFilter !== 'all' && (
+            <button
+              type="button"
+              onClick={() => setSeverityFilter('all')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)] font-medium"
+            >
+              <span>Severity: {severityFilter}</span>
+              <X className="w-3 h-3" />
+            </button>
+          )}
+          {classificationFilter !== 'all' && (
+            <button
+              type="button"
+              onClick={() => setClassificationFilter('all')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)] font-medium"
+            >
+              <span>{classificationFilter}</span>
+              <X className="w-3 h-3" />
+            </button>
+          )}
+          {creatorFilter !== 'all' && (
+            <button
+              type="button"
+              onClick={() => setCreatorFilter('all')}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)] font-medium"
+            >
+              <span>Pembuat: {creatorFilter === 'unknown' ? 'Otomatis' : creatorFilter}</span>
+              <X className="w-3 h-3" />
+            </button>
+          )}
+          {(range.from || range.to) && (
+            <button
+              type="button"
+              onClick={() => setRange({ from: '', to: '' })}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)] font-medium"
+            >
+              <span>Waktu: {range.from || '...'} s/d {range.to || '...'}</span>
+              <X className="w-3 h-3" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={resetAllFilters}
+            className="px-2 py-1 text-[var(--muted)] hover:text-[var(--text)] underline"
+          >
+            Reset semua
+          </button>
+        </div>
+      )}
 
       <SectionCard noPadding>
         {items.length === 0 ? (
@@ -563,7 +1016,8 @@ export function ApprovalView({
                       <div className="text-xs font-semibold text-[var(--text)] line-clamp-2">{a.caseName}</div>
                       <div className="flex items-center justify-between text-xs font-mono-tabular text-[var(--muted)]">
                         <span>
-                          {a.tenant || '-'} · Rev {a.revisionCount}
+                          {a.tenant || '-'} · Oleh {a.createdByName || 'Otomatis'}
+                          {a.decidedBy ? ` · Rev ${a.decidedBy}` : ''}
                         </span>
                         <span>
                           {a.deadlineAt ? `${new Date(a.deadlineAt).toLocaleTimeString('id-ID', { hour: '2-digit', minute: '2-digit' })} WIB` : '-'}
@@ -595,7 +1049,7 @@ export function ApprovalView({
       {enlarged && detail && (
         <div className="fixed inset-0 z-40 flex items-center justify-center p-4 sm:p-6" role="dialog" aria-modal="true" aria-label={detail.caseName}>
           <div className="fixed inset-0 bg-slate-950/60 backdrop-blur-[2px]" onClick={() => setEnlarged(false)} />
-          <div className="relative z-10 w-full max-w-6xl h-[92vh] rounded-2xl border border-[var(--line-strong)] bg-[var(--surface)] shadow-2xl flex flex-col overflow-hidden">
+          <div className="relative z-10 w-full max-w-6xl h-[92vh] rounded-2xl border border-[var(--line-strong)] bg-[var(--surface-solid)] backdrop-blur-2xl shadow-2xl flex flex-col overflow-hidden">
             {renderDetailContent()}
           </div>
         </div>

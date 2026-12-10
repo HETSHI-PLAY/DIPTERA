@@ -23,8 +23,8 @@ export function LoginView({ onSuccess }: { onSuccess: (user: AuthUser) => void }
   };
 
   return (
-    <div className="min-h-screen bg-[var(--bg)] flex items-center justify-center p-4">
-      <div className="w-full max-w-md rounded-xl bg-[var(--surface)] border border-[var(--line)] shadow-[var(--shadow)] overflow-hidden">
+    <div className="min-h-screen bg-transparent flex items-center justify-center p-4">
+      <div className="w-full max-w-md rounded-2xl glass-card overflow-hidden">
         <div className="px-6 py-5 bg-[var(--surface-2)] border-b border-[var(--line)] flex items-center gap-3">
           <div className="w-10 h-10 rounded-xl bg-[var(--ws-accent-soft)] border border-[var(--ws-accent-line)] flex items-center justify-center text-[var(--ws-accent-text)]">
             <ShieldCheck className="w-5 h-5" />

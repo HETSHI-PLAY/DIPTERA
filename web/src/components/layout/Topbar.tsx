@@ -33,17 +33,22 @@ export function Topbar({
   onLogout,
 }: TopbarProps) {
   return (
-    <header className="sticky top-0 z-30 h-14 px-4 lg:px-5 border-b border-[var(--line)] bg-[var(--topbar-bg)] backdrop-blur-md flex items-center justify-between gap-3">
+    <header className="sticky top-0 z-30 h-14 px-4 lg:px-5 border-b border-[var(--line)] bg-[var(--topbar-bg)] backdrop-blur-2xl flex items-center justify-between gap-3">
       <div className="flex items-center gap-3 min-w-0">
         <button
           type="button"
           onClick={onToggleSidebar}
+          aria-expanded={sidebarOpen}
           aria-label={sidebarOpen ? 'Tutup Sidebar' : 'Buka Sidebar'}
           title={sidebarOpen ? 'Tutup Sidebar' : 'Buka Sidebar'}
           className="inline-flex items-center gap-2.5 px-2 py-1.5 -ml-2 rounded-lg hover:bg-[var(--surface-hover)] transition-colors group"
         >
-          <span className="w-8 h-8 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] flex items-center justify-center shrink-0">
-            <ShieldCheck className="w-4 h-4" />
+          <span
+            className={`w-8 h-8 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] flex items-center justify-center shrink-0 transition-all duration-200 group-active:scale-90 ${
+              sidebarOpen ? '' : 'ring-2 ring-[var(--ws-accent-line)]'
+            }`}
+          >
+            <ShieldCheck className="w-4 h-4 transition-transform duration-200 group-hover:scale-105" />
           </span>
           <span className="text-base font-bold tracking-tight text-[var(--text)] font-display">Diptera</span>
         </button>

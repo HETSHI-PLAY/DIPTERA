@@ -116,3 +116,64 @@ func TestSyncIPTelemetryDryAndLive(t *testing.T) {
 		t.Fatalf("expected live public IP SyncIPTelemetry POST")
 	}
 }
+
+func TestVirusTotalIPFallbackAndFileHashes(t *testing.T) {
+	var sidecarCached bool
+	sidecarSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet && r.URL.Path == "/ip-intel" && r.URL.Query().Get("ips") != "" {
+			_, _ = w.Write([]byte(`{"cached":{}}`))
+			return
+		}
+		if r.Method == http.MethodPost && r.URL.Path == "/ip-intel" {
+			sidecarCached = true
+			_, _ = w.Write([]byte(`{"ok":true}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer sidecarSrv.Close()
+
+	vtSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("x-apikey") != "vt-secret-key" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/ip_addresses/198.51.100.77" {
+			_, _ = w.Write([]byte(`{"data":{"attributes":{"country":"RU","asn":49505,"as_owner":"Selectel","last_analysis_stats":{"malicious":4,"suspicious":1,"harmless":60,"undetected":25}}}}`))
+			return
+		}
+		if r.URL.Path == "/files/44d88612fea8a8f36de82e1278abb02f" {
+			_, _ = w.Write([]byte(`{"data":{"attributes":{"meaningful_name":"eicar.com","last_analysis_stats":{"malicious":58,"suspicious":0,"harmless":2,"undetected":10}}}}`))
+			return
+		}
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer vtSrv.Close()
+
+	e := NewEnricher(sidecarSrv.URL, false)
+	e.SetVirusTotalKeyResolver(func(context.Context) string { return "vt-secret-key" })
+	e.SetVirusTotalBaseURL(vtSrv.URL)
+
+	res, maxScore := e.EnrichIPs(context.Background(), []string{"198.51.100.77"})
+	gotIP := res["198.51.100.77"]
+	if gotIP.ReputationSource != "virustotal" || gotIP.Country != "RU" || gotIP.Score < 60 || !sidecarCached {
+		t.Fatalf("expected VT IP fallback + sidecar write-through, got %+v maxScore=%d cached=%v", gotIP, maxScore, sidecarCached)
+	}
+
+	hashRes := e.EnrichHashes(context.Background(), []string{"44D88612FEA8A8F36DE82E1278ABB02F", "not-a-hash"})
+	if len(hashRes) != 1 {
+		t.Fatalf("expected 1 valid hash, got %d", len(hashRes))
+	}
+	gotHash := hashRes["44d88612fea8a8f36de82e1278abb02f"]
+	if gotHash.HashType != "MD5" || gotHash.Source != "virustotal" || gotHash.Malicious != 58 || gotHash.TotalEngines != 70 || gotHash.MeaningfulName != "eicar.com" {
+		t.Fatalf("unexpected hash enrichment: %+v", gotHash)
+	}
+
+	// Dry-run must return fallback without HTTP call
+	dryHashes := e.EnrichHashes(WithDryRun(context.Background(), true), []string{"44d88612fea8a8f36de82e1278abb02f"})
+	if dryHashes["44d88612fea8a8f36de82e1278abb02f"].Source != "fallback" {
+		t.Fatalf("expected dry-run hash fallback, got %+v", dryHashes["44d88612fea8a8f36de82e1278abb02f"])
+	}
+}

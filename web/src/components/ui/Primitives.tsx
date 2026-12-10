@@ -74,6 +74,7 @@ export function SectionCard({
   action,
   children,
   className = '',
+  bodyClassName = '',
   noPadding = false,
 }: {
   title?: string;
@@ -81,12 +82,13 @@ export function SectionCard({
   action?: ReactNode;
   children: ReactNode;
   className?: string;
+  bodyClassName?: string;
   noPadding?: boolean;
 }) {
   return (
-    <section className={`rounded-xl bg-[var(--surface)] border border-[var(--line)] shadow-[var(--shadow)] ${className}`}>
+    <section className={`rounded-xl glass-card flex flex-col ${className}`}>
       {(title || action) && (
-        <div className="px-4 py-3 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2">
+        <div className="px-4 py-3 border-b border-[var(--line)] flex flex-wrap items-center justify-between gap-2 shrink-0">
           <div>
             {title && <h2 className="text-sm font-bold text-[var(--text)] font-display">{title}</h2>}
             {subtitle && <p className="text-xs text-[var(--muted)] mt-0.5">{subtitle}</p>}
@@ -94,7 +96,7 @@ export function SectionCard({
           {action}
         </div>
       )}
-      <div className={noPadding ? '' : 'p-4'}>{children}</div>
+      <div className={`${noPadding ? '' : 'p-4'} flex-1 ${bodyClassName}`}>{children}</div>
     </section>
   );
 }
@@ -152,7 +154,7 @@ export function SlideDrawer({
     <div className="fixed inset-0 z-50 flex justify-end" role="dialog" aria-modal="true" aria-label={title}>
       <div className="fixed inset-0 bg-slate-950/45 backdrop-blur-[2px]" onClick={onClose} />
       <div
-        className={`relative z-10 h-full bg-[var(--surface)] border-l border-[var(--line)] shadow-2xl flex flex-col w-full ${
+        className={`relative z-10 h-full bg-[var(--surface-solid)] backdrop-blur-2xl border-l border-[var(--line)] shadow-2xl flex flex-col w-full ${
           wide ? 'max-w-3xl' : 'max-w-xl'
         }`}
       >
@@ -199,10 +201,10 @@ export function ToastStack({
       {toasts.map((t) => {
         const cls =
           t.tone === 'success'
-            ? 'bg-[var(--green-bg)] text-[var(--green)] border-[var(--green-line)]'
+            ? 'bg-[var(--green-bg)] text-[var(--green)] border-[var(--green-line)] backdrop-blur-xl'
             : t.tone === 'error'
-              ? 'bg-[var(--rose-bg)] text-[var(--rose)] border-[var(--rose-line)]'
-              : 'bg-[var(--surface)] text-[var(--text)] border-[var(--line-strong)]';
+              ? 'bg-[var(--rose-bg)] text-[var(--rose)] border-[var(--rose-line)] backdrop-blur-xl'
+              : 'bg-[var(--surface-solid)] text-[var(--text)] border-[var(--line-strong)] backdrop-blur-xl';
         const Icon = t.tone === 'success' ? CheckCircle2 : t.tone === 'error' ? AlertTriangle : Info;
         return (
           <div
