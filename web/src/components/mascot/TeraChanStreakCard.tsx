@@ -1,9 +1,9 @@
-import { MessageSquare } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { StatsUserRow } from '../../lib/api';
 import { SectionCard, StatusPill } from '../ui/Primitives';
 
 type MascotSpriteKey =
+  | 'idle_neutral'
   | 'lit_happy'
   | 'lit_smug'
   | 'pending_work'
@@ -14,7 +14,12 @@ type MascotSpriteKey =
 
 type CompanionMode = 'lit_low' | 'lit_high' | 'pending' | 'broken' | 'weekend';
 
+type ChoreoStep =
+  | { kind: 'sprite'; sprite: MascotSpriteKey; durationMs: number }
+  | { kind: 'talk'; sprite: MascotSpriteKey };
+
 const SPRITE_URLS: Record<MascotSpriteKey, string> = {
+  idle_neutral: '/mascot/idle_neutral.webp',
   lit_happy: '/mascot/lit_happy.webp',
   lit_smug: '/mascot/lit_smug.webp',
   pending_work: '/mascot/pending_work.webp',
@@ -22,6 +27,42 @@ const SPRITE_URLS: Record<MascotSpriteKey, string> = {
   poke_react: '/mascot/poke_react.webp',
   talk_happy: '/mascot/talk_happy.webp',
   talk_nag: '/mascot/talk_nag.webp',
+};
+
+const CHOREOGRAPHY: Record<CompanionMode, ChoreoStep[]> = {
+  lit_low: [
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
+    { kind: 'sprite', sprite: 'lit_happy', durationMs: 3000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
+    { kind: 'talk', sprite: 'talk_happy' },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
+    { kind: 'sprite', sprite: 'lit_smug', durationMs: 3000 },
+  ],
+  lit_high: [
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
+    { kind: 'sprite', sprite: 'lit_smug', durationMs: 3000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
+    { kind: 'talk', sprite: 'talk_happy' },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 6500 },
+    { kind: 'sprite', sprite: 'lit_happy', durationMs: 3000 },
+  ],
+  pending: [
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 4500 },
+    { kind: 'sprite', sprite: 'pending_work', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 4000 },
+    { kind: 'talk', sprite: 'talk_nag' },
+  ],
+  broken: [
+    { kind: 'sprite', sprite: 'broken_pout', durationMs: 6000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 3000 },
+    { kind: 'talk', sprite: 'talk_nag' },
+  ],
+  weekend: [
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 7500 },
+    { kind: 'sprite', sprite: 'lit_smug', durationMs: 3000 },
+    { kind: 'sprite', sprite: 'idle_neutral', durationMs: 7500 },
+    { kind: 'talk', sprite: 'talk_happy' },
+  ],
 };
 
 function MiniDayShield({ lit }: { lit: boolean }) {
@@ -110,34 +151,27 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
   const firstName = useMemo(() => (displayName || '').trim().split(/\s+/)[0] || 'Analis', [displayName]);
   const mode: CompanionMode = useMemo(() => (streak ? deriveMode(streak) : 'broken'), [streak]);
 
-  const baseIdleSprite: MascotSpriteKey =
-    mode === 'lit_high' || mode === 'weekend'
-      ? 'lit_smug'
-      : mode === 'lit_low'
-        ? 'lit_happy'
-        : mode === 'pending'
-          ? 'pending_work'
-          : 'broken_pout';
-
   const talkSprite: MascotSpriteKey =
     mode === 'pending' || mode === 'broken' ? 'talk_nag' : 'talk_happy';
 
-  const [litSwap, setLitSwap] = useState(false);
-  const [activePhase, setActivePhase] = useState<'idle' | 'talk' | 'poke'>('idle');
+  const restSprite: MascotSpriteKey = mode === 'broken' ? 'broken_pout' : 'idle_neutral';
+
+  const [activeSprite, setActiveSprite] = useState<MascotSpriteKey>(restSprite);
   const [displayedText, setDisplayedText] = useState('');
   const [isTyping, setIsTyping] = useState(false);
 
+  const stepIdxRef = useRef(0);
   const lineIdxRef = useRef(0);
+  const stepTimerRef = useRef<number | null>(null);
   const typeTimerRef = useRef<number | null>(null);
   const settleTimerRef = useRef<number | null>(null);
-  const pokeTimerRef = useRef<number | null>(null);
 
   const lines = useMemo(
     () => buildDialogLines(mode, firstName, streak?.currentStreak ?? 0, streak?.bestStreak ?? 0),
     [mode, firstName, streak?.currentStreak, streak?.bestStreak],
   );
 
-  // Preload all 7 WebP sprites so state swaps happen with zero flicker
+  // Preload all 8 WebP sprites so choreography transitions are seamless
   useEffect(() => {
     Object.values(SPRITE_URLS).forEach((src) => {
       const img = new Image();
@@ -146,6 +180,10 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
   }, []);
 
   const clearAllTimers = useCallback(() => {
+    if (stepTimerRef.current !== null) {
+      window.clearTimeout(stepTimerRef.current);
+      stepTimerRef.current = null;
+    }
     if (typeTimerRef.current !== null) {
       window.clearInterval(typeTimerRef.current);
       typeTimerRef.current = null;
@@ -154,32 +192,16 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
       window.clearTimeout(settleTimerRef.current);
       settleTimerRef.current = null;
     }
-    if (pokeTimerRef.current !== null) {
-      window.clearTimeout(pokeTimerRef.current);
-      pokeTimerRef.current = null;
-    }
   }, []);
 
   useEffect(() => clearAllTimers, [clearAllTimers]);
 
-  // Subtle idle rotation between lit_happy & lit_smug when streak is lit
-  useEffect(() => {
-    if (mode !== 'lit_low' && mode !== 'lit_high') {
-      setLitSwap(false);
-      return;
-    }
-    const id = window.setInterval(() => {
-      setLitSwap((v) => !v);
-    }, 18000);
-    return () => window.clearInterval(id);
-  }, [mode]);
-
-  const speakLine = useCallback(
-    (text: string) => {
+  const runTalkStep = useCallback(
+    (text: string, sprite: MascotSpriteKey, onDone: () => void) => {
       clearAllTimers();
       setDisplayedText('');
       setIsTyping(true);
-      setActivePhase('talk');
+      setActiveSprite(sprite);
 
       let pos = 0;
       typeTimerRef.current = window.setInterval(() => {
@@ -191,48 +213,57 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
             typeTimerRef.current = null;
           }
           setIsTyping(false);
-          settleTimerRef.current = window.setTimeout(() => {
-            setActivePhase('idle');
-          }, 220);
+          settleTimerRef.current = window.setTimeout(onDone, 220);
         }
       }, 24);
     },
     [clearAllTimers],
   );
 
-  // Start speaking contextual line whenever streak status or user changes
+  const scheduleNextChoreo = useCallback(
+    (nextMode: CompanionMode, modeLines: string[], stepIndex: number) => {
+      const seq = CHOREOGRAPHY[nextMode];
+      const idx = stepIndex % seq.length;
+      stepIdxRef.current = idx;
+      const step = seq[idx];
+
+      if (step.kind === 'talk') {
+        lineIdxRef.current = (lineIdxRef.current + 1) % modeLines.length;
+        runTalkStep(modeLines[lineIdxRef.current], step.sprite, () => {
+          scheduleNextChoreo(nextMode, modeLines, idx + 1);
+        });
+        return;
+      }
+
+      setActiveSprite(step.sprite);
+      stepTimerRef.current = window.setTimeout(() => {
+        scheduleNextChoreo(nextMode, modeLines, idx + 1);
+      }, step.durationMs);
+    },
+    [runTalkStep],
+  );
+
+  // Start with greeting talk step on mount/streak state change, then enter choreography loop
   useEffect(() => {
     if (!streak) return;
     lineIdxRef.current = 0;
-    speakLine(lines[0]);
-  }, [streak?.streakStatus, streak?.currentStreak, mode, speakLine, lines]);
-
-  const handleNextDialog = () => {
-    if (lines.length === 0) return;
-    lineIdxRef.current = (lineIdxRef.current + 1) % lines.length;
-    speakLine(lines[lineIdxRef.current]);
-  };
+    stepIdxRef.current = 0;
+    runTalkStep(lines[0], talkSprite, () => {
+      scheduleNextChoreo(mode, lines, 0);
+    });
+    return clearAllTimers;
+  }, [streak?.streakStatus, streak?.currentStreak, mode, lines, talkSprite, runTalkStep, scheduleNextChoreo, clearAllTimers]);
 
   const handlePoke = () => {
     clearAllTimers();
     setIsTyping(false);
-    setActivePhase('poke');
+    setActiveSprite('poke_react');
     const line = POKE_LINES[Math.floor(Math.random() * POKE_LINES.length)];
     setDisplayedText(line);
-    pokeTimerRef.current = window.setTimeout(() => {
-      setActivePhase('idle');
+    stepTimerRef.current = window.setTimeout(() => {
+      scheduleNextChoreo(mode, lines, 0);
     }, 2800);
   };
-
-  const effectiveIdleSprite: MascotSpriteKey =
-    mode === 'lit_low' && litSwap
-      ? 'lit_smug'
-      : mode === 'lit_high' && litSwap
-        ? 'lit_happy'
-        : baseIdleSprite;
-
-  const activeSprite: MascotSpriteKey =
-    activePhase === 'poke' ? 'poke_react' : activePhase === 'talk' ? talkSprite : effectiveIdleSprite;
 
   const dotCls =
     mode === 'pending'
@@ -302,23 +333,17 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
               </div>
             </button>
 
-            {/* Speech Bubble + Streak Counter */}
+            {/* Centered Speech Bubble + Streak Counter */}
             <div className="flex-1 min-w-0 flex flex-col justify-between gap-3">
-              <div className="relative bubble-arrow-left rounded-xl border border-[var(--line-strong)] bg-[var(--surface-2)] p-3.5 min-h-[112px] flex flex-col justify-between">
-                <div className="flex items-center justify-between gap-2 mb-1.5">
-                  <span className="text-xs font-bold text-[var(--ws-accent-text)]">Tera-Chan</span>
-                  <button
-                    type="button"
-                    onClick={handleNextDialog}
-                    className="inline-flex items-center gap-1 text-xs font-mono-tabular text-[var(--muted)] hover:text-[var(--text)] transition-colors"
-                  >
-                    <MessageSquare className="w-3 h-3" />
-                    Ganti dialog
-                  </button>
-                </div>
-                <p className="text-xs leading-relaxed text-[var(--text)] font-medium min-h-[38px]">
-                  {displayedText}
-                  {isTyping && <span className="typing-cursor" />}
+              <div className="relative bubble-arrow-left rounded-xl border border-[var(--line-strong)] bg-[var(--surface-2)] px-4 py-3.5 min-h-[124px] flex flex-col items-center justify-center text-center gap-1.5">
+                <span className="text-xs font-bold uppercase tracking-wider text-[var(--ws-accent-text)]">
+                  Tera-Chan
+                </span>
+                <p className="text-sm sm:text-[15px] leading-relaxed text-[var(--text)] font-medium min-h-[46px] flex items-center justify-center">
+                  <span>
+                    {displayedText}
+                    {isTyping && <span className="typing-cursor" />}
+                  </span>
                 </p>
               </div>
 
