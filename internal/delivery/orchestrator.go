@@ -439,7 +439,7 @@ func (o *Orchestrator) executeChannel(
 		} else {
 			tm := findTenantMeta(wsp.Tenants, snap.Tenant)
 			docTitle := nonEmptyDelivery(snap.TicketNumber, snap.ID) + " - " + nonEmptyDelivery(snap.CaseName, "Incident Report")
-			htmlDoc := BuildPDFDocumentHTML(snap.ReportMarkdown, "", docTitle)
+			htmlDoc := BuildACADReportBundle(snap.ReportMarkdown, snap.Workspace, "", docTitle).GDocHTML
 			var token string
 			if !sandbox && o.oauth != nil {
 				var tokErr error
@@ -572,8 +572,8 @@ func (o *Orchestrator) ensurePDF(ctx context.Context, snap runSnapshot, sandbox 
 		return *cachedPDF, sandbox, nil
 	}
 	css := o.loadPromptContent(ctx, "pdf_css")
-	htmlDoc := BuildPDFDocumentHTML(snap.ReportMarkdown, css, snap.CaseName)
-	pdfBytes, sim, err := o.gotenberg.ConvertHTML(ctx, htmlDoc, sandbox)
+	bundle := BuildACADReportBundle(snap.ReportMarkdown, snap.Workspace, css, snap.CaseName)
+	pdfBytes, sim, err := o.gotenberg.ConvertHTMLBundle(ctx, bundle, sandbox)
 	if err != nil {
 		return nil, sim, err
 	}

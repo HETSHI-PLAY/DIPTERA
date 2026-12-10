@@ -1,7 +1,6 @@
 package delivery
 
 import (
-	"fmt"
 	"html"
 	"regexp"
 	"strings"
@@ -137,41 +136,9 @@ func MarkdownToHTML(md string) string {
 	return sb.String()
 }
 
-// BuildPDFDocumentHTML wraps incident Markdown in print-ready A4 HTML with hard-cut page breaks.
+// BuildPDFDocumentHTML wraps incident Markdown in print-ready ACAD CSIRT A4 HTML.
 func BuildPDFDocumentHTML(md, customCSS, title string) string {
-	baseCSS := `
-@page { size: A4; margin: 14mm 12mm; }
-* { box-sizing: border-box; }
-body { font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; font-size: 10.5pt; line-height: 1.5; color: #082f49; margin: 0; }
-h1 { font-size: 15pt; color: #0369a1; border-bottom: 2px solid #bae6fd; padding-bottom: 6px; margin-top: 0; page-break-after: avoid; }
-h2 { font-size: 12pt; color: #0c4a6e; margin-top: 16px; page-break-after: avoid; }
-h3 { font-size: 10.5pt; color: #0369a1; margin-top: 12px; page-break-after: avoid; }
-table { width: 100%; border-collapse: collapse; table-layout: fixed; margin: 10px 0; page-break-inside: auto; }
-thead { display: table-header-group; }
-tr { page-break-inside: avoid; }
-th, td { border: 1px solid #cbd5e1; padding: 6px 8px; text-align: left; vertical-align: top; word-break: break-word; font-size: 9.5pt; }
-th { background: #e0f2fe; color: #0c4a6e; font-weight: 600; }
-pre { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 6px; padding: 8px 10px; white-space: pre-wrap; word-break: break-word; font-family: "JetBrains Mono", monospace; font-size: 8.5pt; }
-code { font-family: "JetBrains Mono", monospace; font-size: 9pt; background: #f1f5f9; padding: 1px 4px; border-radius: 3px; }
-ul, ol { padding-left: 20px; margin: 6px 0; }
-hr { border: none; border-top: 1px solid #bae6fd; margin: 14px 0; }
-`
-	bodyHTML := MarkdownToHTML(md)
-	if strings.TrimSpace(title) == "" {
-		title = "Diptera Incident Report"
-	}
-	return fmt.Sprintf(`<!doctype html>
-<html lang="id">
-<head>
-  <meta charset="utf-8"/>
-  <title>%s</title>
-  <style>%s
-%s</style>
-</head>
-<body>
-%s
-</body>
-</html>`, html.EscapeString(title), baseCSS, customCSS, bodyHTML)
+	return BuildACADReportBundle(md, "asoc", customCSS, title).IndexHTML
 }
 
 // RenderEmailHTML injects escaped case fields and rendered HTML summary into the notification template.

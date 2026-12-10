@@ -17,6 +17,7 @@ import (
 type reportDocumentPayload struct {
 	Markdown     string
 	Title        string
+	Workspace    string
 	TicketNumber string
 	Tenant       string
 	IRISCaseID   string
@@ -39,10 +40,10 @@ func handleReportPDF(deps Dependencies) http.HandlerFunc {
 
 		css := loadReportPromptTemplate(r.Context(), deps, "pdf_css")
 		gotenbergURL := resolveRuntimeGotenbergURL(r.Context(), deps)
-		htmlDoc := delivery.BuildPDFDocumentHTML(doc.Markdown, css, doc.Title)
+		bundle := delivery.BuildACADReportBundle(doc.Markdown, doc.Workspace, css, doc.Title)
 
 		client := delivery.NewGotenbergClient(gotenbergURL)
-		pdfBytes, _, err := client.ConvertHTML(r.Context(), htmlDoc, false)
+		pdfBytes, _, err := client.ConvertHTMLBundle(r.Context(), bundle, false)
 		if err != nil {
 			writeError(w, &auth.APIError{
 				Status:  http.StatusBadGateway,
@@ -124,6 +125,7 @@ func loadReportDocument(ctx context.Context, deps Dependencies, source, id strin
 		out = reportDocumentPayload{
 			Markdown:     strings.TrimSpace(md),
 			Title:        nonEmptyReportStr(item.CaseName, "Diptera Incident Report"),
+			Workspace:    item.Workspace,
 			TicketNumber: tkt,
 			Tenant:       item.Tenant,
 			IRISCaseID:   item.IRISCaseID,
@@ -144,22 +146,24 @@ func loadReportDocument(ctx context.Context, deps Dependencies, source, id strin
 		out = reportDocumentPayload{
 			Markdown:     strings.TrimSpace(md),
 			Title:        nonEmptyReportStr(item.CaseName, "Diptera Incident Report"),
+			Workspace:    item.Workspace,
 			TicketNumber: item.TicketNumber,
 			Tenant:       item.Tenant,
 			IRISCaseID:   item.IRISCaseID,
 		}
 
 	case "run":
-		var md, caseName, ticket, tenant, irisID string
+		var md, caseName, ws, ticket, tenant, irisID string
 		err := deps.Pool.QueryRow(ctx, `
-			SELECT COALESCE(report_markdown,''), COALESCE(case_name,''), COALESCE(ticket_number,''), COALESCE(tenant,''), COALESCE(iris_case_id,'')
-			FROM pipeline_runs WHERE id = $1`, targetID).Scan(&md, &caseName, &ticket, &tenant, &irisID)
+			SELECT COALESCE(report_markdown,''), COALESCE(case_name,''), COALESCE(workspace,'asoc'), COALESCE(ticket_number,''), COALESCE(tenant,''), COALESCE(iris_case_id,'')
+			FROM pipeline_runs WHERE id = $1`, targetID).Scan(&md, &caseName, &ws, &ticket, &tenant, &irisID)
 		if err != nil {
 			return out, &auth.APIError{Status: http.StatusNotFound, Message: "Pipeline run tidak ditemukan"}
 		}
 		out = reportDocumentPayload{
 			Markdown:     strings.TrimSpace(md),
 			Title:        nonEmptyReportStr(caseName, "Diptera Incident Report"),
+			Workspace:    ws,
 			TicketNumber: ticket,
 			Tenant:       tenant,
 			IRISCaseID:   irisID,

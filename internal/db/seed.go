@@ -294,10 +294,10 @@ func seedPrompts(ctx context.Context, pool *pgxpool.Pool) error {
 		},
 		{
 			key:      "pdf_css",
-			title:    "Stylesheet PDF Gotenberg (SOC LAB)",
+			title:    "Stylesheet PDF Gotenberg (ACAD CSIRT)",
 			category: "delivery",
 			vars:     []string{},
-			content:  "body{font-family:Inter,sans-serif;font-size:11pt;color:#0f172a}table{width:100%;border-collapse:collapse;table-layout:fixed}th,td{border:1px solid #cbd5e1;padding:6px;word-break:break-word}",
+			content:  "/* Optional custom CSS overrides appended after the official ACAD CSIRT PDF stylesheet */",
 		},
 	}
 

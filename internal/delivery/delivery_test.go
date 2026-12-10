@@ -61,6 +61,107 @@ func TestGotenbergClientConvertHTML(t *testing.T) {
 	}
 }
 
+func TestBuildACADReportBundleParity(t *testing.T) {
+	md := `# SECURITY OPERATIONS CENTER — LEVEL 1 INCIDENT REPORT
+**INFOGUARD ACAD CSIRT | RESTRICTED**
+---
+
+| Tiket | SGU-0042 | IRIS ID | #412 |
+| Tenant | sgu | Klasifikasi | **True Positive** |
+
+**1. RINGKASAN INSIDEN**
+
+Terjadi upaya brute force.
+
+1. INDICATOR OF ATTACK
+| Field | Detail |
+| --- | --- |
+| Source IP | 185.220.101.44 |
+
+| Tipe IoC | Nilai | Negara (ASN) | AbuseIPDB | Keterangan |
+| :--- | :--- | :--- | :--- | :--- |
+| IPv4 | 185.220.101.44 | DE (AS205100) | 100% | Malicious Score |
+
+| * | Catatan: Validasi reputasi dan geolokasi IP diverifikasi melalui AbuseIPDB dan VirusTotal. |
+| :---- | :---- |
+
+**8. KESIMPULAN**
+| Parameter | Status |
+| --- | --- |
+| Klasifikasi Final | True Positive |
+
+— end of document —`
+
+	asoc := BuildACADReportBundle(md, "asoc", "", "Incident Test")
+	for _, want := range []string{
+		`#7a1f2d`,
+		`table class="meta-table"`,
+		`table class="detail-table"`,
+		`table class="ioc-table"`,
+		`table class="conclusion-table"`,
+		`<div class="note">Catatan: Validasi reputasi`,
+		`<h3>1. INDICATOR OF ATTACK</h3>`,
+		`<div class="sub-content">`,
+		`<div class="end-of-doc">`,
+		`185.220.101.44`,
+	} {
+		if !strings.Contains(asoc.IndexHTML, want) {
+			t.Fatalf("expected %q in IndexHTML", want)
+		}
+	}
+	if strings.Count(asoc.IndexHTML, "end of document") != 1 {
+		t.Fatalf("expected duplicate end of document marker stripped cleanly")
+	}
+	if !strings.Contains(asoc.HeaderHTML, "INFOGUARD ACAD CSIRT | RESTRICTED") || !strings.Contains(asoc.HeaderHTML, "data:image/png;base64,") {
+		t.Fatalf("expected ASOC banner & embedded logo PNG in HeaderHTML")
+	}
+	if !strings.Contains(asoc.FooterHTML, `class="pageNumber"`) || !strings.Contains(asoc.FooterHTML, `class="totalPages"`) {
+		t.Fatalf("expected Gotenberg pageNumber/totalPages in FooterHTML")
+	}
+	if !strings.Contains(asoc.GDocHTML, `Times New Roman`) || !strings.Contains(asoc.GDocHTML, `background-color: #efefef`) {
+		t.Fatalf("expected Times New Roman inline styles in GDocHTML")
+	}
+
+	soc := BuildACADReportBundle(md, "soc", "", "SOC Case")
+	if !strings.Contains(soc.HeaderHTML, "ACAD CSIRT &mdash; CONFIDENTIAL / INTERNAL USE ONLY") {
+		t.Fatalf("expected SOC classification banner in HeaderHTML")
+	}
+}
+
+func TestGotenbergClientConvertHTMLBundle(t *testing.T) {
+	seenFiles := map[string]bool{}
+	var seenMarginTop, seenMarginLeft, seenMedia string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseMultipartForm(10 << 20); err != nil {
+			t.Fatal(err)
+		}
+		for _, fh := range r.MultipartForm.File["files"] {
+			seenFiles[fh.Filename] = true
+		}
+		seenMarginTop = r.FormValue("marginTop")
+		seenMarginLeft = r.FormValue("marginLeft")
+		seenMedia = r.FormValue("emulatedMediaType")
+		w.Header().Set("Content-Type", "application/pdf")
+		_, _ = w.Write([]byte("%PDF-1.7\n%bundle\n"))
+	}))
+	defer srv.Close()
+
+	c := NewGotenbergClient(srv.URL)
+	bundle := BuildACADReportBundle("**1. RINGKASAN INSIDEN**\n\nTest", "asoc", "", "Bundle Test")
+	pdf, sim, err := c.ConvertHTMLBundle(context.Background(), bundle, false)
+	if err != nil || sim || !strings.HasPrefix(string(pdf), "%PDF-") {
+		t.Fatalf("ConvertHTMLBundle failed: err=%v sim=%v len=%d", err, sim, len(pdf))
+	}
+	for _, f := range []string{"index.html", "header.html", "footer.html"} {
+		if !seenFiles[f] {
+			t.Fatalf("missing multipart file %q in Gotenberg request", f)
+		}
+	}
+	if seenMarginTop != "33mm" || seenMarginLeft != "20mm" || seenMedia != "print" {
+		t.Fatalf("unexpected Gotenberg margins/media: top=%q left=%q media=%q", seenMarginTop, seenMarginLeft, seenMedia)
+	}
+}
+
 func TestSendReportEmailSandboxBuildsMIMENoDial(t *testing.T) {
 	mime := BuildMIMEMessage(
 		[]string{"soc@example.com"},
