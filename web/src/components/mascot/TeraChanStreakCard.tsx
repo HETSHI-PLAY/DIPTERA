@@ -34,20 +34,21 @@ const TERA_SPRITES: Record<string, string> = {
   talk_nag: '/mascot/talk_nag.webp',
 };
 
+const FEMME_VERSION = 'v=3';
 const FEMME_SPRITES: Record<string, string> = {
-  idle_blink: '/mascot/femme/idle_blink.webp',
-  idle_happy: '/mascot/femme/idle_happy.webp',
-  idle_smug: '/mascot/femme/idle_smug.webp',
-  idle_chill: '/mascot/femme/idle_chill.webp',
-  idle_stare: '/mascot/femme/idle_stare.webp',
-  act_bow: '/mascot/femme/act_bow.webp',
-  act_cheers: '/mascot/femme/act_cheers.webp',
-  act_yes: '/mascot/femme/act_yes.webp',
-  act_win: '/mascot/femme/act_win.webp',
-  act_drink: '/mascot/femme/act_drink.webp',
-  act_broken: '/mascot/femme/act_broken.webp',
-  act_suggest: '/mascot/femme/act_suggest.webp',
-  poke_shock: '/mascot/femme/poke_shock.webp',
+  idle_blink: `/mascot/femme/idle_blink.webp?${FEMME_VERSION}`,
+  idle_happy: `/mascot/femme/idle_happy.webp?${FEMME_VERSION}`,
+  idle_smug: `/mascot/femme/idle_smug.webp?${FEMME_VERSION}`,
+  idle_chill: `/mascot/femme/idle_chill.webp?${FEMME_VERSION}`,
+  idle_stare: `/mascot/femme/idle_stare.webp?${FEMME_VERSION}`,
+  act_bow: `/mascot/femme/act_bow.webp?${FEMME_VERSION}`,
+  act_cheers: `/mascot/femme/act_cheers.webp?${FEMME_VERSION}`,
+  act_yes: `/mascot/femme/act_yes.webp?${FEMME_VERSION}`,
+  act_win: `/mascot/femme/act_win.webp?${FEMME_VERSION}`,
+  act_drink: `/mascot/femme/act_drink.webp?${FEMME_VERSION}`,
+  act_broken: `/mascot/femme/act_broken.webp?${FEMME_VERSION}`,
+  act_suggest: `/mascot/femme/act_suggest.webp?${FEMME_VERSION}`,
+  poke_shock: `/mascot/femme/poke_shock.webp?${FEMME_VERSION}`,
 };
 
 const CHOREOGRAPHY: Record<CharacterId, Record<CompanionMode, ChoreoStep[]>> = {
@@ -657,7 +658,7 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
 
   const spriteFrameCls =
     character === 'femme'
-      ? 'scale-100 origin-bottom group-hover:scale-[1.03]'
+      ? 'scale-[1.02] origin-bottom group-hover:scale-[1.05]'
       : 'scale-[1.03] origin-bottom group-hover:scale-[1.06]';
 
   return (
