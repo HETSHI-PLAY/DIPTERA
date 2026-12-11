@@ -180,6 +180,11 @@ func main() {
 		if err := db.SeedDefaults(ctx, pool, cfg); err != nil {
 			log.Fatalf("seed defaults: %v", err)
 		}
+		if recUpdated, recErr := db.ReconcileV3AlertCounts(ctx, pool); recErr != nil {
+			log.Printf("[WARN] reconcile v3 alert counts: %v", recErr)
+		} else if recUpdated > 0 {
+			log.Printf("[INFO] reconciled v3 daily alert counts (buckets=%d)", recUpdated)
+		}
 		runtimeState.SyncFromDB(ctx, pool, cfg.SandboxEnvSet)
 		if err := authStore.EnsureBootstrapAdmin(ctx, cfg); err != nil {
 			log.Fatalf("bootstrap admin: %v", err)

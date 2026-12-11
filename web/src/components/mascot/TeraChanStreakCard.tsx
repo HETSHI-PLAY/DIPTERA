@@ -35,7 +35,9 @@ const TERA_SPRITES: Record<string, string> = {
   talk_nag: '/mascot/talk_nag.webp',
 };
 
-const FEMME_VERSION = 'v=4';
+const FEMME_VERSION = 'v=5';
+const UWAH_EXPAND_DELAY_MS = 2278 - 180;
+const UWAH_SHRINK_DELAY_MS = 3618 + 250;
 const FEMME_SPRITES: Record<string, string> = {
   idle_blink: `/mascot/femme/idle_blink.webp?${FEMME_VERSION}`,
   idle_happy: `/mascot/femme/idle_happy.webp?${FEMME_VERSION}`,
@@ -102,7 +104,8 @@ const CHOREOGRAPHY: Record<CharacterId, Record<CompanionMode, ChoreoStep[]>> = {
   femme: {
     lit_low: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'react', sprite: 'act_drink_uwah', text: 'Gulp... Uwah~!! Segar! Oke, lanjut pantau dengan tenang~', holdMs: 2650 },
+      { kind: 'react', sprite: 'act_cheers', text: 'Cheers~ Ayo isi energi sebentar sebelum pantau lagi!', holdMs: 1200 },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Gulp... Uwah~!! Segar! Oke, lanjut pantau dengan tenang~', holdMs: 2700 },
       { kind: 'idle', sprite: 'idle_happy', durationMs: 6000 },
       { kind: 'idle', sprite: 'idle_dance', durationMs: 5500 },
       { kind: 'talk', dialogIndex: 1 },
@@ -112,7 +115,8 @@ const CHOREOGRAPHY: Record<CharacterId, Record<CompanionMode, ChoreoStep[]>> = {
     ],
     lit_high: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Mantap sekali! Semangat jaga SOC!', holdMs: 2650 },
+      { kind: 'react', sprite: 'act_cheers', text: 'Bersulang dulu! Rekor kita makin menyala nih~', holdMs: 1200 },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Mantap sekali! Semangat jaga SOC!', holdMs: 2700 },
       { kind: 'idle', sprite: 'idle_dance', durationMs: 5500 },
       { kind: 'idle', sprite: 'idle_smug', durationMs: 6500 },
       { kind: 'talk', dialogIndex: 1 },
@@ -125,6 +129,8 @@ const CHOREOGRAPHY: Record<CharacterId, Record<CompanionMode, ChoreoStep[]>> = {
       { kind: 'idle', sprite: 'idle_stare', durationMs: 6500 },
       { kind: 'talk', dialogIndex: 1 },
       { kind: 'idle', sprite: 'idle_dance', durationMs: 5000 },
+      { kind: 'react', sprite: 'act_cheers', text: 'Belum submit hari ini? Tenang, bersulang sebentar bareng aku~', holdMs: 1200 },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Nah, sekarang ayo kejar case pertamamu!', holdMs: 2700 },
       { kind: 'talk', dialogIndex: 2 },
       { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
     ],
@@ -142,7 +148,8 @@ const CHOREOGRAPHY: Record<CharacterId, Record<CompanionMode, ChoreoStep[]>> = {
       { kind: 'talk', dialogIndex: 1 },
       { kind: 'idle', sprite: 'idle_dance', durationMs: 5500 },
       { kind: 'talk', dialogIndex: 2 },
-      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Akhir pekan paling enak buat santai~', holdMs: 2650 },
+      { kind: 'react', sprite: 'act_cheers', text: 'Akhir pekan paling pas untuk bersulang santai~', holdMs: 1200 },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Akhir pekan paling enak buat santai~', holdMs: 2700 },
       { kind: 'idle', sprite: 'idle_smug', durationMs: 6500 },
     ],
   },
@@ -434,15 +441,21 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
   const [prevSrc, setPrevSrc] = useState<string | null>(null);
   const [fadeIn, setFadeIn] = useState(true);
   const [playNonce, setPlayNonce] = useState(0);
+  const [expandedFrame, setExpandedFrame] = useState(false);
 
   const [displayedText, setDisplayedText] = useState('');
   const [isTyping, setIsTyping] = useState(false);
 
   const curSrcRef = useRef(activeSrc);
+  const blobCacheRef = useRef<Record<string, Blob>>({});
+  const activeObjUrlRef = useRef<string | null>(null);
+  const prevObjUrlRef = useRef<string | null>(null);
   const stepTimerRef = useRef<number | null>(null);
   const typeTimerRef = useRef<number | null>(null);
   const settleTimerRef = useRef<number | null>(null);
   const fadeTimerRef = useRef<number | null>(null);
+  const expandTimerRef = useRef<number | null>(null);
+  const shrinkTimerRef = useRef<number | null>(null);
   const justSwitchedRef = useRef(false);
 
   const lines = useMemo(
@@ -450,41 +463,109 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
     [character, mode, firstName, streak?.currentStreak, streak?.bestStreak],
   );
 
-  // Preload active character's WebP assets so crossfade swaps are instantaneous
+  // Preload active character's WebP assets; cache one-shot `act_*` assets as Blobs
+  // so every replay allocates a fresh blob: URL and always starts cleanly at frame 0.
   useEffect(() => {
-    Object.values(spriteMap).forEach((src) => {
-      const img = new Image();
-      img.src = src;
+    let cancelled = false;
+    Object.entries(spriteMap).forEach(([key, src]) => {
+      if (key.startsWith('act_')) {
+        if (!blobCacheRef.current[src]) {
+          fetch(src)
+            .then((res) => (res.ok ? res.blob() : null))
+            .then((blob) => {
+              if (!cancelled && blob) {
+                blobCacheRef.current[src] = blob;
+              }
+            })
+            .catch(() => {
+              // ignore preload network errors; direct src fallback remains available
+            });
+        }
+      } else {
+        const img = new Image();
+        img.src = src;
+      }
     });
+    return () => {
+      cancelled = true;
+    };
   }, [spriteMap]);
 
-  const showSprite = useCallback((nextKey: string, map: Record<string, string>) => {
-    const nextSrc = map[nextKey] ?? Object.values(map)[0];
-    if (fadeTimerRef.current !== null) {
-      window.clearTimeout(fadeTimerRef.current);
-      fadeTimerRef.current = null;
+  const clearFrameTimers = useCallback(() => {
+    if (expandTimerRef.current !== null) {
+      window.clearTimeout(expandTimerRef.current);
+      expandTimerRef.current = null;
     }
-    const previous = curSrcRef.current;
-    curSrcRef.current = nextSrc;
-
-    if (previous && previous !== nextSrc) {
-      setPrevSrc(previous);
-      setActiveSrc(nextSrc);
-      setFadeIn(false);
-      setPlayNonce((n) => n + 1);
-      window.requestAnimationFrame(() => {
-        window.requestAnimationFrame(() => setFadeIn(true));
-      });
-      fadeTimerRef.current = window.setTimeout(() => {
-        setPrevSrc(null);
-      }, 240);
-    } else {
-      setPrevSrc(null);
-      setActiveSrc(nextSrc);
-      setFadeIn(true);
-      setPlayNonce((n) => n + 1);
+    if (shrinkTimerRef.current !== null) {
+      window.clearTimeout(shrinkTimerRef.current);
+      shrinkTimerRef.current = null;
     }
+    setExpandedFrame(false);
   }, []);
+
+  const showSprite = useCallback(
+    (nextKey: string, map: Record<string, string>) => {
+      const rawNextSrc = map[nextKey] ?? Object.values(map)[0];
+      if (fadeTimerRef.current !== null) {
+        window.clearTimeout(fadeTimerRef.current);
+        fadeTimerRef.current = null;
+      }
+      clearFrameTimers();
+
+      let nextRenderSrc = rawNextSrc;
+      let nextObjUrl: string | null = null;
+      if (nextKey.startsWith('act_') && blobCacheRef.current[rawNextSrc]) {
+        nextObjUrl = URL.createObjectURL(blobCacheRef.current[rawNextSrc]);
+        nextRenderSrc = nextObjUrl;
+      }
+
+      if (nextKey === 'act_drink_uwah') {
+        expandTimerRef.current = window.setTimeout(() => {
+          setExpandedFrame(true);
+        }, UWAH_EXPAND_DELAY_MS);
+        shrinkTimerRef.current = window.setTimeout(() => {
+          setExpandedFrame(false);
+        }, UWAH_SHRINK_DELAY_MS);
+      }
+
+      const previous = curSrcRef.current;
+      const oldPrevObjUrl = prevObjUrlRef.current;
+      prevObjUrlRef.current = activeObjUrlRef.current;
+      activeObjUrlRef.current = nextObjUrl;
+      curSrcRef.current = nextRenderSrc;
+
+      if (oldPrevObjUrl && oldPrevObjUrl !== prevObjUrlRef.current) {
+        URL.revokeObjectURL(oldPrevObjUrl);
+      }
+
+      if (previous && previous !== nextRenderSrc) {
+        setPrevSrc(previous);
+        setActiveSrc(nextRenderSrc);
+        setFadeIn(false);
+        setPlayNonce((n) => n + 1);
+        window.requestAnimationFrame(() => {
+          window.requestAnimationFrame(() => setFadeIn(true));
+        });
+        fadeTimerRef.current = window.setTimeout(() => {
+          setPrevSrc(null);
+          if (prevObjUrlRef.current) {
+            URL.revokeObjectURL(prevObjUrlRef.current);
+            prevObjUrlRef.current = null;
+          }
+        }, 240);
+      } else {
+        setPrevSrc(null);
+        if (prevObjUrlRef.current) {
+          URL.revokeObjectURL(prevObjUrlRef.current);
+          prevObjUrlRef.current = null;
+        }
+        setActiveSrc(nextRenderSrc);
+        setFadeIn(true);
+        setPlayNonce((n) => n + 1);
+      }
+    },
+    [clearFrameTimers],
+  );
 
   const clearChoreoTimers = useCallback(() => {
     if (stepTimerRef.current !== null) {
@@ -499,12 +580,21 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
       window.clearTimeout(settleTimerRef.current);
       settleTimerRef.current = null;
     }
-  }, []);
+    clearFrameTimers();
+  }, [clearFrameTimers]);
 
   useEffect(() => {
     return () => {
       clearChoreoTimers();
       if (fadeTimerRef.current !== null) window.clearTimeout(fadeTimerRef.current);
+      if (activeObjUrlRef.current) {
+        URL.revokeObjectURL(activeObjUrlRef.current);
+        activeObjUrlRef.current = null;
+      }
+      if (prevObjUrlRef.current) {
+        URL.revokeObjectURL(prevObjUrlRef.current);
+        prevObjUrlRef.current = null;
+      }
     };
   }, [clearChoreoTimers]);
 
@@ -610,6 +700,22 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
     clearChoreoTimers();
     const pool = POKE_LINES[character];
     const picked = pool[Math.floor(Math.random() * pool.length)];
+    if (character === 'femme' && picked.sprite === 'act_cheers') {
+      runTalkStep({ text: picked.text, sprite: 'act_cheers', readHoldMs: 1200 }, spriteMap, () => {
+        runTalkStep(
+          {
+            text: 'Glug... Uwah~!! Segar sekali! Oke, balik pantau SOC lagi~',
+            sprite: 'act_drink_uwah',
+            readHoldMs: 2700,
+          },
+          spriteMap,
+          () => {
+            scheduleNextChoreo(character, mode, lines, spriteMap, 1);
+          },
+        );
+      });
+      return;
+    }
     runTalkStep({ text: picked.text, sprite: picked.sprite, readHoldMs: 2600 }, spriteMap, () => {
       scheduleNextChoreo(character, mode, lines, spriteMap, 1);
     });
@@ -671,8 +777,8 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
 
   const spriteFrameCls =
     character === 'femme'
-      ? 'scale-[1.02] origin-bottom group-hover:scale-[1.05]'
-      : 'scale-[1.03] origin-bottom group-hover:scale-[1.06]';
+      ? 'h-[178px] w-auto max-w-none shrink-0 object-bottom origin-bottom group-hover:scale-[1.03]'
+      : 'w-full h-full object-contain object-bottom scale-[1.03] origin-bottom group-hover:scale-[1.06]';
 
   return (
     <SectionCard className="lg:col-span-6 h-full" title="Weekday Streak (WIB)">
@@ -680,8 +786,12 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
         <div className="space-y-3.5">
           <div className="flex flex-col sm:flex-row items-stretch gap-3.5">
             {/* Companion Monitor Frame */}
-            <div className="shrink-0 mx-auto sm:mx-0 w-[168px] h-[252px] rounded-xl border border-[var(--line-strong)] bg-[var(--mascot-bezel)] overflow-hidden flex flex-col shadow-xs">
-              <div className="relative z-10 px-2.5 py-1.5 bg-[var(--mascot-bezel-bar)] backdrop-blur-xs border-b border-[var(--line)] flex items-center justify-between gap-1 text-xs font-mono-tabular">
+            <div
+              className={`relative shrink-0 mx-auto sm:mx-0 h-[252px] rounded-xl bg-[var(--mascot-bezel)] overflow-hidden flex flex-col shadow-xs transition-[width] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
+                expandedFrame && character === 'femme' ? 'w-[288px] max-w-full' : 'w-[168px]'
+              }`}
+            >
+              <div className="relative z-20 px-2.5 py-1.5 bg-[var(--mascot-bezel-bar)] backdrop-blur-xs border-b border-[var(--line)] flex items-center justify-between gap-1 text-xs font-mono-tabular">
                 <span className="inline-flex items-center gap-1.5 font-bold tracking-wide text-[var(--text)] truncate">
                   <span className={`w-2 h-2 rounded-full shrink-0 ${dotCls}`} />
                   {charBadgeLabel}
@@ -703,32 +813,43 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
                 onClick={handlePoke}
                 title={`Klik ${charLabel} untuk menyapa`}
                 aria-label={`Maskot ${charLabel} — klik untuk interaksi`}
-                className="group relative flex-1 soc-screen-bg flex items-end justify-center overflow-hidden focus:outline-none focus:ring-2 focus:ring-inset focus:ring-[var(--ws-accent)] cursor-pointer"
+                className="group relative flex-1 soc-screen-bg flex items-end justify-center overflow-hidden rounded-b-xl focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--ws-accent)] cursor-pointer"
               >
                 <div
                   className={`absolute inset-x-3 bottom-4 h-36 rounded-full blur-2xl opacity-35 pointer-events-none transition-colors duration-300 ${glowCls}`}
                 />
                 {prevSrc && (
-                  <img
-                    src={prevSrc}
-                    alt=""
+                  <div
                     aria-hidden="true"
-                    draggable={false}
-                    className={`absolute inset-0 z-10 w-full h-full object-contain object-bottom transition-opacity duration-200 ease-out pointer-events-none select-none ${spriteFrameCls} ${
-                      fadeIn ? 'opacity-0' : 'opacity-100'
-                    }`}
-                  />
+                    className="pointer-events-none absolute inset-0 z-10 flex items-end justify-center"
+                  >
+                    <img
+                      src={prevSrc}
+                      alt=""
+                      aria-hidden="true"
+                      draggable={false}
+                      className={`transition-opacity duration-200 ease-out pointer-events-none select-none ${spriteFrameCls} ${
+                        fadeIn ? 'opacity-0' : 'opacity-100'
+                      }`}
+                    />
+                  </div>
                 )}
                 <img
                   key={`${playNonce}:${activeSrc}`}
                   src={activeSrc}
                   alt={`${charLabel} SOC Companion`}
                   draggable={false}
-                  className={`relative z-20 w-full h-full object-contain object-bottom transition-[opacity,transform] duration-200 ease-out select-none ${spriteFrameCls} ${
+                  className={`relative z-20 transition-[opacity,transform] duration-200 ease-out select-none ${spriteFrameCls} ${
                     fadeIn ? 'opacity-100' : 'opacity-0'
                   }`}
                 />
               </button>
+
+              {/* Bezel border overlay sits ABOVE character (z-30) so sprite is cleanly overlapped/clipped */}
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute inset-0 z-30 rounded-xl border border-[var(--line-strong)]"
+              />
             </div>
 
             {/* Centered Speech Bubble + Streak Counter */}

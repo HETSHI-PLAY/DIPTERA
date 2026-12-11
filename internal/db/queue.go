@@ -251,23 +251,27 @@ func EnqueueBatch(ctx context.Context, pool *pgxpool.Pool, batch EnqueueBatchInp
 			continue
 		}
 
+		alertCount := CountRawAlerts(rawAlert)
+		if alertCount < 1 {
+			alertCount = 1
+		}
 		_, _ = pool.Exec(ctx, `
 			INSERT INTO pipeline_step_logs (run_id, step_key, attempt, status, gpu_used, input_redacted_json)
 			VALUES ($1, 'intake_queued', 1, 'ok', $2, $3::jsonb)`,
-			runID, gpu, fmt.Sprintf(`{"tenant":%q,"alertBytes":%d}`, tenant, len(rawAlert)),
+			runID, gpu, fmt.Sprintf(`{"tenant":%q,"alertBytes":%d,"alertCount":%d}`, tenant, len(rawAlert), alertCount),
 		)
 
 		if actorID != "" {
 			todayWIB := time.Now().In(wibLocation()).Format("2006-01-02")
 			_, _ = pool.Exec(ctx, `
 				INSERT INTO user_activity_days (user_id, activity_date, workspace, alerts_submitted, cases_created)
-				VALUES ($1, $2, $3, 1, 1)
+				VALUES ($1, $2, $3, $4, 1)
 				ON CONFLICT (user_id, activity_date, workspace)
 				DO UPDATE SET
-					alerts_submitted = user_activity_days.alerts_submitted + 1,
+					alerts_submitted = user_activity_days.alerts_submitted + $4,
 					cases_created = user_activity_days.cases_created + 1,
 					updated_at = NOW()`,
-				actorID, todayWIB, ws,
+				actorID, todayWIB, ws, alertCount,
 			)
 		}
 
@@ -382,6 +386,75 @@ func ComputeAlertFingerprint(rawAlert string) string {
 	norm := strings.Join(strings.Fields(rawAlert), " ")
 	sum := sha256.Sum256([]byte(norm))
 	return hex.EncodeToString(sum[:])
+}
+
+// CountRawAlerts returns the number of individual alert events enclosed in a raw payload
+// (supporting OpenSearch hits.hits, JSON arrays, single JSON objects, sequential JSON streams,
+// NDJSON lines, and plain-text fallback).
+func CountRawAlerts(raw string) int {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+
+	var single any
+	if err := json.Unmarshal([]byte(trimmed), &single); err == nil {
+		return countJSONAlertObjects(single)
+	}
+
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	count := 0
+	streamOK := true
+	for dec.More() {
+		var val any
+		if err := dec.Decode(&val); err != nil {
+			streamOK = false
+			break
+		}
+		count += countJSONAlertObjects(val)
+	}
+
+	if !streamOK || count == 0 {
+		salvaged := 0
+		for _, line := range strings.Split(trimmed, "\n") {
+			lt := strings.TrimSpace(line)
+			if lt == "" || (!strings.HasPrefix(lt, "{") && !strings.HasPrefix(lt, "[")) {
+				continue
+			}
+			var val any
+			if err := json.Unmarshal([]byte(lt), &val); err == nil {
+				salvaged += countJSONAlertObjects(val)
+			}
+		}
+		if salvaged > count {
+			count = salvaged
+		}
+	}
+
+	if count > 0 {
+		return count
+	}
+	return 1
+}
+
+func countJSONAlertObjects(val any) int {
+	switch tv := val.(type) {
+	case []any:
+		total := 0
+		for _, item := range tv {
+			total += countJSONAlertObjects(item)
+		}
+		return total
+	case map[string]any:
+		if hitsWrap, ok := tv["hits"].(map[string]any); ok {
+			if hitList, ok := hitsWrap["hits"].([]any); ok {
+				return len(hitList)
+			}
+		}
+		return 1
+	default:
+		return 0
+	}
 }
 
 func normalizeGPUID(raw string) string {

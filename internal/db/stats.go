@@ -252,3 +252,78 @@ func GetStats(ctx context.Context, pool *pgxpool.Pool, workspace, period string,
 		"recentActivities": recent,
 	}, nil
 }
+
+// ReconcileV3AlertCounts idempotently recomputes per-user daily alert counts from stored
+// pipeline_runs payloads so historical multi-alert cases are not undercounted as 1 alert/case.
+func ReconcileV3AlertCounts(ctx context.Context, pool *pgxpool.Pool) (int, error) {
+	if pool == nil {
+		return 0, nil
+	}
+	type dayKey struct {
+		userID    string
+		dayWIB    string
+		workspace string
+	}
+	rows, err := pool.Query(ctx, `
+		SELECT created_by_user_id,
+		       to_char(created_at AT TIME ZONE 'Asia/Jakarta', 'YYYY-MM-DD') AS day_wib,
+		       workspace,
+		       COALESCE(raw_alert, '')
+		FROM pipeline_runs
+		WHERE COALESCE(created_by_user_id, '') <> ''`)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+
+	alertTotals := make(map[dayKey]int)
+	caseTotals := make(map[dayKey]int)
+	for rows.Next() {
+		var uid, dayWIB, ws, rawAlert string
+		if err := rows.Scan(&uid, &dayWIB, &ws, &rawAlert); err != nil {
+			return 0, err
+		}
+		k := dayKey{
+			userID:    strings.TrimSpace(uid),
+			dayWIB:    strings.TrimSpace(dayWIB),
+			workspace: NormalizeWorkspace(ws),
+		}
+		if k.userID == "" || k.dayWIB == "" {
+			continue
+		}
+		cnt := CountRawAlerts(rawAlert)
+		if cnt < 1 {
+			cnt = 1
+		}
+		alertTotals[k] += cnt
+		caseTotals[k]++
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+
+	updated := 0
+	for k, alerts := range alertTotals {
+		cases := caseTotals[k]
+		tag, err := pool.Exec(ctx, `
+			INSERT INTO user_activity_days (user_id, activity_date, workspace, alerts_submitted, cases_created)
+			VALUES ($1, $2, $3, $4, $5)
+			ON CONFLICT (user_id, activity_date, workspace)
+			DO UPDATE SET
+				alerts_submitted = GREATEST(user_activity_days.alerts_submitted, $4),
+				cases_created = GREATEST(user_activity_days.cases_created, $5),
+				updated_at = CASE
+					WHEN user_activity_days.alerts_submitted < $4 OR user_activity_days.cases_created < $5 THEN NOW()
+					ELSE user_activity_days.updated_at
+				END`,
+			k.userID, k.dayWIB, k.workspace, alerts, cases,
+		)
+		if err != nil {
+			return updated, err
+		}
+		if tag.RowsAffected() > 0 {
+			updated++
+		}
+	}
+	return updated, nil
+}
