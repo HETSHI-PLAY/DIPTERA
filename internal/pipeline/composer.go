@@ -393,7 +393,7 @@ func ComposeACADReport(vars ComposeVars, stage3Raw, stage2Raw string) ComposeRes
 		"severity":                 lockedSevUpper,
 		"report_creation_time_wib": NowWIBFormatted(),
 		"organization_name":        nonEmptyStr(vars.OrganizationName, nonEmptyStr(vars.CaseContext.Tenant, "Tenant")),
-		"affected_agent_header":    "`" + vars.CaseContext.Host + "`",
+		"affected_agent_header":    FormatDisplayAgentHeader(vars.CaseContext, vars.Batch),
 		"classification":           classification,
 		"case_status":              "Closed",
 		"incident_summary":         summary,
@@ -490,7 +490,7 @@ func renderACADHeader(headerTpl string, vars ComposeVars, classification string)
 		"severity":                 sevUpper,
 		"report_creation_time_wib": NowWIBFormatted(),
 		"case_status":              "Closed",
-		"affected_agent_header":    "`" + vars.CaseContext.Host + "`",
+		"affected_agent_header":    FormatDisplayAgentHeader(vars.CaseContext, vars.Batch),
 		"classification":           classification,
 	})
 }

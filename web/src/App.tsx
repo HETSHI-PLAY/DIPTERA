@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { lazy, Suspense, useCallback, useEffect, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { AccountModal } from './components/auth/AccountModal';
 import { LoginView } from './components/auth/LoginView';
 import { ActorQuickDrawer } from './components/drawers/ActorQuickDrawer';
@@ -21,7 +21,7 @@ import {
 } from './lib/api';
 import { createEmptyDraft, loadDrafts, saveDrafts } from './lib/draftsDb';
 import { useAppRouter } from './lib/router';
-import { useDipteraSSE, type SSEConsoleLogEvent } from './lib/sse';
+import { useDipteraSSE, type SSEApprovalNotification, type SSEConsoleLogEvent } from './lib/sse';
 
 const QueueView = lazy(() => import('./views/QueueView').then((m) => ({ default: m.QueueView })));
 const HistoryView = lazy(() => import('./views/HistoryView').then((m) => ({ default: m.HistoryView })));
@@ -73,6 +73,7 @@ export function App() {
   const [actorInitialQuery, setActorInitialQuery] = useState<string>(() => route.query ?? '');
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const [liveConsoleEntries, setLiveConsoleEntries] = useState<SSEConsoleLogEvent[]>([]);
+  const seenNotifRef = useRef<Map<string, number>>(new Map());
 
   useEffect(() => {
     if (route.nav === 'actors' && route.query !== undefined) {
@@ -80,13 +81,23 @@ export function App() {
     }
   }, [route.nav, route.query]);
 
-  const pushToast = useCallback((tone: ToastItem['tone'], text: string) => {
-    const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-    setToasts((prev) => [...prev.slice(-3), { id, tone, text }]);
-    window.setTimeout(() => {
-      setToasts((prev) => prev.filter((x) => x.id !== id));
-    }, 4500);
-  }, []);
+  const pushToast = useCallback(
+    (
+      tone: ToastItem['tone'],
+      text: string,
+      opts?: { title?: string; actionLabel?: string; onAction?: () => void; durationMs?: number },
+    ) => {
+      const id = `${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      setToasts((prev) => [
+        ...prev.slice(-3),
+        { id, tone, text, title: opts?.title, actionLabel: opts?.actionLabel, onAction: opts?.onAction },
+      ]);
+      window.setTimeout(() => {
+        setToasts((prev) => prev.filter((x) => x.id !== id));
+      }, opts?.durationMs ?? 5500);
+    },
+    [],
+  );
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -165,7 +176,57 @@ export function App() {
     setLiveConsoleEntries((prev) => [entry, ...prev].slice(0, 100));
   }, []);
 
-  useDipteraSSE(isAuthenticated, handleConsoleEvent);
+  const handleApprovalEvent = useCallback(
+    (ev: SSEApprovalNotification) => {
+      const dedupKey = `${ev.eventType}:${ev.approvalId || ev.runId || ''}:${ev.decision || ''}`;
+      const now = Date.now();
+      const prevAt = seenNotifRef.current.get(dedupKey);
+      if (prevAt && now - prevAt < 4000) return;
+      seenNotifRef.current.set(dedupKey, now);
+
+      const wsTarget = ev.workspace === 'soc' ? 'soc' : ev.workspace === 'asoc' ? 'asoc' : undefined;
+      const openApproval = ev.approvalId
+        ? () => {
+            if (wsTarget) setWorkspace(wsTarget);
+            navigate('approvals', { approvalId: ev.approvalId });
+          }
+        : undefined;
+
+      const caseLabel = `${ev.irisCaseId ? `#${ev.irisCaseId} - ` : ''}${ev.caseName || ev.tenant || ev.approvalId || 'Case'}`;
+
+      if (ev.eventType === 'approval.created') {
+        pushToast('success', 'Otomatis dihapus dari daftar Antrian karena sudah masuk Approval.', {
+          title: `Case selesai & masuk Approval (${ev.tenant || (ev.workspace || 'SOC').toUpperCase()})`,
+          actionLabel: openApproval ? 'Buka Approval' : undefined,
+          onAction: openApproval,
+          durationMs: 7500,
+        });
+        return;
+      }
+
+      if (ev.decision === 'approved') {
+        pushToast('success', `${caseLabel} — delivery post-approval dilanjutkan.`, {
+          title: 'Approval disetujui',
+          durationMs: 6500,
+        });
+      } else if (ev.decision === 'cancelled') {
+        pushToast('info', `${caseLabel} — dihentikan di Approval (DFIR-IRIS dipertahankan).`, {
+          title: 'Case dibatalkan',
+          durationMs: 6500,
+        });
+      } else if (ev.decision === 'rejected') {
+        pushToast('error', `${caseLabel} — ${ev.reason || 'Perlu perbaikan'}`, {
+          title: 'Approval ditolak',
+          actionLabel: openApproval ? 'Buka Approval' : undefined,
+          onAction: openApproval,
+          durationMs: 7500,
+        });
+      }
+    },
+    [navigate, pushToast],
+  );
+
+  useDipteraSSE(isAuthenticated, handleConsoleEvent, handleApprovalEvent);
 
   const handleRepeatFromMeta = useCallback(
     async (meta: { workspace?: string; tenant?: string; ticketNumber?: string; irisCaseId?: string }) => {
@@ -252,15 +313,6 @@ export function App() {
         onOpenAccount={() => setAccountModalOpen(true)}
         onOpenQuickSearch={() => setQuickSearchOpen(true)}
         onLogout={() => void handleLogout()}
-      />
-
-      <RejectionBanner
-        items={rejectionsQ.data?.items ?? []}
-        onOpenApproval={(approvalId, ws) => {
-          if (ws === 'asoc' || ws === 'soc') setWorkspace(ws);
-          navigate('approvals', { approvalId });
-        }}
-        onToast={pushToast}
       />
 
       <div className="flex-1 flex flex-col lg:flex-row">
@@ -383,7 +435,21 @@ export function App() {
 
       <ActorQuickDrawer ipQuery={inspectIP} onClose={() => setInspectIP(null)} />
       <RunInspectorDrawer runId={inspectRunId} onClose={() => setInspectRunId(null)} onToast={pushToast} />
-      <ToastStack toasts={toasts} onDismiss={(id) => setToasts((prev) => prev.filter((x) => x.id !== id))} />
+      <div className="fixed bottom-4 right-4 z-50 w-[390px] max-w-[calc(100vw-2rem)] flex flex-col gap-2.5 pointer-events-none">
+        <RejectionBanner
+          items={rejectionsQ.data?.items ?? []}
+          onOpenApproval={(approvalId, ws) => {
+            if (ws === 'asoc' || ws === 'soc') setWorkspace(ws);
+            navigate('approvals', { approvalId });
+          }}
+          onToast={pushToast}
+        />
+        <ToastStack
+          embedded
+          toasts={toasts}
+          onDismiss={(id) => setToasts((prev) => prev.filter((x) => x.id !== id))}
+        />
+      </div>
     </div>
     </>
   );

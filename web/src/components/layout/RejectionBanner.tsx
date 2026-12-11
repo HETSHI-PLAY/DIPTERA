@@ -58,122 +58,127 @@ export function RejectionBanner({
     const r = items[0];
     const busy = resolvingIds.includes(r.id);
     return (
-      <div className="border-b border-[var(--rose-line)] bg-[var(--rose-bg)]">
-        <div className="max-w-[1440px] mx-auto px-4 lg:px-6 py-2 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2 text-xs text-[var(--rose)] min-w-0 flex-1">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span className="font-bold font-mono-tabular uppercase shrink-0">[{r.workspace}]</span>
-            <span className="font-semibold truncate">{r.caseName || r.tenant || r.id}</span>
-            <span className="text-[var(--text-2)] truncate hidden sm:inline">
-              — {getReason(r)} (oleh {getReviewer(r)})
-            </span>
+      <div className="pointer-events-auto rounded-xl border border-[var(--rose-line)] bg-[var(--surface-solid)] backdrop-blur-xl px-3.5 py-3 shadow-[0_12px_32px_rgba(244,63,94,0.16)] space-y-2">
+        <div className="flex items-start gap-2 text-xs">
+          <AlertCircle className="w-4 h-4 text-[var(--rose)] shrink-0 mt-0.5" />
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <div className="font-bold text-[13px] text-[var(--rose)] leading-snug">
+              Approval ditolak [{r.workspace.toUpperCase()}]
+            </div>
+            <div className="font-semibold text-[var(--text)] line-clamp-2">
+              {r.caseName || r.tenant || r.id}
+            </div>
+            <div className="text-[var(--text-2)] line-clamp-2">
+              {getReason(r)} <span className="text-[var(--muted)]">(oleh {getReviewer(r)})</span>
+            </div>
           </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            {onOpenApproval && r.approvalId && (
-              <button
-                type="button"
-                onClick={() => onOpenApproval(r.approvalId!, r.workspace)}
-                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--rose-line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text)]"
-              >
-                <ExternalLink className="w-3 h-3" />
-                Buka
-              </button>
-            )}
+        </div>
+        <div className="flex items-center justify-end gap-1.5">
+          {onOpenApproval && r.approvalId && (
             <button
               type="button"
-              disabled={busy}
-              onClick={() => singleMut.mutate(r.id)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--rose-line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text)] disabled:opacity-50"
+              onClick={() => onOpenApproval(r.approvalId!, r.workspace)}
+              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text)]"
             >
-              <CheckCheck className="w-3.5 h-3.5 text-[var(--green)]" />
-              {busy ? 'Menyimpan...' : 'Tandai Selesai'}
+              <ExternalLink className="w-3 h-3" />
+              Buka Approval
             </button>
-          </div>
+          )}
+          <button
+            type="button"
+            disabled={busy}
+            onClick={() => singleMut.mutate(r.id)}
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--rose-line)] bg-[var(--rose-bg)] hover:opacity-90 text-xs font-semibold text-[var(--text)] disabled:opacity-50"
+          >
+            <CheckCheck className="w-3.5 h-3.5 text-[var(--green)]" />
+            {busy ? 'Menyimpan...' : 'Tandai Selesai'}
+          </button>
         </div>
       </div>
     );
   }
 
   return (
-    <div className="border-b border-[var(--rose-line)] bg-[var(--rose-bg)]">
-      <div className="max-w-[1440px] mx-auto px-4 lg:px-6 py-2 space-y-2">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2 text-xs text-[var(--rose)] min-w-0">
-            <AlertCircle className="w-4 h-4 shrink-0" />
-            <span className="font-bold">
+    <div className="pointer-events-auto rounded-xl border border-[var(--rose-line)] bg-[var(--surface-solid)] backdrop-blur-xl px-3.5 py-3 shadow-[0_12px_32px_rgba(244,63,94,0.16)] space-y-2">
+      <div className="flex items-start justify-between gap-2">
+        <div className="flex items-start gap-2 text-xs min-w-0">
+          <AlertCircle className="w-4 h-4 text-[var(--rose)] shrink-0 mt-0.5" />
+          <div className="min-w-0">
+            <div className="font-bold text-[13px] text-[var(--rose)]">
               {items.length} laporan ditolak belum diselesaikan
-            </span>
-            <span className="text-[var(--text-2)] truncate hidden md:inline">
-              — terbaru: [{items[0].workspace.toUpperCase()}] {items[0].caseName || items[0].tenant || items[0].id}
-            </span>
-          </div>
-          <div className="flex items-center gap-1.5 shrink-0">
-            <button
-              type="button"
-              onClick={() => setExpanded((v) => !v)}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--rose-line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text)]"
-            >
-              {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-              {expanded ? 'Tutup Daftar' : `Lihat Semua (${items.length})`}
-            </button>
-            <button
-              type="button"
-              disabled={bulkMut.isPending}
-              onClick={() => bulkMut.mutate(items.map((x) => x.id))}
-              className="inline-flex items-center gap-1 px-2.5 py-1 rounded-md border border-[var(--rose-line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text)] disabled:opacity-50"
-            >
-              <CheckCheck className="w-3.5 h-3.5 text-[var(--green)]" />
-              {bulkMut.isPending ? 'Menyelesaikan...' : 'Tandai Semua Selesai'}
-            </button>
+            </div>
+            <div className="text-[var(--text-2)] truncate">
+              [{items[0].workspace.toUpperCase()}] {items[0].caseName || items[0].tenant || items[0].id}
+            </div>
           </div>
         </div>
+      </div>
 
-        {expanded && (
-          <div className="max-h-60 overflow-y-auto rounded-lg border border-[var(--rose-line)] bg-[var(--surface)] divide-y divide-[var(--line)]">
-            {items.map((r) => {
-              const busy = resolvingIds.includes(r.id) || bulkMut.isPending;
-              return (
-                <div key={r.id} className="px-3 py-2 flex items-center justify-between gap-3">
-                  <div className="min-w-0 flex-1 text-xs">
-                    <div className="flex items-center gap-2 min-w-0">
-                      <span className="font-bold font-mono-tabular uppercase text-[var(--rose)] shrink-0">
-                        [{r.workspace}]
-                      </span>
-                      <span className="font-semibold text-[var(--text)] truncate">
-                        {r.caseName || r.tenant || r.id}
-                      </span>
-                    </div>
-                    <div className="text-[var(--text-2)] truncate mt-0.5">
-                      {getReason(r)} <span className="text-[var(--muted)]">(oleh {getReviewer(r)})</span>
-                    </div>
+      <div className="flex items-center justify-end gap-1.5">
+        <button
+          type="button"
+          onClick={() => setExpanded((v) => !v)}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text)]"
+        >
+          {expanded ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
+          {expanded ? 'Tutup' : `Lihat (${items.length})`}
+        </button>
+        <button
+          type="button"
+          disabled={bulkMut.isPending}
+          onClick={() => bulkMut.mutate(items.map((x) => x.id))}
+          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--rose-line)] bg-[var(--rose-bg)] hover:opacity-90 text-xs font-semibold text-[var(--text)] disabled:opacity-50"
+        >
+          <CheckCheck className="w-3.5 h-3.5 text-[var(--green)]" />
+          {bulkMut.isPending ? 'Menyimpan...' : 'Selesaikan Semua'}
+        </button>
+      </div>
+
+      {expanded && (
+        <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--rose-line)] bg-[var(--surface)] divide-y divide-[var(--line)]">
+          {items.map((r) => {
+            const busy = resolvingIds.includes(r.id) || bulkMut.isPending;
+            return (
+              <div key={r.id} className="px-2.5 py-2 space-y-1.5">
+                <div className="min-w-0 text-xs">
+                  <div className="flex items-center gap-1.5 min-w-0">
+                    <span className="font-bold font-mono-tabular uppercase text-[var(--rose)] shrink-0">
+                      [{r.workspace}]
+                    </span>
+                    <span className="font-semibold text-[var(--text)] truncate">
+                      {r.caseName || r.tenant || r.id}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1.5 shrink-0">
-                    {onOpenApproval && r.approvalId && (
-                      <button
-                        type="button"
-                        onClick={() => onOpenApproval(r.approvalId!, r.workspace)}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text)]"
-                      >
-                        <ExternalLink className="w-3 h-3" />
-                        Buka
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      disabled={busy}
-                      onClick={() => singleMut.mutate(r.id)}
-                      className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-[var(--rose-line)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text)] disabled:opacity-50"
-                    >
-                      <CheckCheck className="w-3.5 h-3.5 text-[var(--green)]" />
-                      {resolvingIds.includes(r.id) ? '...' : 'Selesai'}
-                    </button>
+                  <div className="text-[var(--text-2)] truncate">
+                    {getReason(r)} <span className="text-[var(--muted)]">(oleh {getReviewer(r)})</span>
                   </div>
                 </div>
-              );
-            })}
-          </div>
-        )}
-      </div>
+                <div className="flex items-center justify-end gap-1.5">
+                  {onOpenApproval && r.approvalId && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenApproval(r.approvalId!, r.workspace)}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[11px] font-medium text-[var(--text)]"
+                    >
+                      <ExternalLink className="w-3 h-3" />
+                      Buka
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    disabled={busy}
+                    onClick={() => singleMut.mutate(r.id)}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--rose-line)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[11px] font-medium text-[var(--text)] disabled:opacity-50"
+                  >
+                    <CheckCheck className="w-3 h-3 text-[var(--green)]" />
+                    {resolvingIds.includes(r.id) ? '...' : 'Selesai'}
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
     </div>
   );
 }

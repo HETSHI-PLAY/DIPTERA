@@ -597,8 +597,29 @@ func (s *Service) Decide(ctx context.Context, id string, in DecideInput, actorID
 				IPAddress:    ip,
 			})
 		}
+		if _, rejErr := s.pool.Exec(ctx, `
+			UPDATE rejections
+			SET status = 'completed',
+			    completed_by_user_id = $1,
+			    completed_by = $2,
+			    updated_at = NOW()
+			WHERE (approval_id = $3 OR ($4 <> '' AND job_id = $4))
+			  AND status = 'open'`, nullIfEmptyStr(actorID), nonEmptyStr(actorName, "Reviewer"), id, cur.JobID); rejErr != nil && s.console != nil {
+			s.console.Log("warn", "approval", fmt.Sprintf("Gagal menutup rejection terkait approval %s: %v", id, rejErr), map[string]any{"approvalId": id})
+		}
 		if s.sseHub != nil {
-			s.sseHub.Publish("approval.decided", map[string]any{"approvalId": id, "decision": "approved", "runId": cur.JobID})
+			s.sseHub.Publish("approval.decided", map[string]any{
+				"approvalId": id,
+				"decision":   "approved",
+				"status":     "approved",
+				"runId":      cur.JobID,
+				"irisCaseId": cur.IRISCaseID,
+				"caseName":   cur.CaseName,
+				"tenant":     cur.Tenant,
+				"workspace":  cur.Workspace,
+				"decidedBy":  nonEmptyStr(actorName, "Reviewer"),
+			})
+			s.sseHub.Publish("rejection.updated", map[string]any{"approvalId": id, "status": "completed"})
 		}
 
 		if cur.JobID != "" && s.delivery != nil {
@@ -653,7 +674,18 @@ func (s *Service) Decide(ctx context.Context, id string, in DecideInput, actorID
 		})
 	}
 	if s.sseHub != nil {
-		s.sseHub.Publish("approval.decided", map[string]any{"approvalId": id, "decision": "rejected", "runId": cur.JobID})
+		s.sseHub.Publish("approval.decided", map[string]any{
+			"approvalId": id,
+			"decision":   "rejected",
+			"status":     "rejected",
+			"runId":      cur.JobID,
+			"irisCaseId": cur.IRISCaseID,
+			"caseName":   cur.CaseName,
+			"tenant":     cur.Tenant,
+			"workspace":  cur.Workspace,
+			"decidedBy":  nonEmptyStr(actorName, "Reviewer"),
+			"reason":     strings.TrimSpace(in.Reason),
+		})
 		s.sseHub.Publish("rejection.created", map[string]any{"approvalId": id, "rejectionId": safeRejID(rej), "reason": in.Reason})
 	}
 	return s.Get(ctx, id)
@@ -936,10 +968,16 @@ func (s *Service) CancelCase(ctx context.Context, id, confirmPhrase, actorID, ac
 		UPDATE history_entries
 		SET status = 'cancelled', completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
 		WHERE id = $1 OR approval_id = $2`, cur.JobID, id)
-	_, _ = s.pool.Exec(ctx, `
+	if _, rejErr := s.pool.Exec(ctx, `
 		UPDATE rejections
-		SET status = 'resolved', resolved_at = NOW()
-		WHERE approval_id = $1 AND status = 'open'`, id)
+		SET status = 'completed',
+		    completed_by_user_id = $1,
+		    completed_by = $2,
+		    updated_at = NOW()
+		WHERE (approval_id = $3 OR ($4 <> '' AND job_id = $4))
+		  AND status = 'open'`, nullIfEmptyStr(actorID), nonEmptyStr(actorName, "Analyst"), id, cur.JobID); rejErr != nil && s.console != nil {
+		s.console.Log("warn", "approval", fmt.Sprintf("Gagal menutup notifikasi rejection saat cancel approval %s: %v", id, rejErr), map[string]any{"approvalId": id})
+	}
 
 	if s.audit != nil {
 		_ = s.audit.Record(ctx, audit.Entry{
@@ -956,9 +994,20 @@ func (s *Service) CancelCase(ctx context.Context, id, confirmPhrase, actorID, ac
 		})
 	}
 	if s.sseHub != nil {
-		s.sseHub.Publish("approval.decided", map[string]any{"approvalId": id, "decision": "cancelled", "status": "cancelled", "irisCaseId": cur.IRISCaseID})
+		s.sseHub.Publish("approval.decided", map[string]any{
+			"approvalId": id,
+			"decision":   "cancelled",
+			"status":     "cancelled",
+			"runId":      cur.JobID,
+			"irisCaseId": cur.IRISCaseID,
+			"caseName":   cur.CaseName,
+			"tenant":     cur.Tenant,
+			"workspace":  cur.Workspace,
+			"decidedBy":  nonEmptyStr(actorName, "Analyst"),
+			"reason":     reasonText,
+		})
 		s.sseHub.Publish("queue.updated", map[string]any{"runId": cur.JobID, "status": "cancelled"})
-		s.sseHub.Publish("rejection.updated", map[string]any{"approvalId": id, "status": "resolved"})
+		s.sseHub.Publish("rejection.updated", map[string]any{"approvalId": id, "status": "completed"})
 	}
 	return map[string]any{
 		"ok":              true,

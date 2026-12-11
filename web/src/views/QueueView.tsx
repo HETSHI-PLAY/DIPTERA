@@ -107,7 +107,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
   const [collapsedMap, setCollapsedMap] = useState<Record<string, boolean>>({});
   const [menuOpen, setMenuOpen] = useState(false);
   const [purgeOpen, setPurgeOpen] = useState(false);
-  const [hideFinishedRuns, setHideFinishedRuns] = useState(false);
+  const [hideFinishedRuns, setHideFinishedRuns] = useState(true);
   const menuRef = useRef<HTMLDivElement>(null);
 
   const gpusQ = useQuery({ queryKey: ['gpus'], queryFn: listGPUs, refetchInterval: 10000 });
@@ -485,8 +485,11 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
   const queuedCount = wsRuns.filter((r) => r.status === 'queued').length;
   const totalQueuedAll = runs.filter((r) => r.status === 'queued').length;
 
+  const finishedRunCount = runs.filter((r) =>
+    ['completed', 'waiting_approval', 'approved', 'rejected', 'cancelled', 'deleted'].includes(r.status),
+  ).length;
   const visibleRuns = hideFinishedRuns
-    ? runs.filter((r) => !['completed', 'waiting_approval', 'approved', 'cancelled', 'deleted'].includes(r.status))
+    ? runs.filter((r) => !['completed', 'waiting_approval', 'approved', 'rejected', 'cancelled', 'deleted'].includes(r.status))
     : runs;
 
   const allCollapsed = drafts.length > 0 && drafts.every((d) => collapsedMap[d.id]);
@@ -1154,14 +1157,23 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
       <SectionCard
         title="Antrean Server"
         action={
-          <div className="flex items-center gap-2 text-xs font-mono-tabular">
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono-tabular">
+            {finishedRunCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setHideFinishedRuns((v) => !v)}
+                className="px-2.5 py-0.5 rounded-full border border-[var(--line)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-[var(--text-2)] font-sans font-medium"
+              >
+                {hideFinishedRuns ? `Tampilkan Selesai/Batal (${finishedRunCount})` : 'Sembunyikan Selesai/Batal'}
+              </button>
+            )}
             {failsafe?.halted ? (
               <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--rose-bg)] text-[var(--rose)] border border-[var(--rose-line)] font-semibold">
                 <Pause className="w-3 h-3" />
                 Dihentikan
               </span>
             ) : (
-              <span className="text-[var(--muted)]">{visibleRuns.length} job ditampilkan</span>
+              <span className="text-[var(--muted)]">{visibleRuns.length} job aktif</span>
             )}
           </div>
         }

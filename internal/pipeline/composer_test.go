@@ -58,3 +58,43 @@ func TestComposeACADReportStageFallbackAndTemplates(t *testing.T) {
 		t.Fatalf("unexpected deterministic fallback: src=%s", fb.AISource)
 	}
 }
+
+func TestBuildChronologyRowsN8NParity(t *testing.T) {
+	// Exact Gambar 4 parity: 209.38.248.17 (1x -> /graphql/api, 404) + 34.150.86.198 (2x -> /, 400)
+	// Targeting agent "server-wicida" (157.245.206.186) under tenant "wicida". Tenant name must NEVER appear in Target column.
+	raw := `[
+		{"_id":"ev1","timestamp":"2026-12-11T08:31:34+07:00","rule":{"id":"31101","level":5,"description":"Web server 400 error code."},"agent":{"id":"007","name":"server-wicida","ip":"157.245.206.186"},"data":{"srcip":"209.38.248.17","dstip":"157.245.206.186","url":"/graphql/api","status":"404"}},
+		{"_id":"ev2","timestamp":"2026-12-11T07:53:58+07:00","rule":{"id":"31101","level":10,"description":"Web server 400 error code."},"agent":{"id":"007","name":"server-wicida","ip":"157.245.206.186"},"data":{"srcip":"34.150.86.198","dstip":"157.245.206.186","url":"/","status":"400"}},
+		{"_id":"ev3","timestamp":"2026-12-11T07:53:58+07:00","rule":{"id":"31101","level":10,"description":"Web server 400 error code."},"agent":{"id":"007","name":"server-wicida","ip":"157.245.206.186"},"data":{"srcip":"34.150.86.198","dstip":"157.245.206.186","url":"/","status":"400"}}
+	]`
+	batch, err := ParseRawAlerts(raw)
+	if err != nil {
+		t.Fatalf("ParseRawAlerts failed: %v", err)
+	}
+	clsCtx := ClassifyBatch("wicida", batch, 0)
+	origin := ClassifySourceAddresses(batch.SourceIPs, batch.TargetIPs)
+
+	rows := BuildChronologyRows(clsCtx, batch)
+	expected1 := "| 11/12/2026 08:31:34 WIB | 209.38.248.17 | 157.245.206.186 | 404 | 1 event berindikasi pemindaian endpoint web: `/graphql/api` (1x). |"
+	expected2 := "| 11/12/2026 07:53:58 WIB s/d 11/12/2026 07:53:58 WIB | 34.150.86.198 | 157.245.206.186 | 400 | 2 event berindikasi pemindaian endpoint web: `/` (2x). |"
+	if !strings.Contains(rows, expected1) {
+		t.Fatalf("row 1 mismatch.\nwant: %s\ngot:\n%s", expected1, rows)
+	}
+	if !strings.Contains(rows, expected2) {
+		t.Fatalf("row 2 mismatch.\nwant: %s\ngot:\n%s", expected2, rows)
+	}
+	if strings.Contains(strings.ToLower(rows), "wicida") || strings.Contains(rows, "`209.38.248.17`") {
+		t.Fatalf("chronology must use raw IP without backticks and never leak tenant name into Target:\n%s", rows)
+	}
+
+	detail := BuildDetailAlertRows(clsCtx, batch, origin)
+	if !strings.Contains(detail, "| Level | 10 |") {
+		t.Fatalf("expected numeric level 10 in detail table, got:\n%s", detail)
+	}
+	if !strings.Contains(detail, "| Agent Terdampak | server-wicida (IP: 157.245.206.186) |") {
+		t.Fatalf("expected n8n plain Agent Terdampak, got:\n%s", detail)
+	}
+	if hdr := FormatDisplayAgentHeader(clsCtx, batch); hdr != "server-wicida" {
+		t.Fatalf("expected plain header agent server-wicida without backticks, got %q", hdr)
+	}
+}

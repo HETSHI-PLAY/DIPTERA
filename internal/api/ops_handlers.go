@@ -278,6 +278,7 @@ func handleQueueCancel(deps Dependencies) http.HandlerFunc {
 			return
 		}
 		id := chi.URLParam(r, "id")
+		user := auth.UserFromContext(r.Context())
 		if deps.Worker != nil {
 			deps.Worker.CancelActiveRun(id)
 		}
@@ -290,8 +291,21 @@ func handleQueueCancel(deps Dependencies) http.HandlerFunc {
 			writeError(w, &auth.APIError{Status: http.StatusNotFound, Message: "Job antrean aktif tidak ditemukan"})
 			return
 		}
+		var actorID, actorName string
+		if user != nil {
+			actorID = user.ID
+			actorName = user.DisplayName
+		}
+		_, _ = deps.Pool.Exec(r.Context(), `
+			UPDATE rejections
+			SET status = 'completed',
+			    completed_by_user_id = NULLIF($1,''),
+			    completed_by = NULLIF($2,''),
+			    updated_at = NOW()
+			WHERE job_id = $3 AND status = 'open'`, actorID, actorName, id)
 		if deps.SSE != nil {
-			deps.SSE.Publish("queue.updated", map[string]any{"cancelledRunId": id})
+			deps.SSE.Publish("queue.updated", map[string]any{"cancelledRunId": id, "runId": id, "status": "cancelled"})
+			deps.SSE.Publish("rejection.updated", map[string]any{"runId": id, "status": "completed"})
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}

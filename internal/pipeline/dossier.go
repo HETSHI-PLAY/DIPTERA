@@ -496,37 +496,80 @@ func BuildModuleHint(ctx CaseContext, batch BatchParseResult) string {
 	return ""
 }
 
+// FormatDisplayAgentHeader formats the plain header agent label matching n8n displayAgentHeader.
+func FormatDisplayAgentHeader(ctx CaseContext, batch BatchParseResult) string {
+	if len(batch.AffectedAgents) > 1 {
+		return fmt.Sprintf("%d host (%s)", len(batch.AffectedAgents), strings.Join(sliceCap(batch.AffectedAgents, 6), ", "))
+	}
+	if len(batch.AffectedAgents) == 1 && strings.TrimSpace(batch.AffectedAgents[0]) != "" {
+		return strings.TrimSpace(batch.AffectedAgents[0])
+	}
+	if s := strings.TrimSpace(batch.Primary.AgentName); s != "" {
+		return s
+	}
+	return nonEmptyStr(ctx.Host, "Unknown Host")
+}
+
+// FormatDisplayAgentDetail formats Section 2 "Agent Terdampak" matching n8n displayAgentDetail.
+func FormatDisplayAgentDetail(ctx CaseContext, batch BatchParseResult) string {
+	if len(batch.AffectedAgents) > 0 {
+		parts := make([]string, 0, len(batch.AffectedAgents))
+		for _, ag := range sliceCap(batch.AffectedAgents, 8) {
+			ip := nonEmptyStr(batch.AffectedAgentIPs[ag], nonEmptyStr(strings.Join(batch.TargetIPs, ", "), "N/A"))
+			parts = append(parts, fmt.Sprintf("%s (IP: %s)", ag, ip))
+		}
+		return strings.Join(parts, "; ")
+	}
+	return fmt.Sprintf("%s (IP: %s)", nonEmptyStr(batch.Primary.AgentName, nonEmptyStr(ctx.Host, "Unknown Host")), nonEmptyStr(strings.Join(batch.TargetIPs, ", "), "N/A"))
+}
+
+// affectedTargetIPText resolves unique affected target/agent IPs (matching n8n affectedIpText, never tenant name).
+func affectedTargetIPText(batch BatchParseResult) string {
+	seen := map[string]struct{}{}
+	var ips []string
+	for _, ag := range batch.AffectedAgents {
+		ip := strings.TrimSpace(batch.AffectedAgentIPs[ag])
+		if ip != "" && ip != "N/A" {
+			if _, ok := seen[ip]; !ok {
+				seen[ip] = struct{}{}
+				ips = append(ips, ip)
+			}
+		}
+	}
+	for _, ip := range batch.TargetIPs {
+		ip = strings.TrimSpace(ip)
+		if ip != "" && ip != "N/A" {
+			if _, ok := seen[ip]; !ok {
+				seen[ip] = struct{}{}
+				ips = append(ips, ip)
+			}
+		}
+	}
+	if len(ips) > 0 {
+		return strings.Join(ips, ", ")
+	}
+	return "N/A"
+}
+
 // BuildDetailAlertRows renders Section 2 ("Field | Detail") rows matching n8n Build IRIS Markdown Prompt.js.
 func BuildDetailAlertRows(ctx CaseContext, batch BatchParseResult, origin SourceOriginInfo) string {
 	ruleIDs := nonEmptyStr(strings.Join(batch.RuleIDs, ", "), "-")
 	ruleDescs := nonEmptyStr(strings.Join(sliceCap(batch.RuleDescriptions, 5), "; "), ctx.DominantVector)
 	ruleGroups := nonEmptyStr(strings.Join(sliceCap(batch.RuleGroups, 10), ", "), "-")
 	lvl := maxIntVal(ctx.MaxRuleLevel, batch.MaxRuleLevel)
-	lvlDisp := fmt.Sprintf("%d (%s)", lvl, strings.ToUpper(nonEmptyStr(ctx.Severity, "MEDIUM")))
-	if lvl <= 0 {
-		lvlDisp = strings.ToUpper(nonEmptyStr(ctx.Severity, "MEDIUM"))
+	lvlDisp := "N/A"
+	if lvl > 0 {
+		lvlDisp = strconv.Itoa(lvl)
 	}
 
-	var agentParts []string
-	if len(batch.AffectedAgents) == 0 {
-		agentParts = append(agentParts, "`"+ctx.Host+"`")
-	} else {
-		for _, ag := range sliceCap(batch.AffectedAgents, 8) {
-			if ip := batch.AffectedAgentIPs[ag]; ip != "" {
-				agentParts = append(agentParts, fmt.Sprintf("`%s` (`%s`)", ag, ip))
-			} else {
-				agentParts = append(agentParts, "`"+ag+"`")
-			}
-		}
-	}
-	agentDetails := strings.Join(agentParts, ", ")
+	agentDetails := FormatDisplayAgentDetail(ctx, batch)
 
 	lastWIB := FormatWIB(batch.LastTimestamp)
 	srcIPs := nonEmptyStr(strings.Join(origin.All, ", "), "N/A")
 	if ctx.AlertCategory == "cve" {
 		srcIPs = "N/A (Internal Vulnerability Detection)"
 	}
-	dstIPs := nonEmptyStr(strings.Join(batch.TargetIPs, ", "), "N/A")
+	dstIPs := affectedTargetIPText(batch)
 	logSrc := nonEmptyStr(strings.Join(batch.LogSources, ", "), "Wazuh SIEM")
 
 	mitreStr := "N/A"
@@ -599,40 +642,339 @@ func BuildDetailAlertRows(ctx CaseContext, batch BatchParseResult, origin Source
 	return strings.TrimSpace(b.String())
 }
 
-// BuildChronologyRows renders Section 3 ("Tanggal & Waktu | Sumber | Target | Status | Detail") rows.
+// BuildChronologyRows renders Section 3 ("Tanggal & Waktu | Sumber | Target | Status | Detail") rows
+// matching n8n Build IRIS Markdown Prompt.js (grouped by srcIp + status, RAW IP, affected agent target IP).
 func BuildChronologyRows(ctx CaseContext, batch BatchParseResult) string {
+	fallbackIP := affectedTargetIPText(batch)
+	if fallbackIP == "N/A" {
+		fallbackIP = firstNonEmpty(batch.Primary.AgentIP, batch.Primary.DstIP, batch.Primary.AgentName)
+	}
 	if len(batch.Alerts) == 0 {
-		return fmt.Sprintf("| %s | Wazuh SIEM | `%s` | Detected | %s |", NowWIBFormatted(), ctx.Host, escapeTableCellMD(ctx.DominantVector))
-	}
-	limit := len(batch.Alerts)
-	if limit > 8 {
-		limit = 8
-	}
-	var b strings.Builder
-	for i := 0; i < limit; i++ {
-		a := batch.Alerts[i]
-		ts := FormatWIB(a.Timestamp)
-		src := nonEmptyStr(a.SrcIP, nonEmptyStr(a.Location, "Wazuh Agent"))
-		if netipOK(a.SrcIP) {
-			src = "`" + a.SrcIP + "`"
+		targetDisp := nonEmptyStr(fallbackIP, "N/A")
+		if ctx.IsSSHBruteForce {
+			targetDisp = nonEmptyStr(fallbackIP, "Target") + ":22 (sshd)"
+			return fmt.Sprintf("| %s | Sumber tidak tersedia | %s | SSH Auth Failure | Terdeteksi percobaan autentikasi SSH (sshd) berdasarkan bukti pada alert. |", NowWIBFormatted(), escapeTableCellMD(targetDisp))
 		}
-		target := "`" + nonEmptyStr(a.AgentName, ctx.Host) + "`"
-		if a.Endpoint != "" {
-			target += " (`" + truncateStr(a.Endpoint, 60) + "`)"
+		if ctx.AlertCategory == "cve" {
+			return fmt.Sprintf("| %s | Wazuh Agent (%s) | %s | Vulnerable | Terdeteksi kerentanan paket berdasarkan inventaris CVE pada alert. |", NowWIBFormatted(), escapeTableCellMD(FormatDisplayAgentHeader(ctx, batch)), escapeTableCellMD(targetDisp))
 		}
-		status := "Detected"
-		if a.HTTPStatus > 0 {
-			status = fmt.Sprintf("HTTP %d", a.HTTPStatus)
+		return fmt.Sprintf("| %s | Sumber tidak tersedia | %s | N/A | %s |", NowWIBFormatted(), escapeTableCellMD(targetDisp), escapeTableCellMD(ctx.DominantVector))
+	}
+
+	type pathCount struct {
+		path  string
+		count int
+	}
+	type chronoStat struct {
+		src         string
+		status      string
+		count       int
+		hasFirst    bool
+		firstTime   time.Time
+		lastTime    time.Time
+		firstRaw    string
+		lastRaw     string
+		targets     []string
+		targetSet   map[string]struct{}
+		pathCounts  map[string]int
+		pathOrder   []string
+		isSSH       bool
+		sshUsers    map[string]int
+		sshRuleIDs  []string
+		sshRuleSet  map[string]struct{}
+		sshEvents   []string
+		sshEventSet map[string]struct{}
+		alerts      []ParsedAlert
+	}
+
+	var statsOrder []*chronoStat
+	statsMap := map[string]*chronoStat{}
+
+	for _, a := range batch.Alerts {
+		combined := strings.ToLower(strings.Join([]string{a.RuleDescription, a.Endpoint, a.FullLog, strings.Join(a.RuleGroups, " ")}, " "))
+		isSSHAlert := ctx.IsSSHBruteForce || sshBruteRe.MatchString(combined) || a.RuleID == "5763" || a.RuleID == "5712" || a.RuleID == "5503"
+
+		src := strings.TrimSpace(a.SrcIP)
+		if src == "" {
+			if ctx.AlertCategory == "cve" {
+				src = "Wazuh Agent (" + nonEmptyStr(a.AgentName, FormatDisplayAgentHeader(ctx, batch)) + ")"
+			} else if len(batch.SourceIPs) > 0 && !isSystemOnlyAlert(a) {
+				src = batch.SourceIPs[0]
+			} else {
+				src = nonEmptyStr(a.Location, "Wazuh Agent")
+			}
+		}
+
+		// Target column MUST represent affected target/agent IP (never tenant name or endpoint URL path).
+		tgtIP := firstNonEmpty(a.AgentIP, a.DstIP, fallbackIP, a.AgentName)
+		if tgtIP == "" {
+			tgtIP = "N/A"
+		}
+		tgtDisplay := tgtIP
+		if isSSHAlert {
+			p := firstNonEmpty(a.DstPort, strings.Join(batch.DstPorts, "/"), "22")
+			tgtDisplay = fmt.Sprintf("%s:%s (sshd)", tgtIP, p)
+		} else if strings.TrimSpace(a.DstPort) != "" {
+			tgtDisplay = tgtIP + ":" + strings.TrimSpace(a.DstPort)
+		}
+
+		statusStr := "N/A"
+		if isSSHAlert {
+			statusStr = inferSSHStatus(a)
+		} else if a.HTTPStatus > 0 {
+			statusStr = strconv.Itoa(a.HTTPStatus)
 		} else if ctx.AlertCategory == "cve" {
-			status = nonEmptyStr(a.VulnSeverity, "Vulnerable")
+			statusStr = nonEmptyStr(a.VulnSeverity, "Vulnerable")
 		}
-		detail := nonEmptyStr(a.RuleDescription, ctx.DominantVector)
-		if a.UserAgent != "" {
-			detail += " (UA: `" + SummarizeUserAgent(a.UserAgent) + "`)"
+
+		statKey := src + "\x00" + statusStr
+		st, ok := statsMap[statKey]
+		if !ok {
+			st = &chronoStat{
+				src:         src,
+				status:      statusStr,
+				targetSet:   map[string]struct{}{},
+				pathCounts:  map[string]int{},
+				sshUsers:    map[string]int{},
+				sshRuleSet:  map[string]struct{}{},
+				sshEventSet: map[string]struct{}{},
+			}
+			statsMap[statKey] = st
+			statsOrder = append(statsOrder, st)
 		}
-		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n", ts, escapeTableCellMD(src), escapeTableCellMD(target), status, escapeTableCellMD(detail)))
+		st.count++
+		st.alerts = append(st.alerts, a)
+		if isSSHAlert {
+			st.isSSH = true
+		}
+
+		if tgtDisplay != "" && tgtDisplay != "N/A" {
+			if _, exists := st.targetSet[tgtDisplay]; !exists {
+				st.targetSet[tgtDisplay] = struct{}{}
+				st.targets = append(st.targets, tgtDisplay)
+			}
+		}
+
+		if tParsed, okT := parseAlertTimestamp(a.Timestamp); okT {
+			if !st.hasFirst {
+				st.hasFirst = true
+				st.firstTime = tParsed
+				st.lastTime = tParsed
+				st.firstRaw = a.Timestamp
+				st.lastRaw = a.Timestamp
+			} else {
+				if tParsed.Before(st.firstTime) {
+					st.firstTime = tParsed
+					st.firstRaw = a.Timestamp
+				}
+				if tParsed.After(st.lastTime) {
+					st.lastTime = tParsed
+					st.lastRaw = a.Timestamp
+				}
+			}
+		} else if !st.hasFirst && st.firstRaw == "" {
+			st.firstRaw = a.Timestamp
+			st.lastRaw = a.Timestamp
+		}
+
+		if isSSHAlert {
+			user := firstNonEmpty(a.SrcUser, "root")
+			st.sshUsers[user]++
+			if a.RuleID != "" {
+				if _, exists := st.sshRuleSet[a.RuleID]; !exists {
+					st.sshRuleSet[a.RuleID] = struct{}{}
+					st.sshRuleIDs = append(st.sshRuleIDs, a.RuleID)
+				}
+			}
+			if _, exists := st.sshEventSet[statusStr]; !exists {
+				st.sshEventSet[statusStr] = struct{}{}
+				st.sshEvents = append(st.sshEvents, statusStr)
+			}
+		} else if ctx.AlertCategory == "cve" {
+			pkg := nonEmptyStr(a.PackageName, "paket sistem")
+			if _, exists := st.pathCounts[pkg]; !exists {
+				st.pathOrder = append(st.pathOrder, pkg)
+			}
+			st.pathCounts[pkg]++
+		} else {
+			uri := nonEmptyStr(strings.TrimSpace(a.Endpoint), "/")
+			if _, exists := st.pathCounts[uri]; !exists {
+				st.pathOrder = append(st.pathOrder, uri)
+			}
+			st.pathCounts[uri]++
+		}
+	}
+
+	var b strings.Builder
+	for _, st := range statsOrder {
+		firstWIB := FormatWIB(st.firstRaw)
+		lastWIB := FormatWIB(st.lastRaw)
+		if !st.hasFirst && st.firstRaw == "" {
+			firstWIB = FormatWIB(batch.FirstTimestamp)
+			lastWIB = FormatWIB(batch.LastTimestamp)
+		}
+		timeStr := firstWIB
+		if st.count > 1 || (st.hasFirst && !st.firstTime.Equal(st.lastTime)) || firstWIB != lastWIB {
+			timeStr = firstWIB + " s/d " + lastWIB
+		}
+
+		rowTarget := strings.Join(st.targets, ", ")
+		if rowTarget == "" {
+			rowTarget = nonEmptyStr(fallbackIP, "N/A")
+		}
+
+		var detail string
+		if st.isSSH {
+			type uc struct {
+				u string
+				c int
+			}
+			var users []uc
+			for u, c := range st.sshUsers {
+				users = append(users, uc{u: u, c: c})
+			}
+			sort.SliceStable(users, func(i, j int) bool {
+				if users[i].c != users[j].c {
+					return users[i].c > users[j].c
+				}
+				return users[i].u < users[j].u
+			})
+			var userParts []string
+			for i, item := range users {
+				if i >= 6 {
+					break
+				}
+				userParts = append(userParts, fmt.Sprintf("`%s` (%dx)", item.u, item.c))
+			}
+			userStr := "`root` / akun tidak valid"
+			if len(userParts) > 0 {
+				userStr = strings.Join(userParts, ", ")
+			}
+			evLabel := st.status
+			if len(st.sshEvents) > 0 {
+				evLabel = strings.Join(st.sshEvents, ", ")
+			}
+			ruleSuffix := ""
+			if len(st.sshRuleIDs) > 0 {
+				ruleSuffix = "; Rule " + strings.Join(st.sshRuleIDs, "/")
+			}
+			detail = fmt.Sprintf("%d event percobaan autentikasi SSH (sshd) — akun: %s (%s%s).", st.count, userStr, evLabel, ruleSuffix)
+		} else if ctx.AlertCategory == "cve" {
+			var pkgs []string
+			for i, p := range st.pathOrder {
+				if i >= 5 {
+					break
+				}
+				pkgs = append(pkgs, fmt.Sprintf("`%s` (%dx)", p, st.pathCounts[p]))
+			}
+			detail = fmt.Sprintf("%d temuan kerentanan CVE pada paket: %s.", st.count, nonEmptyStr(strings.Join(pkgs, ", "), "`N/A`"))
+		} else {
+			pcs := make([]pathCount, 0, len(st.pathOrder))
+			for _, p := range st.pathOrder {
+				pcs = append(pcs, pathCount{path: p, count: st.pathCounts[p]})
+			}
+			sort.SliceStable(pcs, func(i, j int) bool {
+				return pcs[i].count > pcs[j].count
+			})
+			var pathParts []string
+			for i, pc := range pcs {
+				if i >= 6 {
+					break
+				}
+				pathParts = append(pathParts, fmt.Sprintf("`%s` (%dx)", truncateStr(pc.path, 120), pc.count))
+			}
+			targetDetails := "`N/A (tidak ada path HTTP)`"
+			if len(pathParts) > 0 {
+				targetDetails = strings.Join(pathParts, ", ")
+			}
+			perIpLabel := classifyPerIPActivityLabel(ctx, st.alerts)
+			detail = fmt.Sprintf("%d event berindikasi %s: %s.", st.count, perIpLabel, targetDetails)
+		}
+
+		b.WriteString(fmt.Sprintf("| %s | %s | %s | %s | %s |\n",
+			escapeTableCellMD(timeStr),
+			escapeTableCellMD(st.src),
+			escapeTableCellMD(rowTarget),
+			escapeTableCellMD(st.status),
+			escapeTableCellMD(detail),
+		))
 	}
 	return strings.TrimSpace(b.String())
+}
+
+func parseAlertTimestamp(ts string) (time.Time, bool) {
+	s := strings.TrimSpace(ts)
+	if s == "" {
+		return time.Time{}, false
+	}
+	for _, layout := range []string{time.RFC3339Nano, time.RFC3339, "2006-01-02T15:04:05.000-0700", "2006-01-02T15:04:05-0700", "2006-01-02 15:04:05"} {
+		if t, err := time.Parse(layout, s); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func isSystemOnlyAlert(a ParsedAlert) bool {
+	return a.HTTPMethod == "" && a.Endpoint == "" && a.HTTPStatus == 0 && a.SrcIP == ""
+}
+
+func inferSSHStatus(a ParsedAlert) string {
+	low := strings.ToLower(a.RuleDescription + " " + a.FullLog)
+	switch {
+	case strings.Contains(low, "invalid user"):
+		return "Invalid User"
+	case strings.Contains(low, "maximum authentication"):
+		return "Max Auth Attempts"
+	case strings.Contains(low, "failed password"):
+		return "Failed Password"
+	default:
+		return "SSH Auth Failure"
+	}
+}
+
+func classifyPerIPActivityLabel(ctx CaseContext, alerts []ParsedAlert) string {
+	if ctx.IsHTTP500 {
+		return "anomali aplikasi web (HTTP 500)"
+	}
+	var hasSQLi, hasXSS, hasTraversal, hasCmdInj, hasRCE, hasScanner, hasWebScan bool
+	for _, a := range alerts {
+		blob := strings.ToLower(strings.Join([]string{a.RuleDescription, a.Endpoint, a.UserAgent, a.FullLog}, " "))
+		switch {
+		case strings.Contains(blob, "sql injection") || strings.Contains(blob, "union select") || strings.Contains(blob, "or 1=1"):
+			hasSQLi = true
+		case strings.Contains(blob, "<script") || strings.Contains(blob, "xss") || strings.Contains(blob, "onerror="):
+			hasXSS = true
+		case strings.Contains(blob, "../") || strings.Contains(blob, "/etc/passwd") || strings.Contains(blob, "traversal"):
+			hasTraversal = true
+		case strings.Contains(blob, "cmd.exe") || strings.Contains(blob, "/bin/sh") || strings.Contains(blob, "xp_cmdshell"):
+			hasCmdInj = true
+		case strings.Contains(blob, "${jndi:") || strings.Contains(blob, "rce") || strings.Contains(blob, "remote code execution"):
+			hasRCE = true
+		}
+		if scannerUARe.MatchString(a.UserAgent) || scannerUARe.MatchString(a.FullLog) {
+			hasScanner = true
+		}
+		if a.HTTPStatus == 400 || a.HTTPStatus == 403 || a.HTTPStatus == 404 || webScanRe.MatchString(blob) || strings.TrimSpace(a.Endpoint) != "" {
+			hasWebScan = true
+		}
+	}
+	switch {
+	case hasRCE:
+		return "percobaan Remote Code Execution / exploit probe"
+	case hasSQLi:
+		return "percobaan SQL Injection"
+	case hasCmdInj:
+		return "percobaan Command Injection"
+	case hasXSS:
+		return "percobaan Cross-Site Scripting (XSS)"
+	case hasTraversal:
+		return "percobaan Directory Traversal"
+	case hasScanner || hasWebScan:
+		return "pemindaian endpoint web"
+	default:
+		return nonEmptyStr(strings.ToLower(ctx.DominantVector), "aktivitas terdeteksi")
+	}
 }
 
 // BuildIOARows renders Section 4.1 ("Tipe IoA | Nilai | Keterangan") rows adapting to CVE/SSH/Web/System.

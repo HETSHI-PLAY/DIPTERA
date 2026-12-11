@@ -19,7 +19,8 @@ interface PokeLine {
 
 type ChoreoStep =
   | { kind: 'idle'; sprite: string; durationMs: number }
-  | { kind: 'talk'; dialogIndex: number };
+  | { kind: 'talk'; dialogIndex: number }
+  | { kind: 'react'; sprite: string; text: string; holdMs: number };
 
 const STORAGE_KEY = 'diptera_mascot_character';
 
@@ -34,18 +35,20 @@ const TERA_SPRITES: Record<string, string> = {
   talk_nag: '/mascot/talk_nag.webp',
 };
 
-const FEMME_VERSION = 'v=3';
+const FEMME_VERSION = 'v=4';
 const FEMME_SPRITES: Record<string, string> = {
   idle_blink: `/mascot/femme/idle_blink.webp?${FEMME_VERSION}`,
   idle_happy: `/mascot/femme/idle_happy.webp?${FEMME_VERSION}`,
   idle_smug: `/mascot/femme/idle_smug.webp?${FEMME_VERSION}`,
   idle_chill: `/mascot/femme/idle_chill.webp?${FEMME_VERSION}`,
   idle_stare: `/mascot/femme/idle_stare.webp?${FEMME_VERSION}`,
+  idle_dance: `/mascot/femme/idle_dance.webp?${FEMME_VERSION}`,
   act_bow: `/mascot/femme/act_bow.webp?${FEMME_VERSION}`,
   act_cheers: `/mascot/femme/act_cheers.webp?${FEMME_VERSION}`,
   act_yes: `/mascot/femme/act_yes.webp?${FEMME_VERSION}`,
   act_win: `/mascot/femme/act_win.webp?${FEMME_VERSION}`,
   act_drink: `/mascot/femme/act_drink.webp?${FEMME_VERSION}`,
+  act_drink_uwah: `/mascot/femme/act_drink_uwah.webp?${FEMME_VERSION}`,
   act_broken: `/mascot/femme/act_broken.webp?${FEMME_VERSION}`,
   act_suggest: `/mascot/femme/act_suggest.webp?${FEMME_VERSION}`,
   poke_shock: `/mascot/femme/poke_shock.webp?${FEMME_VERSION}`,
@@ -99,49 +102,48 @@ const CHOREOGRAPHY: Record<CharacterId, Record<CompanionMode, ChoreoStep[]>> = {
   femme: {
     lit_low: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'idle', sprite: 'idle_happy', durationMs: 7000 },
-      { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Gulp... Uwah~!! Segar! Oke, lanjut pantau dengan tenang~', holdMs: 2650 },
+      { kind: 'idle', sprite: 'idle_happy', durationMs: 6000 },
+      { kind: 'idle', sprite: 'idle_dance', durationMs: 5500 },
       { kind: 'talk', dialogIndex: 1 },
-      { kind: 'idle', sprite: 'idle_smug', durationMs: 7000 },
+      { kind: 'idle', sprite: 'idle_smug', durationMs: 6500 },
       { kind: 'talk', dialogIndex: 2 },
       { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
     ],
     lit_high: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'idle', sprite: 'idle_smug', durationMs: 7500 },
-      { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Mantap sekali! Semangat jaga SOC!', holdMs: 2650 },
+      { kind: 'idle', sprite: 'idle_dance', durationMs: 5500 },
+      { kind: 'idle', sprite: 'idle_smug', durationMs: 6500 },
       { kind: 'talk', dialogIndex: 1 },
-      { kind: 'idle', sprite: 'act_drink', durationMs: 5500 },
-      { kind: 'idle', sprite: 'idle_happy', durationMs: 7000 },
+      { kind: 'idle', sprite: 'idle_happy', durationMs: 6500 },
       { kind: 'talk', dialogIndex: 2 },
       { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
     ],
     pending: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'idle', sprite: 'idle_stare', durationMs: 7000 },
-      { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
-      { kind: 'talk', dialogIndex: 1 },
       { kind: 'idle', sprite: 'idle_stare', durationMs: 6500 },
+      { kind: 'talk', dialogIndex: 1 },
+      { kind: 'idle', sprite: 'idle_dance', durationMs: 5000 },
       { kind: 'talk', dialogIndex: 2 },
       { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
     ],
     broken: [
       { kind: 'talk', dialogIndex: 0 },
       { kind: 'idle', sprite: 'idle_stare', durationMs: 6500 },
-      { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
       { kind: 'talk', dialogIndex: 1 },
-      { kind: 'idle', sprite: 'idle_chill', durationMs: 6500 },
+      { kind: 'idle', sprite: 'idle_chill', durationMs: 6000 },
       { kind: 'talk', dialogIndex: 2 },
-      { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
+      { kind: 'idle', sprite: 'idle_dance', durationMs: 5000 },
     ],
     weekend: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'idle', sprite: 'idle_chill', durationMs: 7500 },
-      { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
+      { kind: 'idle', sprite: 'idle_chill', durationMs: 6500 },
       { kind: 'talk', dialogIndex: 1 },
-      { kind: 'idle', sprite: 'idle_smug', durationMs: 7000 },
+      { kind: 'idle', sprite: 'idle_dance', durationMs: 5500 },
       { kind: 'talk', dialogIndex: 2 },
-      { kind: 'idle', sprite: 'idle_chill', durationMs: 7000 },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Akhir pekan paling enak buat santai~', holdMs: 2650 },
+      { kind: 'idle', sprite: 'idle_smug', durationMs: 6500 },
     ],
   },
 };
@@ -398,6 +400,10 @@ const POKE_LINES: Record<CharacterId, PokeLine[]> = {
       text: 'Bang! Kena deh. Ayo balik fokus pantau alert biar tidak kecolongan.',
       sprite: 'act_yes',
     },
+    {
+      text: 'Hehe, mood lagi bagus nih~ Yuk beresin antrean alert hari ini bareng!',
+      sprite: 'idle_dance',
+    },
   ],
 };
 
@@ -542,6 +548,13 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
       if (step.kind === 'talk') {
         const line = modeLines[step.dialogIndex % modeLines.length];
         runTalkStep(line, map, () => {
+          scheduleNextChoreo(charId, nextMode, modeLines, map, idx + 1);
+        });
+        return;
+      }
+
+      if (step.kind === 'react') {
+        runTalkStep({ text: step.text, sprite: step.sprite, readHoldMs: step.holdMs }, map, () => {
           scheduleNextChoreo(charId, nextMode, modeLines, map, idx + 1);
         });
         return;

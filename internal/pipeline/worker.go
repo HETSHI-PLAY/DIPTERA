@@ -660,6 +660,10 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 				"approvalId": approvalID,
 				"runId":      run.ID,
 				"irisCaseId": irisCaseID,
+				"caseName":   caseCtx.CaseName,
+				"tenant":     run.Tenant,
+				"severity":   caseCtx.Severity,
+				"workspace":  run.Workspace,
 				"deadlineAt": deadlineAt.Format(time.RFC3339),
 			})
 		}

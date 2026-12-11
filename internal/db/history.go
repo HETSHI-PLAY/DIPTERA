@@ -402,6 +402,12 @@ func ListRejections(ctx context.Context, pool *pgxpool.Pool, workspace, status s
 		args = append(args, st)
 		idx++
 	}
+	if st == "open" {
+		where = append(where,
+			`NOT EXISTS (SELECT 1 FROM approvals a WHERE a.id = rejections.approval_id AND a.status IN ('cancelled', 'approved'))`,
+			`NOT EXISTS (SELECT 1 FROM pipeline_runs r WHERE r.id = rejections.job_id AND r.status IN ('cancelled', 'deleted'))`,
+		)
+	}
 
 	q := fmt.Sprintf(`
 		SELECT id, workspace, status, COALESCE(approval_id,''), COALESCE(job_id,''),

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html"
 	"regexp"
+	"strconv"
 	"strings"
 	"unicode"
 )
@@ -41,7 +42,7 @@ var (
 	lonelyHashRe       = regexp.MustCompile(`^(#{1,3})\s*$`)
 	indicatorSubRe     = regexp.MustCompile(`(?i)^[123]\.\s+(?:INDICATOR OF|INDIKATOR\s+(?:SERANGAN|AKTIVITAS|KOMPROMI))`)
 	numberedHeadingRe  = regexp.MustCompile(`^\d+\.\s+([\p{L}0-9][\p{L}0-9\s\-/&,.()]*)$`)
-	orderedItemRe      = regexp.MustCompile(`^\d+\.\s+(.*)$`)
+	orderedItemRe      = regexp.MustCompile(`^(\d+)\.\s+(.*)$`)
 	tableSepLineRe     = regexp.MustCompile(`^\|[\s\-:\r\n|]+\|$`)
 	standaloneNoteRe   = regexp.MustCompile(`^\*([^*].*[^*])\*$`)
 	escapedBrTagRe     = regexp.MustCompile(`(?i)&lt;br\s*/?&gt;`)
@@ -121,6 +122,8 @@ func classifyReportTable(cells []string) string {
 		return "conclusion-table"
 	case strings.Contains(headerKey, "tanggal & waktu") && strings.Contains(headerKey, "sumber") && strings.Contains(headerKey, "target"):
 		return "chronology-table"
+	case strings.Contains(headerKey, "no.") && strings.Contains(headerKey, "rekomendasi"):
+		return "rec-table"
 	default:
 		return "report-table"
 	}
@@ -140,6 +143,7 @@ func convertReportMarkdownToHTML(md string) string {
 	var tableBuf []string
 	firstTableRendered := false
 	inOL := false
+	olStartNum := 1
 	var olBuf []string
 	inUL := false
 	var ulBuf []string
@@ -154,9 +158,14 @@ func convertReportMarkdownToHTML(md string) string {
 	}
 	flushOL := func() {
 		if inOL {
-			out = append(out, "<ol>"+strings.Join(olBuf, "")+"</ol>")
+			if olStartNum > 1 {
+				out = append(out, fmt.Sprintf(`<ol start="%d">%s</ol>`, olStartNum, strings.Join(olBuf, "")))
+			} else {
+				out = append(out, "<ol>"+strings.Join(olBuf, "")+"</ol>")
+			}
 			olBuf = nil
 			inOL = false
+			olStartNum = 1
 		}
 	}
 	flushUL := func() {
@@ -331,11 +340,17 @@ func convertReportMarkdownToHTML(md string) string {
 
 		flushTable()
 
-		// Ordered list items
-		if m := orderedItemRe.FindStringSubmatch(line); len(m) == 2 {
+		// Ordered list items (preserve explicit start numbering across interleaved tables)
+		if m := orderedItemRe.FindStringSubmatch(line); len(m) == 3 {
 			flushUL()
-			inOL = true
-			olBuf = append(olBuf, "<li>"+renderReportInline(m[1])+"</li>")
+			if !inOL {
+				inOL = true
+				olStartNum = 1
+				if parsed, nErr := strconv.Atoi(m[1]); nErr == nil && parsed > 1 {
+					olStartNum = parsed
+				}
+			}
+			olBuf = append(olBuf, "<li>"+renderReportInline(m[2])+"</li>")
 			i++
 			continue
 		} else if inOL && line == "" {
@@ -616,6 +631,12 @@ func BuildACADReportBundle(md, workspace, customCSS, title string) PDFRenderBund
     table.ioc-table th:nth-child(4), table.ioc-table td:nth-child(4) { width: 17%; }
     table.ioc-table th:nth-child(5), table.ioc-table td:nth-child(5) { width: 34%; }
     table.chronology-table { font-size: 8.2pt; }
+    table.rec-table th:first-child,
+    table.rec-table td:first-child {
+        width: 48px;
+        white-space: nowrap;
+        text-align: center;
+    }
 
     code {
         background-color: #f1f5f9 !important;
