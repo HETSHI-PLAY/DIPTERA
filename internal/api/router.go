@@ -102,6 +102,7 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Put("/api/queue/failsafe", handleQueueFailsafeConfig(deps))
 		pr.Post("/api/queue/{id}/cancel", handleQueueCancel(deps))
 		pr.Post("/api/queue/{id}/retry", handleQueueRetry(deps))
+		pr.Post("/api/queue/{id}/dismiss", handleQueueDismiss(deps))
 		pr.Post("/api/queue/purge", handleQueuePurge(deps))
 
 		pr.Get("/api/history", handleHistoryList(deps))

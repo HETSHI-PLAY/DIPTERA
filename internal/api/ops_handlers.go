@@ -282,7 +282,7 @@ func handleQueueCancel(deps Dependencies) http.HandlerFunc {
 		if deps.Worker != nil {
 			deps.Worker.CancelActiveRun(id)
 		}
-		ok, err := db.CancelQueueRun(r.Context(), deps.Pool, id)
+		draft, ok, err := db.CancelQueueRun(r.Context(), deps.Pool, id)
 		if err != nil {
 			writeError(w, err)
 			return
@@ -306,6 +306,28 @@ func handleQueueCancel(deps Dependencies) http.HandlerFunc {
 		if deps.SSE != nil {
 			deps.SSE.Publish("queue.updated", map[string]any{"cancelledRunId": id, "runId": id, "status": "cancelled"})
 			deps.SSE.Publish("rejection.updated", map[string]any{"runId": id, "status": "completed"})
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "draft": draft})
+	}
+}
+
+func handleQueueDismiss(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) {
+			return
+		}
+		id := chi.URLParam(r, "id")
+		ok, err := db.DismissQueueRun(r.Context(), deps.Pool, id)
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		if !ok {
+			writeError(w, &auth.APIError{Status: http.StatusNotFound, Message: "Job tidak ditemukan atau masih berjalan (batalkan dulu sebelum menghilangkan)"})
+			return
+		}
+		if deps.SSE != nil {
+			deps.SSE.Publish("queue.updated", map[string]any{"dismissedRunId": id})
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 	}

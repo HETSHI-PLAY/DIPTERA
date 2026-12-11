@@ -710,8 +710,24 @@ export const setQueueFailsafe = (haltOnFailure: boolean) =>
     method: 'PUT',
     body: JSON.stringify({ haltOnFailure }),
   });
-export const cancelRun = (id: string) => request<{ ok: boolean }>(`/api/queue/${id}/cancel`, { method: 'POST' });
+export interface CancelledRunDraft {
+  id: string;
+  workspace: string;
+  mode: string;
+  gpuHostId: string;
+  tenant: string;
+  ticketNumber: string;
+  irisCaseId: string;
+  rawAlert: string;
+  repeatOptions?: Record<string, unknown>;
+  isDryRun: boolean;
+}
+
+export const cancelRun = (id: string) =>
+  request<{ ok: boolean; draft?: CancelledRunDraft }>(`/api/queue/${id}/cancel`, { method: 'POST' });
 export const retryRun = (id: string) => request<{ ok: boolean }>(`/api/queue/${id}/retry`, { method: 'POST' });
+export const dismissQueueRun = (id: string) =>
+  request<{ ok: boolean }>(`/api/queue/${id}/dismiss`, { method: 'POST' });
 export const purgeQueue = (workspace: string, confirmPhrase: string) =>
   request<{ ok: boolean; deleted: number }>('/api/queue/purge', {
     method: 'POST',

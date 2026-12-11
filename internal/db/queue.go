@@ -6,11 +6,13 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"regexp"
 	"strings"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -294,7 +296,7 @@ func ListQueueRuns(ctx context.Context, pool *pgxpool.Pool, workspace, gpuHostID
 	if limit <= 0 || limit > 200 {
 		limit = 100
 	}
-	where := []string{"1=1"}
+	where := []string{"queue_dismissed_at IS NULL"}
 	args := []any{}
 	idx := 1
 
@@ -348,21 +350,62 @@ func ListQueueRuns(ctx context.Context, pool *pgxpool.Pool, workspace, gpuHostID
 	return out, rows.Err()
 }
 
-// CancelQueueRun cancels a queued or running job.
-func CancelQueueRun(ctx context.Context, pool *pgxpool.Pool, runID string) (bool, error) {
-	tag, err := pool.Exec(ctx, `
+// CancelledRunDraft carries the original intake inputs of a cancelled queue job
+// so the frontend can restore them back into the editable Queue form.
+type CancelledRunDraft struct {
+	ID            string         `json:"id"`
+	Workspace     string         `json:"workspace"`
+	Mode          string         `json:"mode"`
+	GPUHostID     string         `json:"gpuHostId"`
+	Tenant        string         `json:"tenant"`
+	TicketNumber  string         `json:"ticketNumber"`
+	IRISCaseID    string         `json:"irisCaseId"`
+	RawAlert      string         `json:"rawAlert"`
+	RepeatOptions map[string]any `json:"repeatOptions,omitempty"`
+	IsDryRun      bool           `json:"isDryRun"`
+}
+
+// CancelQueueRun cancels a queued or running job and returns its intake fields for form recovery.
+func CancelQueueRun(ctx context.Context, pool *pgxpool.Pool, runID string) (*CancelledRunDraft, bool, error) {
+	var d CancelledRunDraft
+	var repRaw []byte
+	err := pool.QueryRow(ctx, `
 		UPDATE pipeline_runs
 		SET status = 'cancelled', current_step = 'cancelled', finished_at = NOW(), updated_at = NOW()
-		WHERE id = $1 AND status IN ('queued', 'running')`, runID)
-	return tag.RowsAffected() > 0, err
+		WHERE id = $1 AND status IN ('queued', 'running')
+		RETURNING id, workspace, COALESCE(mode,'reporting'), COALESCE(gpu_host_id,'a30'),
+		          COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
+		          COALESCE(raw_alert,''), repeat_options_json, is_dry_run`, runID).
+		Scan(&d.ID, &d.Workspace, &d.Mode, &d.GPUHostID, &d.Tenant, &d.TicketNumber, &d.IRISCaseID, &d.RawAlert, &repRaw, &d.IsDryRun)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	if len(repRaw) > 0 {
+		_ = json.Unmarshal(repRaw, &d.RepeatOptions)
+	}
+	return &d, true, nil
 }
 
 // RetryQueueRun requeues a failed or cancelled job.
 func RetryQueueRun(ctx context.Context, pool *pgxpool.Pool, runID string) (bool, error) {
 	tag, err := pool.Exec(ctx, `
 		UPDATE pipeline_runs
-		SET status = 'queued', error_summary = NULL, finished_at = NULL, updated_at = NOW()
+		SET status = 'queued', error_summary = NULL, finished_at = NULL, queue_dismissed_at = NULL, updated_at = NOW()
 		WHERE id = $1 AND status IN ('failed', 'cancelled')`, runID)
+	return tag.RowsAffected() > 0, err
+}
+
+// DismissQueueRun hides a non-active run from Antrean Server without deleting database history or DFIR-IRIS cases.
+func DismissQueueRun(ctx context.Context, pool *pgxpool.Pool, runID string) (bool, error) {
+	tag, err := pool.Exec(ctx, `
+		UPDATE pipeline_runs
+		SET queue_dismissed_at = NOW(), updated_at = NOW()
+		WHERE id = $1
+		  AND queue_dismissed_at IS NULL
+		  AND status NOT IN ('queued', 'running', 'delivering')`, runID)
 	return tag.RowsAffected() > 0, err
 }
 

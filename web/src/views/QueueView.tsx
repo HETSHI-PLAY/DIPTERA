@@ -14,11 +14,13 @@ import {
   Send,
   Sparkles,
   Trash2,
+  X,
   XCircle,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   cancelRun,
+  dismissQueueRun,
   enqueueBatch,
   getCounters,
   getStudioOverview,
@@ -31,6 +33,7 @@ import {
   resumeQueue,
   retryRun,
   setQueueFailsafe,
+  type CancelledRunDraft,
   type CounterSnapshot,
   type PipelineRunSummary,
 } from '../lib/api';
@@ -380,13 +383,100 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Batch enqueue gagal'),
   });
 
+  const restoreCancelledDraftToForm = (d: CancelledRunDraft) => {
+    const rawTenant = (d.tenant || '').trim();
+    const matchedTenant = tenants.find(
+      (t) =>
+        t.key.toLowerCase() === rawTenant.toLowerCase() ||
+        t.label.toLowerCase() === rawTenant.toLowerCase(),
+    );
+    const resolvedTenant = matchedTenant?.key ?? rawTenant;
+    const normalizedMode: 'reporting' | 'repeating' =
+      workspace === 'soc' ? 'reporting' : d.mode === 'repeating' ? 'repeating' : 'reporting';
+
+    const baseDraft = createEmptyDraft(workspace, resolvedTenant);
+    const rawRep = d.repeatOptions ?? {};
+    const repOpt: IntakeDraftCard['repeatOptions'] = {
+      ...baseDraft.repeatOptions,
+      ...(typeof rawRep.preset === 'string' && rawRep.preset ? { preset: rawRep.preset } : {}),
+      createIrisCase:
+        typeof rawRep.createIrisCase === 'boolean' ? rawRep.createIrisCase : baseDraft.repeatOptions.createIrisCase,
+      updateIrisSummary:
+        typeof rawRep.updateIrisSummary === 'boolean'
+          ? rawRep.updateIrisSummary
+          : baseDraft.repeatOptions.updateIrisSummary,
+      requireApproval:
+        typeof rawRep.requireApproval === 'boolean'
+          ? rawRep.requireApproval
+          : baseDraft.repeatOptions.requireApproval,
+      sendEmailPdf:
+        typeof rawRep.sendEmailPdf === 'boolean' ? rawRep.sendEmailPdf : baseDraft.repeatOptions.sendEmailPdf,
+      uploadGdoc: typeof rawRep.uploadGdoc === 'boolean' ? rawRep.uploadGdoc : baseDraft.repeatOptions.uploadGdoc,
+      appendSheet: typeof rawRep.appendSheet === 'boolean' ? rawRep.appendSheet : baseDraft.repeatOptions.appendSheet,
+    };
+
+    const ticket = (d.ticketNumber || '').trim();
+    const irisId = (d.irisCaseId || '').trim();
+    const restoredCard: IntakeDraftCard = {
+      ...baseDraft,
+      workspace,
+      mode: normalizedMode,
+      tenant: resolvedTenant,
+      ticketNumber: ticket,
+      ticketAuto: !ticket,
+      autoNumber: !ticket,
+      irisCaseId: irisId,
+      caseIdAuto: false,
+      forceManualCaseId: Boolean(irisId),
+      rawAlert: d.rawAlert || '',
+      repeatOptions: repOpt,
+      statusType: 'idle',
+      statusNote: 'Dikembalikan dari antrean yang dibatalkan — perbaiki lalu kirim ulang.',
+      savedAt: Date.now(),
+    };
+
+    setDrafts((prev) => {
+      const isSingleBlank =
+        prev.length === 1 &&
+        !prev[0].tenant.trim() &&
+        !prev[0].rawAlert.trim() &&
+        !prev[0].ticketNumber.trim() &&
+        !prev[0].irisCaseId.trim();
+      const next = isSingleBlank ? [restoredCard] : [...prev, restoredCard];
+      return recomputeDraftAutoNumbers(next, countersQ.data, workspace, tenants);
+    });
+    setCollapsedMap((prev) => ({ ...prev, [restoredCard.id]: false }));
+    if (workspace === 'asoc' && normalizedMode !== batchMode) {
+      setBatchMode(normalizedMode);
+    }
+    if (d.gpuHostId && activeGPUs.some((g) => g.id.toLowerCase() === d.gpuHostId.toLowerCase())) {
+      const matchGpu = activeGPUs.find((g) => g.id.toLowerCase() === d.gpuHostId.toLowerCase());
+      if (matchGpu) setSelectedGPU(matchGpu.id);
+    }
+    window.scrollTo({ top: 0, behavior: 'smooth' });
+  };
+
   const cancelMut = useMutation({
     mutationFn: cancelRun,
-    onSuccess: () => {
+    onSuccess: (res) => {
       void qc.invalidateQueries({ queryKey: ['queue'] });
-      onToast('info', 'Eksekusi job dihentikan');
+      if (res?.draft) {
+        restoreCancelledDraftToForm(res.draft);
+        onToast('info', 'Job dibatalkan — alert, tiket, tenant & IRIS dikembalikan ke form untuk diperbaiki.');
+      } else {
+        onToast('info', 'Eksekusi job dihentikan');
+      }
     },
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal membatalkan job'),
+  });
+
+  const dismissMut = useMutation({
+    mutationFn: dismissQueueRun,
+    onSuccess: () => {
+      void qc.invalidateQueries({ queryKey: ['queue'] });
+      onToast('success', 'Job dihilangkan dari Antrean Server (data riwayat & DFIR-IRIS tetap tersimpan)');
+    },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal menghilangkan job dari antrean'),
   });
 
   const retryMut = useMutation({
@@ -1271,6 +1361,18 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
                         >
                           <RefreshCw className="w-3.5 h-3.5" />
                           Retry
+                        </button>
+                      )}
+                      {!['queued', 'running', 'delivering'].includes(r.status) && (
+                        <button
+                          type="button"
+                          disabled={dismissMut.isPending}
+                          onClick={() => dismissMut.mutate(r.id)}
+                          title="Hilangkan dari daftar Antrean Server saja (tidak menghapus data Riwayat atau DFIR-IRIS)"
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-[var(--line)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-[var(--text-2)] disabled:opacity-50"
+                        >
+                          <X className="w-3.5 h-3.5" />
+                          Hilangkan
                         </button>
                       )}
                     </div>
