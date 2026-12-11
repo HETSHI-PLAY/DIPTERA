@@ -390,6 +390,32 @@ export interface ActorSearchResponse {
   }>;
 }
 
+export interface ActorBatchSearchItem {
+  query: string;
+  normalized: string;
+  queryType: 'ipv4' | 'ipv6' | 'cidr';
+  neuropetraUrl?: string;
+  intel?: ActorSearchResponse['intel'];
+  uniqueCases: number;
+  totalMatches: number;
+  tenantsSeen: string[];
+  dominantSeverity?: string;
+  dominantClassification?: string;
+  lastSeenAt?: string;
+}
+
+export interface ActorBatchSearchResponse {
+  totalInput: number;
+  truncatedCount: number;
+  totals: {
+    totalTargets: number;
+    maliciousCount: number;
+    seenInDipteraCount: number;
+    totalUniqueCases: number;
+  };
+  items: ActorBatchSearchItem[];
+}
+
 export interface StatsUserRow {
   userId: string;
   username: string;
@@ -838,6 +864,15 @@ export const searchActor = (params: { q: string; workspace?: string; tenant?: st
   if (params.tenant && params.tenant !== 'all') sp.set('tenant', params.tenant);
   return request<ActorSearchResponse>(`/api/actors/search?${sp.toString()}`);
 };
+export const searchActorsBatch = (params: { raw: string; workspace?: string; tenant?: string }) =>
+  request<ActorBatchSearchResponse>('/api/actors/search-batch', {
+    method: 'POST',
+    body: JSON.stringify({
+      raw: params.raw,
+      workspace: params.workspace && params.workspace !== 'all' ? params.workspace : '',
+      tenant: params.tenant && params.tenant !== 'all' ? params.tenant : '',
+    }),
+  });
 export const backfillActors = () =>
   request<{ ok: boolean; result: { scannedHistory: number; insertedIndicators: number; skippedExisting: number } }>(
     '/api/actors/backfill',

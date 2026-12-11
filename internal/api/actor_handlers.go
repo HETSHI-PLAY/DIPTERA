@@ -30,6 +30,35 @@ func handleActorSearch(deps Dependencies) http.HandlerFunc {
 	}
 }
 
+func handleActorSearchBatch(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) {
+			return
+		}
+		var in struct {
+			Raw       string   `json:"raw"`
+			Queries   []string `json:"queries"`
+			Workspace string   `json:"workspace"`
+			Tenant    string   `json:"tenant"`
+		}
+		if err := decodeJSON(w, r, &in, defaultMaxBodyBytes); err != nil {
+			writeError(w, err)
+			return
+		}
+		res, err := actor.SearchBatch(r.Context(), deps.Pool, deps.Enricher, deps.Config.NeuropetraURL, actor.BatchSearchParams{
+			Raw:       in.Raw,
+			Queries:   in.Queries,
+			Workspace: in.Workspace,
+			Tenant:    in.Tenant,
+		})
+		if err != nil {
+			writeError(w, &auth.APIError{Status: http.StatusBadRequest, Message: err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
 func handleActorBackfill(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requireDB(deps, w) {

@@ -1,6 +1,11 @@
 package actor
 
-import "testing"
+import (
+	"context"
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestParseActorQueryAndNeuropetraURL(t *testing.T) {
 	norm, qType, err := ParseActorQuery(" 185.220.101.44 ")
@@ -62,5 +67,54 @@ func TestBuildActorAnalyticsSummary(t *testing.T) {
 	}
 	if an.IntentSummary == "" {
 		t.Fatalf("expected non-empty intentSummary")
+	}
+}
+
+func TestParseMultiActorQueriesAndTruncation(t *testing.T) {
+	raw := `
+		185.220.101.44, 185.220.101.44:443
+		Attacker 203[.]0[.]113[.]77 and [2001:db8::1]:8080 -> target 10.20.30.0/24
+		"srcip":"198.51.100.22" invalid-token 999.999.999.999 12:34:56
+	`
+	targets, truncated := ParseMultiActorQueries(raw, nil, MaxBatchActors)
+	if truncated != 0 {
+		t.Fatalf("expected truncated=0, got %d", truncated)
+	}
+	want := []string{"185.220.101.44", "203.0.113.77", "2001:db8::1", "10.20.30.0/24", "198.51.100.22"}
+	if len(targets) != len(want) {
+		t.Fatalf("expected %d unique targets %v, got %+v", len(want), want, targets)
+	}
+	for i, w := range want {
+		if targets[i].Normalized != w {
+			t.Fatalf("target[%d]: want %q, got %q", i, w, targets[i].Normalized)
+		}
+	}
+
+	// Verify >50 cap + truncation count
+	var sb strings.Builder
+	for i := 1; i <= 55; i++ {
+		sb.WriteString(fmt.Sprintf("198.51.100.%d\n", i))
+	}
+	capped, trunc := ParseMultiActorQueries(sb.String(), nil, MaxBatchActors)
+	if len(capped) != 50 || trunc != 5 {
+		t.Fatalf("expected len=50 truncated=5, got len=%d truncated=%d", len(capped), trunc)
+	}
+}
+
+func TestSearchBatchNoDBEnrichment(t *testing.T) {
+	res, err := SearchBatch(context.Background(), nil, nil, "http://10.20.100.117:3000", BatchSearchParams{
+		Raw: "185.220.101.44, 185.220.101.0/24",
+	})
+	if err != nil {
+		t.Fatalf("unexpected SearchBatch error: %v", err)
+	}
+	if res.Totals.TotalTargets != 2 || len(res.Items) != 2 {
+		t.Fatalf("unexpected batch totals/items: %+v", res)
+	}
+	if res.Items[0].NeuropetraURL == "" {
+		t.Fatalf("expected neuropetraUrl for exact IP item")
+	}
+	if _, err := SearchBatch(context.Background(), nil, nil, "", BatchSearchParams{Raw: "not-an-ip"}); err == nil {
+		t.Fatalf("expected validation error when no valid IP/CIDR exists")
 	}
 }
