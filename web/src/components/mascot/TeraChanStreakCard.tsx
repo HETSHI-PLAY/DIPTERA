@@ -657,7 +657,7 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
 
   const spriteFrameCls =
     character === 'femme'
-      ? 'scale-[1.16] origin-bottom group-hover:scale-[1.20]'
+      ? 'scale-100 origin-bottom group-hover:scale-[1.03]'
       : 'scale-[1.03] origin-bottom group-hover:scale-[1.06]';
 
   return (
