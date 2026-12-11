@@ -14,7 +14,11 @@ import (
 	"time"
 )
 
-var thinkTagRe = regexp.MustCompile(`(?is)<think>[\s\S]*?</think>`)
+var (
+	thinkTagRe         = regexp.MustCompile(`(?is)<(?:think|reasoning)>[\s\S]*?</(?:think|reasoning)>`)
+	unclosedThinkTagRe = regexp.MustCompile(`(?is)<(?:think|reasoning)>[\s\S]*$`)
+	jsonFenceRe        = regexp.MustCompile("(?is)```(?:json)?\\s*([\\s\\S]*?)\\s*```")
+)
 
 // ModelDiscoveryResult returns installed (/api/tags) and active VRAM (/api/ps) models.
 type ModelDiscoveryResult struct {
@@ -29,9 +33,17 @@ type ModelDiscoveryResult struct {
 // GenerateRequest configures one Ollama /api/generate call.
 type GenerateRequest struct {
 	Model          string  `json:"model"`
+	System         string  `json:"system,omitempty"`
 	Prompt         string  `json:"prompt"`
+	Format         any     `json:"format,omitempty"`
+	Think          *bool   `json:"think,omitempty"`
 	Temperature    float64 `json:"temperature"`
 	NumCtx         int     `json:"numCtx"`
+	NumPredict     int     `json:"numPredict,omitempty"`
+	TopP           float64 `json:"topP,omitempty"`
+	TopK           int     `json:"topK,omitempty"`
+	MinP           float64 `json:"minP,omitempty"`
+	RepeatPenalty  float64 `json:"repeatPenalty,omitempty"`
 	KeepAlive      string  `json:"keepAlive,omitempty"`
 	JSONMode       bool    `json:"jsonMode"`
 	StripThinkTags bool    `json:"stripThinkTags"`
@@ -40,6 +52,7 @@ type GenerateRequest struct {
 // GenerateResponse contains raw model output and throughput metrics.
 type GenerateResponse struct {
 	Response     string  `json:"response"`
+	Thinking     string  `json:"thinking,omitempty"`
 	EvalCount    int64   `json:"evalCount"`
 	TokensPerSec float64 `json:"tokensPerSec"`
 	DurationMS   int64   `json:"durationMs"`
@@ -65,9 +78,37 @@ func NewOllamaClient(timeout time.Duration) *OllamaClient {
 	}
 }
 
-// StripThinkTags removes reasoning <think>...</think> blocks cleanly.
+// StripThinkTags removes reasoning <think>...</think> and <reasoning>...</reasoning> blocks cleanly.
 func StripThinkTags(raw string) string {
-	return strings.TrimSpace(thinkTagRe.ReplaceAllString(raw, ""))
+	cleaned := thinkTagRe.ReplaceAllString(raw, "")
+	cleaned = unclosedThinkTagRe.ReplaceAllString(cleaned, "")
+	return strings.TrimSpace(cleaned)
+}
+
+// ParseJSONSafe parses an LLM response containing JSON (with optional think tags, code fences, or surrounding prose).
+func ParseJSONSafe(raw string) (map[string]any, bool) {
+	cleaned := StripThinkTags(raw)
+	if cleaned == "" {
+		return nil, false
+	}
+	if m := jsonFenceRe.FindStringSubmatch(cleaned); len(m) == 2 {
+		var obj map[string]any
+		if json.Unmarshal([]byte(strings.TrimSpace(m[1])), &obj) == nil && obj != nil {
+			return obj, true
+		}
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(cleaned), &obj) == nil && obj != nil {
+		return obj, true
+	}
+	firstB := strings.IndexByte(cleaned, '{')
+	lastB := strings.LastIndexByte(cleaned, '}')
+	if firstB >= 0 && lastB > firstB {
+		if json.Unmarshal([]byte(cleaned[firstB:lastB+1]), &obj) == nil && obj != nil {
+			return obj, true
+		}
+	}
+	return nil, false
 }
 
 // DiscoverModels queries /api/tags and /api/ps on an Ollama server.
@@ -136,19 +177,44 @@ func (c *OllamaClient) Generate(ctx context.Context, baseURL string, req Generat
 	if base == "" {
 		return GenerateResponse{}, fmt.Errorf("ollama baseURL empty")
 	}
+	options := map[string]any{
+		"temperature": req.Temperature,
+		"num_ctx":     maxInt(req.NumCtx, 4096),
+	}
+	if req.NumPredict > 0 {
+		options["num_predict"] = req.NumPredict
+	}
+	if req.TopP > 0 {
+		options["top_p"] = req.TopP
+	}
+	if req.TopK > 0 {
+		options["top_k"] = req.TopK
+	}
+	if req.MinP > 0 {
+		options["min_p"] = req.MinP
+	}
+	if req.RepeatPenalty > 0 {
+		options["repeat_penalty"] = req.RepeatPenalty
+	}
+
 	payload := map[string]any{
-		"model":  req.Model,
-		"prompt": req.Prompt,
-		"stream": false,
-		"options": map[string]any{
-			"temperature": req.Temperature,
-			"num_ctx":     maxInt(req.NumCtx, 4096),
-		},
+		"model":   req.Model,
+		"prompt":  req.Prompt,
+		"stream":  false,
+		"options": options,
+	}
+	if strings.TrimSpace(req.System) != "" {
+		payload["system"] = req.System
+	}
+	if req.Think != nil {
+		payload["think"] = *req.Think
 	}
 	if req.KeepAlive != "" {
 		payload["keep_alive"] = req.KeepAlive
 	}
-	if req.JSONMode {
+	if req.Format != nil {
+		payload["format"] = req.Format
+	} else if req.JSONMode {
 		payload["format"] = "json"
 	}
 
@@ -176,6 +242,10 @@ func (c *OllamaClient) Generate(ctx context.Context, baseURL string, req Generat
 
 	var parsed struct {
 		Response     string `json:"response"`
+		Thinking     string `json:"thinking"`
+		Message      *struct {
+			Thinking string `json:"thinking"`
+		} `json:"message"`
 		EvalCount    int64  `json:"eval_count"`
 		EvalDuration int64  `json:"eval_duration"`
 	}
@@ -187,6 +257,10 @@ func (c *OllamaClient) Generate(ctx context.Context, baseURL string, req Generat
 	if req.StripThinkTags {
 		outText = StripThinkTags(outText)
 	}
+	thinkingText := strings.TrimSpace(parsed.Thinking)
+	if thinkingText == "" && parsed.Message != nil {
+		thinkingText = strings.TrimSpace(parsed.Message.Thinking)
+	}
 
 	tokPerSec := 0.0
 	if parsed.EvalCount > 0 && parsed.EvalDuration > 0 {
@@ -194,6 +268,7 @@ func (c *OllamaClient) Generate(ctx context.Context, baseURL string, req Generat
 	}
 	return GenerateResponse{
 		Response:     outText,
+		Thinking:     thinkingText,
 		EvalCount:    parsed.EvalCount,
 		TokensPerSec: tokPerSec,
 		DurationMS:   time.Since(start).Milliseconds(),

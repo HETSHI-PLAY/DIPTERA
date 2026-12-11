@@ -23,7 +23,6 @@ import {
   deleteStudioSecret,
   deleteUser,
   disconnectGoogleOAuth,
-  discoverGPUModels,
   getCounters,
   getGoogleOAuthAuthURL,
   getGoogleOAuthStatus,
@@ -40,11 +39,10 @@ import {
   updateStudioWorkspace,
   updateUser,
   upsertStudioGPU,
-  upsertStudioPreset,
-  type AiPresetItem,
   type CounterSnapshot,
   type WazuhConfig,
 } from '../lib/api';
+import { AIPresetManager } from '../components/studio/AIPresetManager';
 import { SectionCard, StatusPill, UserAvatar } from '../components/ui/Primitives';
 
 type SettingsTab = 'runtime' | 'tenants' | 'wazuh' | 'vault' | 'gpu' | 'users';
@@ -145,7 +143,6 @@ export function SettingsView({
   const [gpuSlots, setGpuSlots] = useState(1);
   const [gpuFallback, setGpuFallback] = useState('');
   const [gpuAutoFailover, setGpuAutoFailover] = useState(false);
-  const [selectedModelGPU, setSelectedModelGPU] = useState('a30');
 
   // 6. Users
   const [username, setUsername] = useState('');
@@ -189,12 +186,6 @@ export function SettingsView({
       setClearWzPassword(false);
     }
   }, [wazuhQ.data]);
-
-  const discoverGPUQ = useQuery({
-    queryKey: ['gpu-models', selectedModelGPU],
-    queryFn: () => discoverGPUModels(selectedModelGPU),
-    enabled: tab === 'gpu' && Boolean(selectedModelGPU),
-  });
 
   const runtimeMut = useMutation({
     mutationFn: (patch: Record<string, unknown>) =>
@@ -401,37 +392,6 @@ export function SettingsView({
     onError: (err) => onToast('error', (err as Error).message),
   });
 
-  const setGpuDefaultPresetMut = useMutation({
-    mutationFn: (preset: AiPresetItem) => upsertStudioPreset({ ...preset, isDefault: true }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['studio-overview'] });
-      void qc.invalidateQueries({ queryKey: ['presets'] });
-      onToast('success', `Default model GPU ${selectedModelGPU.toUpperCase()} diperbarui`);
-    },
-    onError: (err) => onToast('error', (err as Error).message),
-  });
-
-  const saveQuickGpuModelMut = useMutation({
-    mutationFn: ({ preset, stageKey, model }: { preset: AiPresetItem; stageKey: 'stage1' | 'stage2' | 'stage3'; model: string }) =>
-      upsertStudioPreset({
-        ...preset,
-        isDefault: true,
-        stages: {
-          ...preset.stages,
-          [stageKey]: {
-            ...preset.stages[stageKey],
-            model,
-          },
-        },
-      }),
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['studio-overview'] });
-      void qc.invalidateQueries({ queryKey: ['presets'] });
-      onToast('success', `Model default GPU ${selectedModelGPU.toUpperCase()} disimpan`);
-    },
-    onError: (err) => onToast('error', (err as Error).message),
-  });
-
   const createUserMut = useMutation({
     mutationFn: () => createUser({ username: username.trim(), displayName: displayName.trim(), password, role }),
     onSuccess: () => {
@@ -536,8 +496,6 @@ export function SettingsView({
   };
 
   const activeTenants = studioQ.data?.workspaceProfiles.find((w) => w.workspace === tenantWs)?.tenants ?? [];
-  const gpuPresetsForSelected = (studioQ.data?.aiPresets ?? []).filter((p) => p.gpuHostId === selectedModelGPU);
-  const activeDefaultForSelected = gpuPresetsForSelected.find((p) => p.isDefault) ?? gpuPresetsForSelected[0];
 
   const NAV_TABS: Array<{ key: SettingsTab; label: string; sub: string; icon: typeof Sliders }> = [
     { key: 'runtime', label: 'Workspace & Runtime', sub: 'Sandbox, URL service & Sheets', icon: Sliders },
@@ -1305,9 +1263,9 @@ export function SettingsView({
             </div>
           )}
 
-          {/* TAB 5: GPU & MODEL AI (QA #3: PER-GPU DEFAULT MODEL + ADD/DELETE GPU) */}
+          {/* TAB 5: GPU & PRESET MODEL AI MODULAR */}
           {tab === 'gpu' && (
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
+            <div className="space-y-4">
               <SectionCard title="Registri Node GPU Ollama">
                 <div className="space-y-3 text-xs">
                   <div className="divide-y divide-[var(--line)] rounded-xl border border-[var(--line)]">
@@ -1338,7 +1296,7 @@ export function SettingsView({
 
                   <div className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3 space-y-2.5">
                     <div className="font-bold text-[var(--text)]">Tambah / Perbarui Node GPU</div>
-                    <div className="grid grid-cols-2 gap-2">
+                    <div className="grid grid-cols-1 md:grid-cols-4 gap-2">
                       <input
                         type="text"
                         value={gpuId}
@@ -1358,7 +1316,7 @@ export function SettingsView({
                         value={gpuUrl}
                         onChange={(e) => setGpuUrl(e.target.value)}
                         placeholder="http://host:11434"
-                        className="h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular col-span-2"
+                        className="h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular md:col-span-2"
                       />
                       <input
                         type="number"
@@ -1375,15 +1333,15 @@ export function SettingsView({
                         placeholder="Fallback GPU (opsional)"
                         className="h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular"
                       />
+                      <label className="inline-flex items-center gap-2 cursor-pointer md:col-span-2">
+                        <input
+                          type="checkbox"
+                          checked={gpuAutoFailover}
+                          onChange={(e) => setGpuAutoFailover(e.target.checked)}
+                        />
+                        <span>Auto-Failover ke GPU cadangan bila Ollama tidak merespons</span>
+                      </label>
                     </div>
-                    <label className="inline-flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={gpuAutoFailover}
-                        onChange={(e) => setGpuAutoFailover(e.target.checked)}
-                      />
-                      <span>Auto-Failover ke GPU cadangan bila Ollama tidak merespons</span>
-                    </label>
                     <div>
                       <button
                         type="button"
@@ -1399,104 +1357,11 @@ export function SettingsView({
                 </div>
               </SectionCard>
 
-              <SectionCard
-                title="Default Model & Discovery per GPU"
-                subtitle="Atur preset & model default terpisah untuk A30, GTX, atau GPU baru"
-              >
-                <div className="space-y-3 text-xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="inline-flex p-0.5 rounded-lg bg-[var(--control)] border border-[var(--line)]">
-                      {(studioQ.data?.gpuHosts ?? []).map((g) => (
-                        <button
-                          key={g.id}
-                          type="button"
-                          onClick={() => setSelectedModelGPU(g.id)}
-                          className={`px-3 py-1.5 rounded-md font-semibold ${
-                            selectedModelGPU === g.id
-                              ? 'bg-[var(--surface)] text-[var(--ws-accent-text)] shadow-xs'
-                              : 'text-[var(--muted)]'
-                          }`}
-                        >
-                          {g.id.toUpperCase()}
-                        </button>
-                      ))}
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => void discoverGPUModels(selectedModelGPU).then(() => discoverGPUQ.refetch())}
-                      className="text-xs font-semibold text-[var(--ws-accent-text)] hover:underline"
-                    >
-                      Scan Model Ollama
-                    </button>
-                  </div>
-
-                  <div className="rounded-lg border border-[var(--line)] bg-[var(--surface-2)] px-3 py-2 font-mono-tabular flex items-center justify-between">
-                    <span>
-                      {discoverGPUQ.data?.reachable
-                        ? `${discoverGPUQ.data.models.length} model tersedia di Ollama`
-                        : 'Mengambil daftar model Ollama...'}
-                    </span>
-                    <span className="text-[var(--muted)]">VRAM aktif: {discoverGPUQ.data?.loadedVram.length ?? 0}</span>
-                  </div>
-
-                  <div className="space-y-2">
-                    <div className="font-semibold text-[var(--text-2)]">Pilih Preset Default untuk {selectedModelGPU.toUpperCase()}:</div>
-                    {gpuPresetsForSelected.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => setGpuDefaultPresetMut.mutate(p)}
-                        className={`w-full text-left p-2.5 rounded-xl border transition-colors ${
-                          p.isDefault
-                            ? 'bg-[var(--green-bg)] border-[var(--green-line)] text-[var(--green)]'
-                            : 'bg-[var(--surface-2)] border-[var(--line)] hover:bg-[var(--surface-hover)]'
-                        }`}
-                      >
-                        <div className="font-bold flex items-center justify-between">
-                          <span>{p.name}</span>
-                          <span className="font-mono-tabular">{p.isDefault ? 'DEFAULT AKTIF' : 'Klik jadikan default'}</span>
-                        </div>
-                        <div className="text-[var(--muted)] mt-0.5">{p.description}</div>
-                      </button>
-                    ))}
-                  </div>
-
-                  {activeDefaultForSelected && (
-                    <div className="pt-2 border-t border-[var(--line)] space-y-2">
-                      <div className="font-bold text-[var(--text)]">
-                        Model Cepat pada Default ({activeDefaultForSelected.name})
-                      </div>
-                      {(['stage1', 'stage2', 'stage3'] as const).map((sk, idx) => {
-                        const st = activeDefaultForSelected.stages[sk];
-                        if (!st) return null;
-                        const opts = Array.from(new Set([st.model, ...(discoverGPUQ.data?.models ?? [])]));
-                        return (
-                          <div key={sk} className="grid grid-cols-12 gap-2 items-center">
-                            <span className="col-span-3 font-semibold text-[var(--text-2)]">Stage {idx + 1}</span>
-                            <select
-                              value={st.model}
-                              onChange={(e) =>
-                                saveQuickGpuModelMut.mutate({
-                                  preset: activeDefaultForSelected,
-                                  stageKey: sk,
-                                  model: e.target.value,
-                                })
-                              }
-                              className="col-span-9 h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] font-mono-tabular"
-                            >
-                              {opts.map((m) => (
-                                <option key={m} value={m}>
-                                  {m}
-                                </option>
-                              ))}
-                            </select>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
-              </SectionCard>
+              <AIPresetManager
+                gpuHosts={studioQ.data?.gpuHosts ?? []}
+                presets={studioQ.data?.aiPresets ?? []}
+                onToast={onToast}
+              />
             </div>
           )}
 

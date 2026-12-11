@@ -161,31 +161,26 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
 
   const resolvedStageModels = useMemo((): Record<'stage1' | 'stage2' | 'stage3', StageOverrideConfig> => {
     const fallback: Record<'stage1' | 'stage2' | 'stage3', StageOverrideConfig> = {
-      stage1: { enabled: true, model: 'hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M', temperature: 0.15, numCtx: 8192 },
-      stage2: { enabled: true, model: 'hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest', temperature: 0.2, numCtx: 16384 },
-      stage3: { enabled: true, model: 'qwen3.5:9b', temperature: 0.1, numCtx: 16384 },
+      stage1: { enabled: true, model: 'hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M', temperature: 0.15, numCtx: 8192, numPredict: 2048, jsonMode: false, stripThinkTags: true, think: false },
+      stage2: { enabled: true, model: 'hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest', temperature: 0.2, numCtx: 16384, numPredict: 4096, jsonMode: true, stripThinkTags: true, think: true },
+      stage3: { enabled: true, model: 'qwen3.5:9b', temperature: 0.1, numCtx: 16384, numPredict: 6144, jsonMode: true, stripThinkTags: true, think: false },
     };
     if (!activeGPUPreset?.stages) return fallback;
     const s = activeGPUPreset.stages;
+    const pick = (k: 'stage1' | 'stage2' | 'stage3'): StageOverrideConfig => ({
+      enabled: s[k]?.enabled ?? fallback[k].enabled,
+      model: s[k]?.model ?? fallback[k].model,
+      temperature: s[k]?.temperature ?? fallback[k].temperature,
+      numCtx: s[k]?.numCtx ?? fallback[k].numCtx,
+      numPredict: s[k]?.numPredict ?? fallback[k].numPredict,
+      jsonMode: s[k]?.jsonMode ?? fallback[k].jsonMode,
+      stripThinkTags: s[k]?.stripThinkTags ?? fallback[k].stripThinkTags,
+      think: s[k]?.think ?? fallback[k].think,
+    });
     return {
-      stage1: {
-        enabled: s.stage1?.enabled ?? fallback.stage1.enabled,
-        model: s.stage1?.model ?? fallback.stage1.model,
-        temperature: s.stage1?.temperature ?? fallback.stage1.temperature,
-        numCtx: s.stage1?.numCtx ?? fallback.stage1.numCtx,
-      },
-      stage2: {
-        enabled: s.stage2?.enabled ?? fallback.stage2.enabled,
-        model: s.stage2?.model ?? fallback.stage2.model,
-        temperature: s.stage2?.temperature ?? fallback.stage2.temperature,
-        numCtx: s.stage2?.numCtx ?? fallback.stage2.numCtx,
-      },
-      stage3: {
-        enabled: s.stage3?.enabled ?? fallback.stage3.enabled,
-        model: s.stage3?.model ?? fallback.stage3.model,
-        temperature: s.stage3?.temperature ?? fallback.stage3.temperature,
-        numCtx: s.stage3?.numCtx ?? fallback.stage3.numCtx,
-      },
+      stage1: pick('stage1'),
+      stage2: pick('stage2'),
+      stage3: pick('stage3'),
     };
   }, [activeGPUPreset]);
 

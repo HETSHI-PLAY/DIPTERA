@@ -304,3 +304,56 @@ func TestBuildReportDOCXPreservesRawIPAndTables(t *testing.T) {
 		t.Fatalf("expected table, heading, and raw IP in word/document.xml, got: %s", docXML)
 	}
 }
+
+func TestRenderEmailAndTelegramTemplatesN8nParity(t *testing.T) {
+	md := "#SECURITY OPERATIONS CENTER - LEVEL 1 INCIDENT REPORT  \n**ACAD CSIRT - CONFIDENTIAL / INTERNAL USE ONLY**\n---\n\n| Nomor Tiket | ASOC-01 | Severity | High |\n| :---- | :---- | :---- | :---- |\n| **Tanggal & Waktu** | 11 Des 2026 09:00 WIB | **Status** | Closed |\n| **Organisasi Target** | SGU | **Sumber Deteksi** | Wazuh SIEM |\n| **Nama Agent** | web-01 (10.1.1.5) | **Klasifikasi** | True Positive |\n\n**1. RINGKASAN INSIDEN**\n\nSerangan SQLi terdeteksi dari 185.220.101.45.\n\n**2. DETAIL ALERT**\n\n| Field | Detail |\n| --- | --- |\n| Rule ID | 31104 |\n\n**4. INDIKATOR SERANGAN DAN KOMPROMI**\n**1. INDIKATOR SERANGAN (IOA)**\n\n| Tipe IoA | Nilai | Keterangan |\n| --- | --- | --- |\n| Path | `/login` | Target |\n\n**2. INDIKATOR KOMPROMI (IOC)**\n\n| Tipe IoC | Nilai | Negara (ASN) | AbuseIPDB | Keterangan |\n| --- | --- | --- | --- | --- |\n| IPv4 | 185.220.101.45 | DE (AS205) | **98%** | Malicious |\n\n— end of document —"
+
+	host, dateRange := ExtractHeaderMetaFromMarkdown(md)
+	if host != "web-01 (10.1.1.5)" || dateRange != "11 Des 2026 09:00 WIB" {
+		t.Fatalf("unexpected extracted header meta: host=%q date=%q", host, dateRange)
+	}
+	sec1 := ExtractExecutiveSummary(md)
+	if !strings.Contains(sec1, "185.220.101.45") || strings.Contains(sec1, "DETAIL ALERT") {
+		t.Fatalf("unexpected section 1 summary: %q", sec1)
+	}
+
+	emailTpl := `<p>Dear {{client_name}}</p><p>{{email_summary}}</p><span style="background-color: {{severity_bg}}; color: {{severity_text}}">{{severity}}</span><div>{{date_identified}} {{ticket_number}} {{case_id}}</div>`
+	outEmail := RenderEmailTemplate(emailTpl, EmailTemplateData{
+		CaseName:       "[HIGH] SQLi on web-01",
+		Severity:       "High",
+		Classification: "True Positive",
+		Ticket:         "ASOC-01",
+		Tenant:         "SGU",
+		Workspace:      "asoc",
+		Host:           host,
+		DateRange:      dateRange,
+		IRISCaseID:     "3789",
+		Summary:        sec1,
+	})
+	for _, want := range []string{"Dear SGU", "185.220.101.45", "#fff7ed", "#c2410c", "ASOC-01", "3789", "11 Des 2026 09:00 WIB"} {
+		if !strings.Contains(outEmail, want) {
+			t.Fatalf("missing %q in rendered email: %s", want, outEmail)
+		}
+	}
+
+	tgOut := RenderTelegramTemplate(`[Diptera {{workspace}}] {{case_name}} | {{ticket_number}} | #{{iris_case_id}}`, EmailTemplateData{
+		Workspace:  "asoc",
+		CaseName:   "[HIGH] SQLi on web-01",
+		Ticket:     "ASOC-01",
+		IRISCaseID: "3789",
+	})
+	if tgOut != "[Diptera ASOC] [HIGH] SQLi on web-01 | ASOC-01 | #3789" {
+		t.Fatalf("unexpected telegram rendering: %q", tgOut)
+	}
+
+	bundle := BuildACADReportBundle(md, "asoc", "", "Preview")
+	for _, wantHTML := range []string{
+		"<h2>4. INDIKATOR SERANGAN DAN KOMPROMI</h2>",
+		"<h3>1. INDIKATOR SERANGAN (IOA)</h3>",
+		"<h3>2. INDIKATOR KOMPROMI (IOC)</h3>",
+	} {
+		if !strings.Contains(bundle.IndexHTML, wantHTML) {
+			t.Fatalf("expected %s in ACAD HTML: %s", wantHTML, bundle.IndexHTML)
+		}
+	}
+}

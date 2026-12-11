@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
+	"github.com/HETSHI-PLAY/diptera/internal/db"
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
@@ -629,9 +630,14 @@ func (s *Service) RollbackPrompt(ctx context.Context, key string, targetVersion 
 	return updated, targetVersion, err
 }
 
-// ResetPromptToDefault restores the initial seeded prompt (version 1) as a new version snapshot.
+// ResetPromptToDefault restores the canonical default n8n ACAD CSIRT template (or version 1 fallback) as a new version snapshot.
 func (s *Service) ResetPromptToDefault(ctx context.Context, key, actor string) (*PromptTemplateRecord, error) {
-	updated, _, err := s.RollbackPrompt(ctx, key, 1, "Reset ke template default awal", actor)
+	k := strings.TrimSpace(key)
+	if defContent, ok := db.DefaultPromptTemplateMap()[k]; ok && strings.TrimSpace(defContent) != "" {
+		updated, _, err := s.UpdatePrompt(ctx, k, defContent, "Reset ke template default resmi n8n ACAD CSIRT", actor)
+		return updated, err
+	}
+	updated, _, err := s.RollbackPrompt(ctx, k, 1, "Reset ke template default awal", actor)
 	return updated, err
 }
 

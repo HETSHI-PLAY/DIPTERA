@@ -224,6 +224,8 @@ export function App() {
 
   const isAdmin = user.role === 'admin';
   const sandboxMode = metaQ.data?.sandboxMode ?? healthQ.data?.sandboxMode ?? false;
+  const workspaceIrisBaseUrl =
+    workspace === 'soc' ? metaQ.data?.socIrisBaseUrl || metaQ.data?.irisBaseUrl : metaQ.data?.irisBaseUrl;
   const activeQueueCount = (queueQ.data?.items ?? []).filter((r) => ['queued', 'running', 'delivering'].includes(r.status)).length;
   const pendingApprovalCount = approvalsQ.data?.counts.pending ?? 0;
 
@@ -252,7 +254,14 @@ export function App() {
         onLogout={() => void handleLogout()}
       />
 
-      <RejectionBanner items={rejectionsQ.data?.items ?? []} onToast={pushToast} />
+      <RejectionBanner
+        items={rejectionsQ.data?.items ?? []}
+        onOpenApproval={(approvalId, ws) => {
+          if (ws === 'asoc' || ws === 'soc') setWorkspace(ws);
+          navigate('approvals', { approvalId });
+        }}
+        onToast={pushToast}
+      />
 
       <div className="flex-1 flex flex-col lg:flex-row">
         <Sidebar
@@ -291,6 +300,7 @@ export function App() {
                 {activeNav === 'history' && (
                   <HistoryView
                     workspace={workspace}
+                    irisBaseUrl={workspaceIrisBaseUrl}
                     onInspectRun={setInspectRunId}
                     onInspectIP={setInspectIP}
                     onRepeatCase={(meta) => void handleRepeatFromMeta(meta)}
@@ -300,6 +310,7 @@ export function App() {
                 {activeNav === 'approvals' && (
                   <ApprovalView
                     workspace={workspace}
+                    irisBaseUrl={workspaceIrisBaseUrl}
                     currentUserId={user.id}
                     initialApprovalId={route.approvalId}
                     onSelectApprovalId={(id) =>

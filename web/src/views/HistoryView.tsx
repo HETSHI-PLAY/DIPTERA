@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Clock, Copy, Download, Eye, FileJson, FileText, RotateCcw, Search, Trash2 } from 'lucide-react';
+import { Clock, Copy, Download, ExternalLink, Eye, FileJson, FileText, RotateCcw, Search, Trash2 } from 'lucide-react';
 import { useEffect, useMemo, useState } from 'react';
 import {
   deleteHistory,
@@ -12,19 +12,21 @@ import {
   type HistoryEntry,
 } from '../lib/api';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
-import { formatIrisID } from '../lib/numbering';
+import { buildIrisCaseUrl, formatIrisID } from '../lib/numbering';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
 import { ReportPreviewModal } from '../components/ui/ReportPreviewModal';
 import { EmptyState, PaginationBar, SectionCard, SeverityBadge, SlideDrawer, StatusPill } from '../components/ui/Primitives';
 
 export function HistoryView({
   workspace,
+  irisBaseUrl,
   onInspectRun,
   onInspectIP,
   onRepeatCase,
   onToast,
 }: {
   workspace: 'asoc' | 'soc';
+  irisBaseUrl?: string;
   onInspectRun: (runId: string) => void;
   onInspectIP: (ip: string) => void;
   onRepeatCase?: (meta: { workspace: string; tenant?: string; ticketNumber?: string; irisCaseId?: string }) => void;
@@ -363,6 +365,20 @@ export function HistoryView({
                 </div>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                {(() => {
+                  const irisHref = buildIrisCaseUrl(irisBaseUrl, drawerEntry.irisCaseId);
+                  return irisHref ? (
+                    <a
+                      href={irisHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      IRIS {formatIrisID(drawerEntry.irisCaseId)}
+                    </a>
+                  ) : null;
+                })()}
                 {drawerMD && (
                   <>
                     <button

@@ -31,11 +31,14 @@ func TestClassifyRule31162AppErrorFP(t *testing.T) {
 	if ctx.Classification != "False Positive" {
 		t.Fatalf("expected False Positive for Rule 31162, got %s", ctx.Classification)
 	}
-	if !ctx.IsHTTP500 || ctx.Severity != "Medium" {
-		t.Fatalf("expected IsHTTP500=true and Medium severity, got %+v", ctx)
+	if !ctx.IsHTTP500 || ctx.Severity != "Medium" || ctx.SeverityID != 1 {
+		t.Fatalf("expected IsHTTP500=true and Medium (id=1) severity, got %+v", ctx)
 	}
-	if !strings.HasPrefix(ctx.CaseName, "[MEDIUM] [False Positive]") {
-		t.Fatalf("unexpected case name format: %s", ctx.CaseName)
+	if !strings.HasPrefix(ctx.CaseName, "[MEDIUM] ") || strings.Contains(ctx.CaseName, "[False Positive]") {
+		t.Fatalf("unexpected case name format (must match n8n [SEVERITY] ... on <Host>): %s", ctx.CaseName)
+	}
+	if MapSeverityToIRISID("Critical") != 6 || MapSeverityToIRISID("High") != 5 || MapSeverityToIRISID("Medium") != 1 || MapSeverityToIRISID("Low") != 4 {
+		t.Fatalf("IRIS severity IDs do not match n8n mapping")
 	}
 }
 

@@ -8,9 +8,21 @@ import (
 	"fmt"
 	"net/netip"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 )
+
+// ParsedVuln captures normalized CVE metadata from Wazuh vulnerability-detector alerts.
+type ParsedVuln struct {
+	CVEID       string  `json:"cveId"`
+	CVSS        float64 `json:"cvss"`
+	Severity    string  `json:"severity"`
+	PackageName string  `json:"packageName"`
+	PackageVer  string  `json:"packageVersion"`
+	Vector      string  `json:"attackVector"`
+	Title       string  `json:"title"`
+}
 
 // ParsedAlert holds normalized fields extracted from a single Wazuh / OpenSearch alert event.
 type ParsedAlert struct {
@@ -20,6 +32,9 @@ type ParsedAlert struct {
 	RuleLevel       int            `json:"ruleLevel"`
 	RuleDescription string         `json:"ruleDescription"`
 	RuleGroups      []string       `json:"ruleGroups"`
+	MitreIDs        []string       `json:"mitreIds,omitempty"`
+	MitreTechniques []string       `json:"mitreTechniques,omitempty"`
+	MitreTactics    []string       `json:"mitreTactics,omitempty"`
 	AgentName       string         `json:"agentName"`
 	AgentIP         string         `json:"agentIp"`
 	PredecoderHost  string         `json:"predecoderHost"`
@@ -27,12 +42,21 @@ type ParsedAlert struct {
 	Location        string         `json:"location"`
 	SrcIP           string         `json:"srcIp"`
 	SrcPort         string         `json:"srcPort"`
+	DstIP           string         `json:"dstIp,omitempty"`
+	DstPort         string         `json:"dstPort,omitempty"`
+	SrcUser         string         `json:"srcUser,omitempty"`
 	HTTPMethod      string         `json:"httpMethod"`
 	Endpoint        string         `json:"endpoint"`
 	HTTPStatus      int            `json:"httpStatus"`
 	UserAgent       string         `json:"userAgent"`
 	FullLog         string         `json:"fullLog"`
 	CVEs            []string       `json:"cves"`
+	PackageName     string         `json:"packageName,omitempty"`
+	PackageVersion  string         `json:"packageVersion,omitempty"`
+	CVSS            float64        `json:"cvss,omitempty"`
+	VulnSeverity    string         `json:"vulnSeverity,omitempty"`
+	VulnTitle       string         `json:"vulnTitle,omitempty"`
+	VulnVector      string         `json:"vulnVector,omitempty"`
 	RawMap          map[string]any `json:"-"`
 }
 
@@ -47,17 +71,34 @@ type HAProxyClient struct {
 
 // BatchParseResult summarizes parsed, deduplicated alerts and extracted indicators.
 type BatchParseResult struct {
-	Alerts           []ParsedAlert `json:"alerts"`
-	Primary          ParsedAlert   `json:"primary"`
-	TotalInput       int           `json:"totalInput"`
-	UniqueCount      int           `json:"uniqueCount"`
-	DuplicateDropped int           `json:"duplicateDropped"`
-	SourceIPs        []string      `json:"sourceIps"`
-	Endpoints        []string      `json:"endpoints"`
-	RuleIDs          []string      `json:"ruleIds"`
-	CVEs             []string      `json:"cves"`
-	FileHashes       []string      `json:"fileHashes,omitempty"`
-	AffectedAgents   []string      `json:"affectedAgents"`
+	Alerts           []ParsedAlert     `json:"alerts"`
+	Primary          ParsedAlert       `json:"primary"`
+	TotalInput       int               `json:"totalInput"`
+	UniqueCount      int               `json:"uniqueCount"`
+	DuplicateDropped int               `json:"duplicateDropped"`
+	SourceIPs        []string          `json:"sourceIps"`
+	TargetIPs        []string          `json:"targetIps,omitempty"`
+	DstPorts         []string          `json:"dstPorts,omitempty"`
+	SrcUsers         []string          `json:"srcUsers,omitempty"`
+	Endpoints        []string          `json:"endpoints"`
+	HTTPMethods      []string          `json:"httpMethods,omitempty"`
+	HTTPStatusCounts map[int]int       `json:"httpStatusCounts,omitempty"`
+	UserAgents       []string          `json:"userAgents,omitempty"`
+	RuleIDs          []string          `json:"ruleIds"`
+	RuleDescriptions []string          `json:"ruleDescriptions,omitempty"`
+	RuleGroups       []string          `json:"ruleGroups,omitempty"`
+	MaxRuleLevel     int               `json:"maxRuleLevel,omitempty"`
+	MitreIDs         []string          `json:"mitreIds,omitempty"`
+	MitreTechniques  []string          `json:"mitreTechniques,omitempty"`
+	MitreTactics     []string          `json:"mitreTactics,omitempty"`
+	CVEs             []string          `json:"cves"`
+	VulnDetails      []ParsedVuln      `json:"vulnDetails,omitempty"`
+	FileHashes       []string          `json:"fileHashes,omitempty"`
+	AffectedAgents   []string          `json:"affectedAgents"`
+	AffectedAgentIPs map[string]string `json:"affectedAgentIps,omitempty"`
+	LogSources       []string          `json:"logSources,omitempty"`
+	FirstTimestamp   string            `json:"firstTimestamp,omitempty"`
+	LastTimestamp    string            `json:"lastTimestamp,omitempty"`
 }
 
 var (
@@ -65,6 +106,8 @@ var (
 	combinedHTTPRe = regexp.MustCompile(`"(GET|POST|PUT|DELETE|PATCH|HEAD|OPTIONS)\s+([^"\s]+)\s+HTTP/[^"]+"\s+(\d{3})\s+\d+(?:\s+"[^"]*"\s+"([^"]*)")?`)
 	cveRe          = regexp.MustCompile(`(?i)\bCVE-\d{4}-\d{4,7}\b`)
 	uaHeaderRe     = regexp.MustCompile(`(?i)user-agent[:=]\s*([^\r\n"]+)`)
+	sshUserRe      = regexp.MustCompile(`(?i)(?:invalid user|for (?:invalid user )?)\s*([A-Za-z0-9._@-]+)\s+from\b`)
+	sshPortRe      = regexp.MustCompile(`(?i)\bport\s+(\d{1,5})\b`)
 	hexHashRe      = regexp.MustCompile(`^[0-9a-fA-F]{32,64}$`)
 )
 
@@ -110,14 +153,40 @@ func ParseRawAlerts(raw string) (BatchParseResult, error) {
 	seenAlerts := make(map[string]struct{}, len(rawObjects))
 	alerts := make([]ParsedAlert, 0, len(rawObjects))
 	ipSet := map[string]struct{}{}
+	targetIPSet := map[string]struct{}{}
+	dstPortSet := map[string]struct{}{}
+	srcUserSet := map[string]struct{}{}
 	endpointSet := map[string]struct{}{}
+	methodSet := map[string]struct{}{}
+	uaSet := map[string]struct{}{}
 	ruleSet := map[string]struct{}{}
+	ruleDescSet := map[string]struct{}{}
+	ruleGroupSet := map[string]struct{}{}
+	mitreIDSet := map[string]struct{}{}
+	mitreTechSet := map[string]struct{}{}
+	mitreTacticSet := map[string]struct{}{}
 	cveSet := map[string]struct{}{}
+	vulnMap := map[string]ParsedVuln{}
 	hashSet := map[string]struct{}{}
 	agentSet := map[string]struct{}{}
+	logSourceSet := map[string]struct{}{}
 
-	var res BatchParseResult
-	res.TotalInput = len(rawObjects)
+	res := BatchParseResult{
+		TotalInput:       len(rawObjects),
+		HTTPStatusCounts: map[int]int{},
+		AffectedAgentIPs: map[string]string{},
+	}
+
+	appendUnique := func(dst *[]string, seen map[string]struct{}, val string) {
+		v := strings.TrimSpace(val)
+		if v == "" {
+			return
+		}
+		if _, ok := seen[v]; !ok {
+			seen[v] = struct{}{}
+			*dst = append(*dst, v)
+		}
+	}
 
 	for _, obj := range rawObjects {
 		p := normalizeSingleAlert(obj)
@@ -129,46 +198,84 @@ func ParseRawAlerts(raw string) (BatchParseResult, error) {
 		seenAlerts[sig] = struct{}{}
 		alerts = append(alerts, p)
 
-		if p.SrcIP != "" {
-			if _, ok := ipSet[p.SrcIP]; !ok {
-				ipSet[p.SrcIP] = struct{}{}
-				res.SourceIPs = append(res.SourceIPs, p.SrcIP)
+		if p.RuleLevel > res.MaxRuleLevel {
+			res.MaxRuleLevel = p.RuleLevel
+		}
+		if p.Timestamp != "" {
+			if res.FirstTimestamp == "" || p.Timestamp < res.FirstTimestamp {
+				res.FirstTimestamp = p.Timestamp
+			}
+			if res.LastTimestamp == "" || p.Timestamp > res.LastTimestamp {
+				res.LastTimestamp = p.Timestamp
 			}
 		}
-		if p.Endpoint != "" {
-			if _, ok := endpointSet[p.Endpoint]; !ok {
-				endpointSet[p.Endpoint] = struct{}{}
-				res.Endpoints = append(res.Endpoints, p.Endpoint)
-			}
+		appendUnique(&res.SourceIPs, ipSet, p.SrcIP)
+		appendUnique(&res.TargetIPs, targetIPSet, p.DstIP)
+		appendUnique(&res.TargetIPs, targetIPSet, p.AgentIP)
+		appendUnique(&res.DstPorts, dstPortSet, p.DstPort)
+		appendUnique(&res.SrcUsers, srcUserSet, p.SrcUser)
+		appendUnique(&res.Endpoints, endpointSet, p.Endpoint)
+		appendUnique(&res.HTTPMethods, methodSet, p.HTTPMethod)
+		if p.HTTPStatus > 0 {
+			res.HTTPStatusCounts[p.HTTPStatus]++
 		}
-		if p.RuleID != "" {
-			if _, ok := ruleSet[p.RuleID]; !ok {
-				ruleSet[p.RuleID] = struct{}{}
-				res.RuleIDs = append(res.RuleIDs, p.RuleID)
-			}
+		appendUnique(&res.UserAgents, uaSet, p.UserAgent)
+		appendUnique(&res.RuleIDs, ruleSet, p.RuleID)
+		appendUnique(&res.RuleDescriptions, ruleDescSet, p.RuleDescription)
+		for _, g := range p.RuleGroups {
+			appendUnique(&res.RuleGroups, ruleGroupSet, g)
+		}
+		for _, m := range p.MitreIDs {
+			appendUnique(&res.MitreIDs, mitreIDSet, m)
+		}
+		for _, m := range p.MitreTechniques {
+			appendUnique(&res.MitreTechniques, mitreTechSet, m)
+		}
+		for _, m := range p.MitreTactics {
+			appendUnique(&res.MitreTactics, mitreTacticSet, m)
 		}
 		for _, cve := range p.CVEs {
-			if _, ok := cveSet[cve]; !ok {
-				cveSet[cve] = struct{}{}
-				res.CVEs = append(res.CVEs, cve)
+			appendUnique(&res.CVEs, cveSet, cve)
+			prev, exists := vulnMap[cve]
+			if !exists || p.CVSS > prev.CVSS {
+				vulnMap[cve] = ParsedVuln{
+					CVEID:       cve,
+					CVSS:        p.CVSS,
+					Severity:    nonEmptyStr(p.VulnSeverity, prev.Severity),
+					PackageName: nonEmptyStr(p.PackageName, prev.PackageName),
+					PackageVer:  nonEmptyStr(p.PackageVersion, prev.PackageVer),
+					Vector:      nonEmptyStr(p.VulnVector, prev.Vector),
+					Title:       nonEmptyStr(p.VulnTitle, prev.Title),
+				}
 			}
 		}
 		if p.AgentName != "" {
-			if _, ok := agentSet[p.AgentName]; !ok {
-				agentSet[p.AgentName] = struct{}{}
-				res.AffectedAgents = append(res.AffectedAgents, p.AgentName)
+			appendUnique(&res.AffectedAgents, agentSet, p.AgentName)
+			if p.AgentIP != "" {
+				res.AffectedAgentIPs[p.AgentName] = p.AgentIP
 			}
 		}
+		appendUnique(&res.LogSources, logSourceSet, p.Location)
 		for _, h := range extractAlertHashes(obj) {
-			if _, ok := hashSet[h]; !ok {
-				hashSet[h] = struct{}{}
-				res.FileHashes = append(res.FileHashes, h)
-			}
+			appendUnique(&res.FileHashes, hashSet, h)
 		}
 	}
 
 	if len(alerts) == 0 {
 		return BatchParseResult{}, errors.New("all alerts filtered out")
+	}
+
+	if len(vulnMap) > 0 {
+		res.VulnDetails = make([]ParsedVuln, 0, len(vulnMap))
+		for _, v := range vulnMap {
+			res.VulnDetails = append(res.VulnDetails, v)
+		}
+		sort.SliceStable(res.VulnDetails, func(i, j int) bool {
+			if res.VulnDetails[i].CVSS != res.VulnDetails[j].CVSS {
+				return res.VulnDetails[i].CVSS > res.VulnDetails[j].CVSS
+			}
+			return res.VulnDetails[i].CVEID < res.VulnDetails[j].CVEID
+		})
 	}
 
 	res.Alerts = alerts
@@ -273,10 +380,18 @@ func normalizeSingleAlert(m map[string]any) ParsedAlert {
 	agentMap := mapVal(m, "agent")
 	hostMap := mapVal(m, "host")
 	sourceMap := mapVal(m, "source")
+	destMap := mapVal(m, "destination")
 	predecMap := mapVal(m, "predecoder")
 	mgrMap := mapVal(m, "manager")
 	vulMap := mapVal(dataMap, "vulnerability")
 	topVulMap := mapVal(m, "vulnerability")
+	if vulMap == nil {
+		vulMap = topVulMap
+	}
+	pkgMap := mapVal(vulMap, "package")
+	if pkgMap == nil {
+		pkgMap = mapVal(topVulMap, "package")
+	}
 
 	fullLog := firstNonEmpty(strVal(m, "full_log"), strVal(m, "fullLog"), strVal(dataMap, "full_log"))
 	// Strip previous_output section if present so HAProxy canonical IP comes only from current event
@@ -301,10 +416,44 @@ func normalizeSingleAlert(m map[string]any) ParsedAlert {
 		srcIP = haproxy.SrcIP
 	}
 
-	srcPort := firstNonEmpty(strVal(dataMap, "srcport"), strVal(m, "srcport"))
+	srcPort := firstNonEmpty(strVal(dataMap, "srcport"), strVal(dataMap, "src_port"), strVal(m, "srcport"))
 	if srcPort == "" && haproxy != nil {
 		srcPort = haproxy.SrcPort
 	}
+	dstIP := firstNonEmpty(strVal(dataMap, "dstip"), strVal(dataMap, "dst_ip"), strVal(destMap, "ip"), strVal(agentMap, "ip"))
+	dstPort := firstNonEmpty(strVal(dataMap, "dstport"), strVal(dataMap, "dst_port"), strVal(destMap, "port"))
+	if dstPort == "" {
+		if pm := sshPortRe.FindStringSubmatch(currentLogEvidence); len(pm) == 2 {
+			dstPort = pm[1]
+		}
+	}
+	srcUser := firstNonEmpty(strVal(dataMap, "srcuser"), strVal(dataMap, "dstuser"), strVal(dataMap, "user"), strVal(m, "srcuser"))
+	if srcUser == "" {
+		if um := sshUserRe.FindStringSubmatch(currentLogEvidence); len(um) == 2 {
+			srcUser = strings.TrimSpace(um[1])
+		}
+	}
+
+	mitreMap := mapVal(ruleMap, "mitre")
+	mitreIDs := strSliceVal(mitreMap, "id")
+	mitreTechs := strSliceVal(mitreMap, "technique")
+	mitreTactics := strSliceVal(mitreMap, "tactic")
+
+	pkgName := firstNonEmpty(strVal(pkgMap, "name"), strVal(vulMap, "package_name"))
+	pkgVer := firstNonEmpty(strVal(pkgMap, "version"), strVal(vulMap, "package_version"))
+	cvssScore := floatVal(mapVal(mapVal(vulMap, "cvss"), "cvss3"), "base_score")
+	if cvssScore == 0 {
+		cvssScore = floatVal(mapVal(vulMap, "score"), "base")
+	}
+	if cvssScore == 0 {
+		cvssScore = floatVal(vulMap, "cvss")
+	}
+	vulnSev := firstNonEmpty(strVal(vulMap, "severity"), strVal(topVulMap, "severity"))
+	vulnTitle := firstNonEmpty(strVal(vulMap, "title"), strVal(vulMap, "rationale"), strVal(topVulMap, "description"))
+	vulnVec := firstNonEmpty(
+		strVal(mapVal(mapVal(mapVal(vulMap, "cvss"), "cvss3"), "vector"), "attack_vector"),
+		strVal(vulMap, "attack_vector"),
+	)
 
 	method := firstNonEmpty(strVal(dataMap, "protocol"), strVal(m, "method"))
 	endpoint := firstNonEmpty(strVal(dataMap, "url"), strVal(dataMap, "uri"), strVal(m, "url"))
@@ -379,6 +528,9 @@ func normalizeSingleAlert(m map[string]any) ParsedAlert {
 		RuleLevel:       intVal(ruleMap, "level"),
 		RuleDescription: firstNonEmpty(strVal(ruleMap, "description"), strVal(m, "rule_description")),
 		RuleGroups:      groups,
+		MitreIDs:        mitreIDs,
+		MitreTechniques: mitreTechs,
+		MitreTactics:    mitreTactics,
 		AgentName:       firstNonEmpty(strVal(agentMap, "name"), strVal(m, "agent"), strVal(m, "agent_name"), strVal(hostMap, "name"), strVal(m, "hostname")),
 		AgentIP:         strVal(agentMap, "ip"),
 		PredecoderHost:  strVal(predecMap, "hostname"),
@@ -386,12 +538,21 @@ func normalizeSingleAlert(m map[string]any) ParsedAlert {
 		Location:        strVal(m, "location"),
 		SrcIP:           srcIP,
 		SrcPort:         srcPort,
+		DstIP:           dstIP,
+		DstPort:         dstPort,
+		SrcUser:         srcUser,
 		HTTPMethod:      method,
 		Endpoint:        endpoint,
 		HTTPStatus:      httpStatus,
 		UserAgent:       userAgent,
 		FullLog:         fullLog,
 		CVEs:            cves,
+		PackageName:     pkgName,
+		PackageVersion:  pkgVer,
+		CVSS:            cvssScore,
+		VulnSeverity:    vulnSev,
+		VulnTitle:       vulnTitle,
+		VulnVector:      vulnVec,
 		RawMap:          m,
 	}
 }
@@ -474,6 +635,46 @@ func extractAlertHashes(m map[string]any) []string {
 		}
 	}
 	return out
+}
+
+func floatVal(m map[string]any, key string) float64 {
+	if m == nil {
+		return 0
+	}
+	switch v := m[key].(type) {
+	case float64:
+		return v
+	case int:
+		return float64(v)
+	case string:
+		f, _ := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		return f
+	default:
+		return 0
+	}
+}
+
+func strSliceVal(m map[string]any, key string) []string {
+	if m == nil {
+		return nil
+	}
+	switch v := m[key].(type) {
+	case string:
+		if s := strings.TrimSpace(v); s != "" {
+			return []string{s}
+		}
+	case []any:
+		out := make([]string, 0, len(v))
+		for _, item := range v {
+			if s, ok := item.(string); ok && strings.TrimSpace(s) != "" {
+				out = append(out, strings.TrimSpace(s))
+			}
+		}
+		return out
+	case []string:
+		return v
+	}
+	return nil
 }
 
 func firstNonEmpty(vals ...string) string {

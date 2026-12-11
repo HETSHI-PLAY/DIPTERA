@@ -29,6 +29,14 @@ export function formatIrisID(id?: string): string {
   return s ? `#${s}` : '-';
 }
 
+export function buildIrisCaseUrl(baseUrl?: string, irisCaseId?: string): string | null {
+  const base = (baseUrl ?? '').trim().replace(/\/+$/, '');
+  const id = (irisCaseId ?? '').trim().replace(/^#+/, '');
+  if (!base || !id || id === '-' || id === '0') return null;
+  if (!/^https?:\/\//i.test(base)) return null;
+  return `${base}/case?cid=${encodeURIComponent(id)}`;
+}
+
 export function nextNumericValue(value: string): string | null {
   const s = (value || '').trim();
   const matches = [...s.matchAll(/\d+/g)];

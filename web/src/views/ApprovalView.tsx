@@ -3,11 +3,13 @@ import {
   AlertTriangle,
   ArrowDownWideNarrow,
   ArrowUpNarrowWide,
+  Ban,
   CheckCircle2,
   Clock,
   Copy,
   Download,
   Edit3,
+  ExternalLink,
   FileText,
   Filter,
   Maximize2,
@@ -23,6 +25,7 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  cancelApproval,
   checkApprovalDeadlines,
   decideApproval,
   deleteApproval,
@@ -38,7 +41,7 @@ import {
   updateApprovalInline,
 } from '../lib/api';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
-import { formatIrisID } from '../lib/numbering';
+import { buildIrisCaseUrl, formatIrisID } from '../lib/numbering';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
 import { PurgeConfirmModal } from '../components/ui/PurgeConfirmModal';
 import { ReportPreviewModal } from '../components/ui/ReportPreviewModal';
@@ -49,6 +52,7 @@ type SortDirKey = 'desc' | 'asc';
 
 export function ApprovalView({
   workspace,
+  irisBaseUrl,
   currentUserId,
   initialApprovalId,
   onSelectApprovalId,
@@ -57,6 +61,7 @@ export function ApprovalView({
   onToast,
 }: {
   workspace: 'asoc' | 'soc';
+  irisBaseUrl?: string;
   currentUserId?: string;
   initialApprovalId?: string;
   onSelectApprovalId?: (id: string | null) => void;
@@ -65,7 +70,7 @@ export function ApprovalView({
   onToast: (tone: 'success' | 'error' | 'info', text: string) => void;
 }) {
   const qc = useQueryClient();
-  const [statusFilter, setStatusFilter] = useState<'pending' | 'all' | 'approved' | 'rejected' | 'expired'>('pending');
+  const [statusFilter, setStatusFilter] = useState<'pending' | 'all' | 'approved' | 'rejected' | 'expired' | 'cancelled'>('pending');
   const [searchQ, setSearchQ] = useState('');
   const [tenantFilter, setTenantFilter] = useState('all');
   const [severityFilter, setSeverityFilter] = useState('all');
@@ -90,6 +95,7 @@ export function ApprovalView({
   const [reason, setReason] = useState('');
 
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
+  const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
   const [purgeOpen, setPurgeOpen] = useState(false);
 
   const studioQ = useQuery({ queryKey: ['studio-overview'], queryFn: getStudioOverview });
@@ -334,6 +340,25 @@ export function ApprovalView({
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal menghapus case'),
   });
 
+  const cancelMut = useMutation({
+    mutationFn: ({ id, phrase }: { id: string; phrase: string }) => cancelApproval(id, phrase),
+    onSuccess: (r) => {
+      setCancelTargetId(null);
+      setEnlarged(false);
+      void qc.invalidateQueries({ queryKey: ['approvals'] });
+      void qc.invalidateQueries({ queryKey: ['queue'] });
+      void qc.invalidateQueries({ queryKey: ['rejections'] });
+      void qc.invalidateQueries({ queryKey: ['history'] });
+      onToast(
+        'info',
+        r.alreadyCancelled
+          ? 'Approval ini sudah berstatus Dibatalkan'
+          : 'Case dibatalkan dari approval (DFIR-IRIS dipertahankan tanpa delivery lanjutan)',
+      );
+    },
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal membatalkan case'),
+  });
+
   const purgeMut = useMutation({
     mutationFn: (phrase: string) => purgeApprovals({ workspace, status: statusFilter, confirmPhrase: phrase }),
     onSuccess: (r) => {
@@ -350,7 +375,7 @@ export function ApprovalView({
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Purge approval gagal'),
   });
 
-  const counts = listQ.data?.counts ?? { pending: 0, approved: 0, rejected: 0, expired: 0 };
+  const counts = listQ.data?.counts ?? { pending: 0, approved: 0, rejected: 0, expired: 0, cancelled: 0 };
   const mdText = editing ? draftMD : detail?.data?.reportMarkdown ?? (detail?.data?.markdown as string) ?? '';
   const ips = extractIPsFromText(mdText);
 
@@ -374,26 +399,53 @@ export function ApprovalView({
           </div>
         )}
         <div className="p-4 border-b border-[var(--line)] bg-[var(--surface-2)] space-y-3">
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="min-w-0">
-              <h2 className="text-base font-bold text-[var(--text)] font-display">{detail.caseName}</h2>
-              <div className="text-xs font-mono-tabular text-[var(--muted)] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                <span>{detail.tenant || '-'}</span>
-                <span>· IRIS {formatIrisID(detail.irisCaseId)}</span>
-                <span>
-                  · Pembuat: <strong className="text-[var(--text)]">{detail.createdByName || 'Otomatis'}</strong>
-                </span>
-                {detail.decidedBy && (
-                  <span>
-                    · Reviewer: <strong className="text-[var(--text)]">{detail.decidedBy}</strong>
-                  </span>
-                )}
-                {detail.deadlineAt && <span>· Deadline: {new Date(detail.deadlineAt).toLocaleString('id-ID')}</span>}
-              </div>
-            </div>
+          {(() => {
+            const irisHref = buildIrisCaseUrl(irisBaseUrl, detail.irisCaseId);
+            return (
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0">
+                  <h2 className="text-base font-bold text-[var(--text)] font-display">{detail.caseName}</h2>
+                  <div className="text-xs font-mono-tabular text-[var(--muted)] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                    <span>{detail.tenant || '-'}</span>
+                    {irisHref ? (
+                      <a
+                        href={irisHref}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        className="inline-flex items-center gap-1 font-semibold text-[var(--ws-accent-text)] hover:underline"
+                      >
+                        · IRIS {formatIrisID(detail.irisCaseId)}
+                        <ExternalLink className="w-3 h-3" />
+                      </a>
+                    ) : (
+                      <span>· IRIS {formatIrisID(detail.irisCaseId)}</span>
+                    )}
+                    <span>
+                      · Pembuat: <strong className="text-[var(--text)]">{detail.createdByName || 'Otomatis'}</strong>
+                    </span>
+                    {detail.decidedBy && (
+                      <span>
+                        · Reviewer: <strong className="text-[var(--text)]">{detail.decidedBy}</strong>
+                      </span>
+                    )}
+                    {detail.deadlineAt && <span>· Deadline: {new Date(detail.deadlineAt).toLocaleString('id-ID')}</span>}
+                  </div>
+                </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              {isActionable && !editing && (
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {irisHref && (
+                    <a
+                      href={irisHref}
+                      target="_blank"
+                      rel="noopener noreferrer"
+                      title={`Buka DFIR-IRIS Case ${formatIrisID(detail.irisCaseId)} di tab baru`}
+                      className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)] hover:opacity-90"
+                    >
+                      <ExternalLink className="w-3.5 h-3.5" />
+                      IRIS {formatIrisID(detail.irisCaseId)}
+                    </a>
+                  )}
+                  {isActionable && !editing && (
                 <select
                   value={curClassification.toLowerCase().includes('false') ? 'False Positive' : 'True Positive'}
                   disabled={quickClsMut.isPending}
@@ -481,6 +533,18 @@ export function ApprovalView({
                 </button>
               )}
 
+              {detail.status !== 'approved' && detail.status !== 'cancelled' && (
+                <button
+                  type="button"
+                  onClick={() => setCancelTargetId(detail.id)}
+                  title="Batalkan case dari antrean approval tanpa menghapus di DFIR-IRIS & tanpa delivery lanjutan (3FA)"
+                  className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-[var(--amber)] hover:opacity-90 text-xs font-semibold"
+                >
+                  <Ban className="w-3.5 h-3.5" />
+                  Cancel Case
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={() => setDeleteTargetId(detail.id)}
@@ -492,6 +556,8 @@ export function ApprovalView({
               </button>
             </div>
           </div>
+          );
+        })()}
 
           {isActionable && isOwnCase && (
             <div className="px-3 py-2 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-xs text-[var(--amber)] flex items-center gap-2">
@@ -894,6 +960,7 @@ export function ApprovalView({
               ['approved', `Disetujui (${counts.approved})`],
               ['rejected', `Ditolak (${counts.rejected})`],
               ['expired', `Kedaluwarsa (${counts.expired})`],
+              ['cancelled', `Dibatalkan (${counts.cancelled ?? 0})`],
               ['all', 'Semua'],
             ] as const
           ).map(([k, lbl]) => (
@@ -992,6 +1059,7 @@ export function ApprovalView({
               <div className="divide-y divide-[var(--line)] overflow-y-auto flex-1">
                 {items.map((a) => {
                   const active = activeId === a.id;
+                  const rowIrisHref = buildIrisCaseUrl(irisBaseUrl, a.irisCaseId);
                   return (
                     <button
                       key={a.id}
@@ -1005,9 +1073,23 @@ export function ApprovalView({
                       }`}
                     >
                       <div className="flex items-center justify-between gap-2">
-                        <span className="font-mono-tabular text-xs font-bold text-[var(--ws-accent-text)]">
-                          IRIS {formatIrisID(a.irisCaseId)}
-                        </span>
+                        {rowIrisHref ? (
+                          <a
+                            href={rowIrisHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            onClick={(e) => e.stopPropagation()}
+                            title={`Buka DFIR-IRIS Case ${formatIrisID(a.irisCaseId)}`}
+                            className="inline-flex items-center gap-1 font-mono-tabular text-xs font-bold text-[var(--ws-accent-text)] hover:underline"
+                          >
+                            IRIS {formatIrisID(a.irisCaseId)}
+                            <ExternalLink className="w-3 h-3" />
+                          </a>
+                        ) : (
+                          <span className="font-mono-tabular text-xs font-bold text-[var(--ws-accent-text)]">
+                            IRIS {formatIrisID(a.irisCaseId)}
+                          </span>
+                        )}
                         <div className="flex items-center gap-1">
                           <SeverityBadge severity={a.severity} />
                           <StatusPill status={a.status} />
@@ -1054,6 +1136,28 @@ export function ApprovalView({
           </div>
         </div>
       )}
+
+      {/* Single Case Cancel 3FA Modal (No IRIS deletion, No Delivery) */}
+      <PurgeConfirmModal
+        open={Boolean(cancelTargetId)}
+        onClose={() => setCancelTargetId(null)}
+        tone="amber"
+        title="Batalkan Case Approval (Cancel Case 3FA)"
+        targetSummary={detail ? `${detail.caseName} (IRIS ${formatIrisID(detail.irisCaseId)})` : 'Case terpilih'}
+        confirmPhrase="CANCEL CASE"
+        confirmButtonLabel="Batalkan Case"
+        step2Warning="Case DFIR-IRIS TIDAK akan dihapus maupun ditutup. Tidak ada Email, GDoc, Sheet MTTD, atau Telegram yang dikirim. Approval & run hanya ditandai Dibatalkan."
+        ackLabel="Saya memahami case dibatalkan dari approval tanpa mengubah atau menghapus DFIR-IRIS."
+        busy={cancelMut.isPending}
+        consequences={[
+          'Menghentikan pipeline worker jika proses masih berjalan dan menandai status Dibatalkan.',
+          'Case di DFIR-IRIS tetap utuh apa adanya (tidak dihapus dan tidak di-close).',
+          'Tidak menjalankan pengiriman Email SMTP, Google Docs, Google Sheets MTTD, maupun Telegram.',
+        ]}
+        onConfirm={(phrase) => {
+          if (cancelTargetId) cancelMut.mutate({ id: cancelTargetId, phrase });
+        }}
+      />
 
       {/* Single Case Delete 3FA Modal */}
       <PurgeConfirmModal

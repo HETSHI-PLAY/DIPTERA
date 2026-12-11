@@ -87,11 +87,13 @@ type CaseContext struct {
 	AlertType          string `json:"alertType"`     // attack | system | cve
 	AlertCategory      string `json:"alertCategory"` // attack | system | cve | app_error
 	IsHTTP500          bool   `json:"isHttp500"`
+	IsSSHBruteForce    bool   `json:"isSshBruteForce"`
 	IsJudolCase        bool   `json:"isJudolCase"`
 	JudolMatchCount    int    `json:"judolMatchCount"`
 	Classification     string `json:"classification"` // True Positive | False Positive
 	Severity           string `json:"severity"`       // Low | Medium | High | Critical
-	SeverityID         int    `json:"severityId"`     // 2..5
+	SeverityID         int    `json:"severityId"`     // n8n IRIS IDs: Medium=1, Low=4, High=5, Critical=6
+	MaxRuleLevel       int    `json:"maxRuleLevel"`
 	CaseName           string `json:"caseName"`
 	DominantVector     string `json:"dominantVector"`
 	CorrelationSummary string `json:"correlationSummary"`
@@ -237,9 +239,9 @@ func ClassifyBatch(tenant string, batch BatchParseResult, maxAbuseScore int) Cas
 	}
 
 	severity, severityID := mapWazuhSeverity(maxLevel)
-	if isJudolCase && severityID < 4 {
+	if isJudolCase && (severity == "Low" || severity == "Medium") {
 		severity = "High"
-		severityID = 4
+		severityID = 5
 	}
 
 	baseDesc := strings.TrimSpace(p.RuleDescription)
@@ -250,7 +252,7 @@ func ClassifyBatch(tenant string, batch BatchParseResult, maxAbuseScore int) Cas
 		baseDesc = "Content Tampering (Judol) - " + baseDesc
 	}
 
-	caseName := fmt.Sprintf("[%s] [%s] %s on %s", strings.ToUpper(severity), classification, baseDesc, host)
+	caseName := fmt.Sprintf("[%s] %s on %s", strings.ToUpper(severity), baseDesc, host)
 	corrSummary := fmt.Sprintf("Total %d alerts (%d unique), %d source IP(s), vector: %s", batch.TotalInput, batch.UniqueCount, len(batch.SourceIPs), dominantVector)
 
 	return CaseContext{
@@ -260,11 +262,13 @@ func ClassifyBatch(tenant string, batch BatchParseResult, maxAbuseScore int) Cas
 		AlertType:          alertType,
 		AlertCategory:      alertCategory,
 		IsHTTP500:          isPure500,
+		IsSSHBruteForce:    hasSSHBrute,
 		IsJudolCase:        isJudolCase,
 		JudolMatchCount:    judolHits,
 		Classification:     classification,
 		Severity:           severity,
 		SeverityID:         severityID,
+		MaxRuleLevel:       maxLevel,
 		CaseName:           caseName,
 		DominantVector:     dominantVector,
 		CorrelationSummary: corrSummary,
@@ -276,12 +280,30 @@ func ClassifyBatch(tenant string, batch BatchParseResult, maxAbuseScore int) Cas
 func mapWazuhSeverity(level int) (string, int) {
 	switch {
 	case level >= 15:
-		return "Critical", 5
+		return "Critical", 6
 	case level >= 12:
-		return "High", 4
+		return "High", 5
 	case level >= 7:
-		return "Medium", 3
+		return "Medium", 1
 	default:
-		return "Low", 2
+		return "Low", 4
+	}
+}
+
+// MapSeverityToIRISID maps Diptera severity labels to exact DFIR-IRIS severity IDs (matching n8n).
+func MapSeverityToIRISID(sev string) int {
+	switch strings.ToUpper(strings.TrimSpace(sev)) {
+	case "CRITICAL", "6":
+		return 6
+	case "HIGH", "5":
+		return 5
+	case "LOW", "4":
+		return 4
+	case "INFORMATIONAL", "INFO", "3":
+		return 3
+	case "UNSPECIFIED", "2":
+		return 2
+	default:
+		return 1
 	}
 }

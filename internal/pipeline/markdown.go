@@ -16,8 +16,10 @@ var (
 	defangColonRe = regexp.MustCompile(`([0-9a-fA-F]{1,4})\s*\[:\]\s*([0-9a-fA-F:]{0,4})`)
 	defangHttpRe  = regexp.MustCompile(`(?i)\bhxxp(s?)://`)
 	bleedLineRe   = regexp.MustCompile(`(?i)(?:\.env\b|\.git\b|T1595\.002|directory\s+probing|directory\s+scanning|blokir\s+ip|block(?:ing)?\s+(?:client|proxy|source)\s+ip)`)
-	clsHeaderRe   = regexp.MustCompile(`(?im)(\|\s*Klasifikasi\s*\|\s*)\*\*[^*]+\*\*(\s*\|)`)
-	clsSection8Re = regexp.MustCompile(`(?im)(Klasifikasi Final:\s*)\*\*[^*]+\*\*`)
+	clsHeaderRe     = regexp.MustCompile(`(?im)(\|\s*Klasifikasi\s*\|\s*)\*\*[^*]+\*\*(\s*\|)`)
+	clsMeta4ColRe   = regexp.MustCompile(`(?im)(\|\s*\*\*Nama Agent\*\*\s*\|[^|\n]*\|\s*\*\*Klasifikasi\*\*\s*\|\s*)[^|\n]+(\s*\|)`)
+	clsSection8Re   = regexp.MustCompile(`(?im)(Klasifikasi Final:\s*)\*\*[^*]+\*\*`)
+	clsSection8Tbl  = regexp.MustCompile(`(?im)(\|\s*Klasifikasi Final\s*\|\s*)[^|\n]+(\s*\|)`)
 )
 
 // RenderTemplate substitutes {{key}} placeholders safely.
@@ -198,7 +200,7 @@ func CleanAndValidateMarkdown(raw string, ctx CaseContext, workspaceHeader strin
 	}
 
 	// 2. Ensure workspace header prefix is present if missing
-	if strings.TrimSpace(workspaceHeader) != "" && !strings.Contains(out, "| Klasifikasi |") {
+	if strings.TrimSpace(workspaceHeader) != "" && !strings.Contains(out, "| Klasifikasi |") && !strings.Contains(out, "**Klasifikasi**") {
 		out = strings.TrimSpace(workspaceHeader) + "\n\n" + out
 	}
 
@@ -222,10 +224,14 @@ func CleanAndValidateMarkdown(raw string, ctx CaseContext, workspaceHeader strin
 
 	// 4. Enforce locked Classification in both header metadata table and Section 8
 	lockedBold := fmt.Sprintf("**%s**", ctx.Classification)
-	if clsHeaderRe.MatchString(out) {
+	if clsMeta4ColRe.MatchString(out) {
+		out = clsMeta4ColRe.ReplaceAllString(out, "${1}"+ctx.Classification+"${2}")
+	} else if clsHeaderRe.MatchString(out) {
 		out = clsHeaderRe.ReplaceAllString(out, "${1}"+lockedBold+"${2}")
 	}
-	if clsSection8Re.MatchString(out) {
+	if clsSection8Tbl.MatchString(out) {
+		out = clsSection8Tbl.ReplaceAllString(out, "${1}"+ctx.Classification+"${2}")
+	} else if clsSection8Re.MatchString(out) {
 		out = clsSection8Re.ReplaceAllString(out, "${1}"+lockedBold)
 	} else {
 		out = strings.TrimRight(out, "\n") + fmt.Sprintf("\n\n## 8. Kesimpulan\nKlasifikasi Final: **%s**\n", ctx.Classification)

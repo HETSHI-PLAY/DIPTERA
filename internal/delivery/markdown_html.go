@@ -10,6 +10,9 @@ var (
 	inlineBoldRe   = regexp.MustCompile(`\*\*(.+?)\*\*`)
 	inlineItalicRe = regexp.MustCompile(`\*([^*]+?)\*`)
 	inlineCodeRe   = regexp.MustCompile("`([^`]+?)`")
+	sec1SummaryRe  = regexp.MustCompile(`(?is)(?:^|\n)(?:##\s*1\.\s+RINGKASAN\s+(?:EKSEKUTIF|INSIDEN)|\*\*1\.\s+RINGKASAN\s+INSIDEN\*\*)[^\n]*\n+([\s\S]*?)(?:\n---\s*(?:\n|$)|\n##\s*2\.|\n\*\*2\.|\z)`)
+	mdTableHostRe  = regexp.MustCompile(`(?im)\|\s*\*\*Nama Agent\*\*\s*\|\s*([^|\n]+)\|`)
+	mdDateRangeRe  = regexp.MustCompile(`(?im)\|\s*\*\*(?:Tanggal\s*&\s*Waktu|Waktu Kejadian)\*\*\s*\|\s*([^|\n]+)\|`)
 )
 
 // MarkdownToHTML deterministically converts Diptera incident Markdown into safe semantic HTML
@@ -141,16 +144,139 @@ func BuildPDFDocumentHTML(md, customCSS, title string) string {
 	return BuildACADReportBundle(md, "asoc", customCSS, title).IndexHTML
 }
 
+// EmailTemplateData carries all placeholders for email_html and telegram_message templates.
+type EmailTemplateData struct {
+	CaseName       string
+	Severity       string
+	Classification string
+	Ticket         string
+	Tenant         string
+	Workspace      string
+	Host           string
+	DateRange      string
+	IRISCaseID     string
+	Summary        string
+	SummaryHTML    string
+}
+
+// ExtractExecutiveSummary extracts Section 1 (RINGKASAN EKSEKUTIF) text cleanly from incident Markdown.
+func ExtractExecutiveSummary(md string) string {
+	norm := strings.ReplaceAll(md, "\r\n", "\n")
+	if m := sec1SummaryRe.FindStringSubmatch(norm); len(m) > 1 {
+		txt := strings.TrimSpace(m[1])
+		if txt != "" {
+			return txt
+		}
+	}
+	return norm
+}
+
+// ExtractHeaderMetaFromMarkdown pulls Agent/Host and Waktu Kejadian from the 4-col header table when present.
+func ExtractHeaderMetaFromMarkdown(md string) (host, dateRange string) {
+	norm := strings.ReplaceAll(md, "\r\n", "\n")
+	if m := mdTableHostRe.FindStringSubmatch(norm); len(m) > 1 {
+		host = strings.TrimSpace(strings.Trim(m[1], "*` "))
+	}
+	if m := mdDateRangeRe.FindStringSubmatch(norm); len(m) > 1 {
+		dateRange = strings.TrimSpace(strings.Trim(m[1], "*` "))
+	}
+	return host, dateRange
+}
+
 // RenderEmailHTML injects escaped case fields and rendered HTML summary into the notification template.
 func RenderEmailHTML(templateHTML, caseName, severity, summaryHTML string) string {
+	return RenderEmailTemplate(templateHTML, EmailTemplateData{
+		CaseName:    caseName,
+		Severity:    severity,
+		SummaryHTML: summaryHTML,
+	})
+}
+
+func severityBadgeColors(sev string) (bg, text string) {
+	switch strings.ToUpper(strings.TrimSpace(sev)) {
+	case "CRITICAL":
+		return "#fef2f2", "#b91c1c"
+	case "HIGH":
+		return "#fff7ed", "#c2410c"
+	case "MEDIUM":
+		return "#fefce8", "#a16207"
+	case "LOW":
+		return "#eff6ff", "#1d4ed8"
+	default:
+		return "#f1f5f9", "#334155"
+	}
+}
+
+// RenderEmailTemplate injects all n8n-compatible placeholders cleanly into the email_html template.
+func RenderEmailTemplate(templateHTML string, d EmailTemplateData) string {
 	tpl := strings.TrimSpace(templateHTML)
 	if tpl == "" {
 		tpl = "<h2>{{case_name}}</h2><p>Severity: <strong>{{severity}}</strong></p><div>{{summary_html}}</div>"
 	}
-	out := strings.ReplaceAll(tpl, "{{case_name}}", html.EscapeString(caseName))
-	out = strings.ReplaceAll(out, "{{severity}}", html.EscapeString(severity))
-	out = strings.ReplaceAll(out, "{{summary_html}}", summaryHTML)
-	return out
+	summaryHTML := d.SummaryHTML
+	if strings.TrimSpace(summaryHTML) == "" && strings.TrimSpace(d.Summary) != "" {
+		summaryHTML = MarkdownToHTML(d.Summary)
+	}
+	summaryPlain := strings.TrimSpace(d.Summary)
+	if summaryPlain == "" {
+		summaryPlain = "-"
+	}
+	sev := strings.TrimSpace(d.Severity)
+	if sev == "" {
+		sev = "Medium"
+	}
+	sevBg, sevText := severityBadgeColors(sev)
+	clientName := strings.TrimSpace(d.Tenant)
+	if clientName == "" {
+		clientName = "Tim IT"
+	}
+	r := strings.NewReplacer(
+		"{{case_name}}", html.EscapeString(d.CaseName),
+		"{{severity}}", html.EscapeString(sev),
+		"{{severity_bg}}", html.EscapeString(sevBg),
+		"{{severity_text}}", html.EscapeString(sevText),
+		"{{classification}}", html.EscapeString(d.Classification),
+		"{{ticket}}", html.EscapeString(d.Ticket),
+		"{{ticket_number}}", html.EscapeString(d.Ticket),
+		"{{case_id}}", html.EscapeString(d.IRISCaseID),
+		"{{tenant}}", html.EscapeString(d.Tenant),
+		"{{client_name}}", html.EscapeString(clientName),
+		"{{workspace}}", html.EscapeString(strings.ToUpper(d.Workspace)),
+		"{{host}}", html.EscapeString(d.Host),
+		"{{date_range}}", html.EscapeString(d.DateRange),
+		"{{date_identified}}", html.EscapeString(d.DateRange),
+		"{{iris_case_id}}", html.EscapeString(d.IRISCaseID),
+		"{{summary}}", html.EscapeString(summaryPlain),
+		"{{email_summary}}", html.EscapeString(summaryPlain),
+		"{{summary_html}}", summaryHTML,
+	)
+	return r.Replace(tpl)
+}
+
+// RenderTelegramTemplate renders telegram_message from DB prompt_templates with safe fallback.
+func RenderTelegramTemplate(templateText string, d EmailTemplateData) string {
+	tpl := strings.TrimSpace(templateText)
+	if tpl == "" {
+		tpl = "[Diptera {{workspace}}] {{case_name}} | Tenant: {{tenant}} | Severity: {{severity}} | Class: {{classification}} | IRIS: {{iris_case_id}}"
+	}
+	r := strings.NewReplacer(
+		"{{case_name}}", d.CaseName,
+		"{{severity}}", d.Severity,
+		"{{classification}}", d.Classification,
+		"{{ticket}}", d.Ticket,
+		"{{ticket_number}}", d.Ticket,
+		"{{case_id}}", d.IRISCaseID,
+		"{{tenant}}", d.Tenant,
+		"{{client_name}}", d.Tenant,
+		"{{workspace}}", strings.ToUpper(d.Workspace),
+		"{{host}}", d.Host,
+		"{{date_range}}", d.DateRange,
+		"{{date_identified}}", d.DateRange,
+		"{{iris_case_id}}", d.IRISCaseID,
+		"{{summary}}", strings.TrimSpace(d.Summary),
+		"{{email_summary}}", strings.TrimSpace(d.Summary),
+	)
+	return r.Replace(tpl)
 }
 
 func renderInline(raw string) string {

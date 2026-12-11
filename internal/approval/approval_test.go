@@ -50,9 +50,32 @@ func TestPreDeleteGuardClosedIRISPreserved(t *testing.T) {
 
 func TestRecomputeCaseNamePrefix(t *testing.T) {
 	got := RecomputeCaseName("[MEDIUM] [False Positive] Web scan on srv-1", "High", "True Positive")
-	want := "[HIGH] [True Positive] Web scan on srv-1"
+	want := "[HIGH] Web scan on srv-1"
 	if got != want {
 		t.Fatalf("RecomputeCaseName = %q, want %q", got, want)
+	}
+	if id := severityToID("Medium"); id != 1 {
+		t.Fatalf("expected n8n Medium IRIS severity ID=1, got %d", id)
+	}
+	if id := severityToID("Low"); id != 4 {
+		t.Fatalf("expected n8n Low IRIS severity ID=4, got %d", id)
+	}
+	if id := severityToID("High"); id != 5 {
+		t.Fatalf("expected n8n High IRIS severity ID=5, got %d", id)
+	}
+	if id := severityToID("Critical"); id != 6 {
+		t.Fatalf("expected n8n Critical IRIS severity ID=6, got %d", id)
+	}
+}
+
+func TestSyncMarkdownClassification(t *testing.T) {
+	sample := "| **Nama Agent** | srv-1 | **Klasifikasi** | False Positive |\n| Klasifikasi Final | **False Positive** |"
+	out := syncMarkdownClassification(sample, "True Positive")
+	if !strings.Contains(out, "| **Klasifikasi** | True Positive |") {
+		t.Fatalf("4-col header classification not updated: %s", out)
+	}
+	if !strings.Contains(out, "| Klasifikasi Final | **True Positive** |") {
+		t.Fatalf("section 8 classification not updated: %s", out)
 	}
 }
 

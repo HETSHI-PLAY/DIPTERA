@@ -29,12 +29,13 @@ export function StatusPill({ status, label }: { status?: string; label?: string 
     cls = 'bg-[var(--amber-bg)] text-[var(--amber)] border-[var(--amber-line)]';
   } else if (['failed', 'rejected', 'denied', 'unreachable', 'expired', 'delivery_partial_failed', 'error', 'deleted'].includes(s)) {
     cls = 'bg-[var(--rose-bg)] text-[var(--rose)] border-[var(--rose-line)]';
-  } else if (['skipped', 'expired_preserved', 'unconfigured', 'false positive'].includes(s)) {
+  } else if (['skipped', 'expired_preserved', 'unconfigured', 'false positive', 'cancelled'].includes(s)) {
     cls = 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border-[var(--ws-accent-line)]';
   }
+  const displayLabel = label ?? (s === 'cancelled' ? 'Dibatalkan' : status || '-');
   return (
     <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-mono-tabular border ${cls}`}>
-      {label ?? (status || '-')}
+      {displayLabel}
     </span>
   );
 }

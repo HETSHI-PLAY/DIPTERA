@@ -2,6 +2,8 @@ package ai
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -148,5 +150,60 @@ func TestRun3StageSandboxDryRunAndOnStageCallback(t *testing.T) {
 	}
 	if res.FinalMarkdown != "# Draft" {
 		t.Fatalf("expected '# Draft', got %q", res.FinalMarkdown)
+	}
+}
+
+func TestOllamaStructuredSchemaThinkAndParseJSONSafe(t *testing.T) {
+	var captured map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		_ = json.Unmarshal(raw, &captured)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"response":      "<reasoning>internal</reasoning>\n```json\n{\"verdict\":{\"classification\":\"True Positive\"}}\n```",
+			"thinking":      "deep check",
+			"eval_count":    20,
+			"eval_duration": 1000000000,
+		})
+	}))
+	defer srv.Close()
+
+	thinkFlag := true
+	schema := map[string]any{"type": "object", "required": []string{"verdict"}}
+	client := NewOllamaClient(3 * time.Second)
+	res, err := client.Generate(context.Background(), srv.URL, GenerateRequest{
+		Model:          "gemma4",
+		System:         "Senior SOC Auditor",
+		Prompt:         "audit",
+		Format:         schema,
+		Think:          &thinkFlag,
+		NumCtx:         16384,
+		NumPredict:     4096,
+		TopP:           0.9,
+		KeepAlive:      "0",
+		StripThinkTags: true,
+	})
+	if err != nil {
+		t.Fatalf("Generate failed: %v", err)
+	}
+	if captured["system"] != "Senior SOC Auditor" || captured["think"] != true || captured["keep_alive"] != "0" {
+		t.Fatalf("expected system/think/keep_alive in Ollama payload, got %+v", captured)
+	}
+	if _, ok := captured["format"].(map[string]any); !ok {
+		t.Fatalf("expected object format schema in Ollama payload, got %T", captured["format"])
+	}
+	opts, _ := captured["options"].(map[string]any)
+	if opts["num_predict"] != float64(4096) || opts["top_p"] != 0.9 {
+		t.Fatalf("expected num_predict=4096 and top_p=0.9, got %+v", opts)
+	}
+	if res.Thinking != "deep check" {
+		t.Fatalf("expected Thinking='deep check', got %q", res.Thinking)
+	}
+	obj, ok := ParseJSONSafe(res.Response)
+	if !ok {
+		t.Fatalf("ParseJSONSafe failed on fenced JSON: %q", res.Response)
+	}
+	if _, hasVerdict := obj["verdict"]; !hasVerdict {
+		t.Fatalf("expected verdict key in parsed JSON, got %+v", obj)
 	}
 }

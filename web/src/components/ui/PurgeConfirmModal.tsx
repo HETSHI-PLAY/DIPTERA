@@ -9,6 +9,10 @@ interface PurgeConfirmModalProps {
   confirmPhrase: string;
   consequences: string[];
   busy?: boolean;
+  tone?: 'danger' | 'amber';
+  step2Warning?: string;
+  ackLabel?: string;
+  confirmButtonLabel?: string;
   onConfirm: (phrase: string) => void;
 }
 
@@ -20,6 +24,10 @@ export function PurgeConfirmModal({
   confirmPhrase,
   consequences,
   busy = false,
+  tone = 'danger',
+  step2Warning = 'Case DFIR-IRIS yang sudah berstatus Closed akan tetap dipertahankan oleh Pre-Delete Guard. Case yang masih terbuka akan dihapus dari DFIR-IRIS dan antrean aktif dihentikan.',
+  ackLabel = 'Saya memahami dampak aksi ini dan memastikan target sudah benar.',
+  confirmButtonLabel = 'Eksekusi Hapus',
   onConfirm,
 }: PurgeConfirmModalProps) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
@@ -46,16 +54,21 @@ export function PurgeConfirmModal({
   if (!open) return null;
 
   const phraseMatch = typed.trim() === confirmPhrase;
+  const isAmber = tone === 'amber';
+  const frameBorder = isAmber ? 'border-[var(--amber-line)]' : 'border-[var(--rose-line)]';
+  const headerBg = isAmber ? 'bg-[var(--amber-bg)]' : 'bg-[var(--rose-bg)]';
+  const accentText = isAmber ? 'text-[var(--amber)]' : 'text-[var(--rose)]';
+  const solidBtn = isAmber ? 'bg-amber-600 hover:bg-amber-500 text-white' : 'bg-[var(--rose)] text-white';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center p-4" role="dialog" aria-modal="true" aria-label={title}>
       <div className="fixed inset-0 bg-slate-950/55 backdrop-blur-[2px]" onClick={() => !busy && onClose()} />
-      <div className="relative z-10 w-full max-w-lg rounded-2xl border border-[var(--rose-line)] bg-[var(--surface)] shadow-2xl overflow-hidden">
-        <div className="px-5 py-4 border-b border-[var(--line)] bg-[var(--rose-bg)] flex items-start justify-between gap-3">
+      <div className={`relative z-10 w-full max-w-lg rounded-2xl border ${frameBorder} bg-[var(--surface)] shadow-2xl overflow-hidden`}>
+        <div className={`px-5 py-4 border-b border-[var(--line)] ${headerBg} flex items-start justify-between gap-3`}>
           <div className="flex items-start gap-2.5">
-            <ShieldAlert className="w-5 h-5 text-[var(--rose)] shrink-0 mt-0.5" />
+            <ShieldAlert className={`w-5 h-5 ${accentText} shrink-0 mt-0.5`} />
             <div>
-              <h3 className="text-base font-bold text-[var(--rose)] font-display">{title}</h3>
+              <h3 className={`text-base font-bold ${accentText} font-display`}>{title}</h3>
               <p className="text-xs text-[var(--text-2)] mt-0.5">{targetSummary}</p>
             </div>
           </div>
@@ -81,7 +94,7 @@ export function PurgeConfirmModal({
               key={num}
               className={`px-2.5 py-1 rounded-full font-medium ${
                 step === num
-                  ? 'bg-[var(--rose)] text-white'
+                  ? solidBtn
                   : Number(num) < step
                     ? 'bg-[var(--green-bg)] text-[var(--green)] border border-[var(--green-line)]'
                     : 'bg-[var(--control)] text-[var(--muted)]'
@@ -110,9 +123,7 @@ export function PurgeConfirmModal({
             <div className="space-y-3">
               <div className="rounded-xl border border-[var(--amber-line)] bg-[var(--amber-bg)] p-3 flex items-start gap-2.5 text-xs text-[var(--amber)]">
                 <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
-                <span>
-                  Case DFIR-IRIS yang sudah berstatus <strong>Closed</strong> akan tetap dipertahankan oleh Pre-Delete Guard. Case yang masih terbuka akan dihapus dari DFIR-IRIS dan antrean aktif dihentikan.
-                </span>
+                <span>{step2Warning}</span>
               </div>
               <label className="flex items-start gap-2.5 p-3 rounded-xl border border-[var(--line-strong)] bg-[var(--surface-2)] cursor-pointer text-xs text-[var(--text)]">
                 <input
@@ -121,7 +132,7 @@ export function PurgeConfirmModal({
                   onChange={(e) => setAcknowledged(e.target.checked)}
                   className="mt-0.5"
                 />
-                <span>Saya memahami dampak aksi ini dan memastikan target penghapusan sudah benar.</span>
+                <span>{ackLabel}</span>
               </label>
             </div>
           )}
@@ -161,7 +172,7 @@ export function PurgeConfirmModal({
               type="button"
               disabled={step === 2 && !acknowledged}
               onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
-              className="px-4 py-2 rounded-lg bg-[var(--rose)] text-white text-xs font-semibold disabled:opacity-45"
+              className={`px-4 py-2 rounded-lg text-xs font-semibold disabled:opacity-45 ${solidBtn}`}
             >
               Lanjutkan
             </button>
@@ -170,9 +181,9 @@ export function PurgeConfirmModal({
               type="button"
               disabled={busy || !phraseMatch}
               onClick={() => onConfirm(typed.trim())}
-              className="px-4 py-2 rounded-lg bg-[var(--rose)] text-white text-xs font-semibold disabled:opacity-45"
+              className={`px-4 py-2 rounded-lg text-xs font-semibold disabled:opacity-45 ${solidBtn}`}
             >
-              {busy ? 'Memproses...' : 'Eksekusi Hapus'}
+              {busy ? 'Memproses...' : confirmButtonLabel}
             </button>
           )}
         </div>

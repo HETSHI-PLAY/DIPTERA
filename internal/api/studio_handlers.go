@@ -1,10 +1,16 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
+	"strings"
 
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
+	"github.com/HETSHI-PLAY/diptera/internal/db"
+	"github.com/HETSHI-PLAY/diptera/internal/delivery"
+	"github.com/HETSHI-PLAY/diptera/internal/enrich"
+	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
 	"github.com/HETSHI-PLAY/diptera/internal/studio"
 	"github.com/go-chi/chi/v5"
 )
@@ -336,6 +342,108 @@ func handleStudioResetPrompt(deps Dependencies) http.HandlerFunc {
 			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "prompt": updated})
+	}
+}
+
+func handleStudioPreviewPromptPDF(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) {
+			return
+		}
+		var body struct {
+			Workspace          string `json:"workspace"`
+			Markdown           string `json:"markdown"`
+			HeaderTemplate     string `json:"headerTemplate"`
+			ReportTemplateBody string `json:"reportTemplateBody"`
+			CustomCSS          string `json:"customCss"`
+			AlertSample        string `json:"alertSample"`
+		}
+		if err := decodeJSON(w, r, &body, batchMaxBodyBytes); err != nil {
+			writeError(w, err)
+			return
+		}
+		ws := db.NormalizeWorkspace(body.Workspace)
+		defaults := db.DefaultPromptTemplateMap()
+		headerKey := "header_" + ws
+		headerTpl := strings.TrimSpace(body.HeaderTemplate)
+		if headerTpl == "" && deps.Pool != nil {
+			_ = deps.Pool.QueryRow(r.Context(), `SELECT content FROM prompt_templates WHERE key = $1`, headerKey).Scan(&headerTpl)
+		}
+		if strings.TrimSpace(headerTpl) == "" {
+			headerTpl = defaults[headerKey]
+		}
+		bodyTpl := strings.TrimSpace(body.ReportTemplateBody)
+		if bodyTpl == "" && deps.Pool != nil {
+			_ = deps.Pool.QueryRow(r.Context(), `SELECT content FROM prompt_templates WHERE key = 'report_template_body'`).Scan(&bodyTpl)
+		}
+		if strings.TrimSpace(bodyTpl) == "" {
+			bodyTpl = defaults["report_template_body"]
+		}
+		customCSS := strings.TrimSpace(body.CustomCSS)
+		if customCSS == "" && deps.Pool != nil {
+			_ = deps.Pool.QueryRow(r.Context(), `SELECT content FROM prompt_templates WHERE key = 'pdf_css'`).Scan(&customCSS)
+		}
+		if strings.TrimSpace(customCSS) == "" {
+			customCSS = defaults["pdf_css"]
+		}
+
+		md := strings.TrimSpace(body.Markdown)
+		title := "[HIGH] SQL Injection Attempt on /api/v1/auth on prod-web-01"
+		if md == "" {
+			sampleJSON := strings.TrimSpace(body.AlertSample)
+			if sampleJSON == "" {
+				sampleJSON = `[{"timestamp":"2026-12-10T10:15:30+07:00","rule":{"id":"31104","level":10,"description":"Common web attack (SQL injection attempt)","groups":["web","attack","sql_injection"],"mitre":{"id":["T1190"],"technique":["Exploit Public-Facing Application"],"tactic":["Initial Access"]}},"agent":{"id":"012","name":"prod-web-01","ip":"10.20.30.15"},"data":{"srcip":"185.220.101.45","dstip":"10.20.30.15","dstport":"443","url":"/api/v1/auth?id=1%27%20OR%201%3D1--","method":"POST","status":"403","http_user_agent":"sqlmap/1.8.4#stable"}}]`
+			}
+			batch, err := pipeline.ParseRawAlerts(sampleJSON)
+			if err != nil {
+				writeError(w, &auth.APIError{Status: http.StatusBadRequest, Message: "Contoh alert tidak valid: " + err.Error()})
+				return
+			}
+			clsCtx := pipeline.ClassifyBatch("Sample Tenant (Preview)", batch, 98)
+			origin := pipeline.ClassifySourceAddresses(batch.SourceIPs, batch.TargetIPs)
+			ipIntel := map[string]enrich.IPIntel{
+				"185.220.101.45": {
+					IP:               "185.220.101.45",
+					Score:            98,
+					Country:          "DE",
+					ASN:              "AS205100",
+					ISP:              "Zwiebelfreunde e.V.",
+					ReputationSource: "abuseipdb",
+				},
+			}
+			composed := pipeline.ComposeACADReport(pipeline.ComposeVars{
+				Workspace:        ws,
+				TicketNumber:     "ASOC-PRV-0001",
+				IRISCaseID:       "9999",
+				OrganizationName: "Sample University CSIRT (Preview)",
+				LockedSeverity:   clsCtx.Severity,
+				CaseContext:      clsCtx,
+				Batch:            batch,
+				Origin:           origin,
+				IPIntel:          ipIntel,
+				HeaderTemplate:   headerTpl,
+				BodyTemplate:     bodyTpl,
+			}, "", "")
+			md = composed.Markdown
+			title = composed.CaseName
+		}
+
+		bundle := delivery.BuildACADReportBundle(md, ws, customCSS, title)
+		gotURL := resolveRuntimeGotenbergURL(r.Context(), deps)
+		if strings.TrimSpace(gotURL) == "" {
+			writeError(w, &auth.APIError{Status: http.StatusServiceUnavailable, Message: "Gotenberg URL belum dikonfigurasi"})
+			return
+		}
+		client := delivery.NewGotenbergClient(gotURL)
+		pdfBytes, _, err := client.ConvertHTMLBundle(r.Context(), bundle, false)
+		if err != nil {
+			writeError(w, &auth.APIError{Status: http.StatusBadGateway, Message: fmt.Sprintf("Render preview PDF gagal via Gotenberg: %v", err)})
+			return
+		}
+		w.Header().Set("Content-Type", "application/pdf")
+		w.Header().Set("Content-Disposition", fmt.Sprintf(`inline; filename="preview-%s-acad-csirt.pdf"`, ws))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(pdfBytes)
 	}
 }
 

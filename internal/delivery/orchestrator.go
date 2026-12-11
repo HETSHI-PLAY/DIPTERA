@@ -414,7 +414,21 @@ func (o *Orchestrator) executeChannel(
 					recipients = []string{fmt.Sprintf("soc-%s@sandbox.diptera.local", nonEmptyDelivery(snap.Tenant, "tenant"))}
 				}
 				tpl := o.loadPromptContent(ctx, "email_html")
-				emailHTML := RenderEmailHTML(tpl, snap.CaseName, snap.Severity, MarkdownToHTML(snap.ReportMarkdown))
+				host, dateRange := ExtractHeaderMetaFromMarkdown(snap.ReportMarkdown)
+				sec1 := ExtractExecutiveSummary(snap.ReportMarkdown)
+				emailHTML := RenderEmailTemplate(tpl, EmailTemplateData{
+					CaseName:       snap.CaseName,
+					Severity:       snap.Severity,
+					Classification: snap.Classification,
+					Ticket:         nonEmptyDelivery(snap.TicketNumber, snap.ID),
+					Tenant:         nonEmptyDelivery(snap.Tenant, "-"),
+					Workspace:      snap.Workspace,
+					Host:           nonEmptyDelivery(host, "-"),
+					DateRange:      nonEmptyDelivery(dateRange, "-"),
+					IRISCaseID:     nonEmptyDelivery(snap.IRISCaseID, "-"),
+					Summary:        sec1,
+					SummaryHTML:    MarkdownToHTML(sec1),
+				})
 				pdfName := fmt.Sprintf("%s-%s.pdf", nonEmptyDelivery(snap.TicketNumber, snap.ID), nonEmptyDelivery(snap.Tenant, "case"))
 				eRef, sim, err := SendReportEmail(ctx, smtpCfg, recipients, snap.CaseName, emailHTML, pdfName, pdfBytes, sandbox)
 				if err != nil {
@@ -525,8 +539,20 @@ func (o *Orchestrator) executeChannel(
 			skipReason = "Notifikasi Telegram tidak diperlukan untuk mode ini"
 		} else {
 			botTok, chatID := o.loadTelegramConfig(ctx)
-			msg := fmt.Sprintf("[Diptera %s] %s | Tenant: %s | Severity: %s | Class: %s | IRIS: %s",
-				strings.ToUpper(snap.Workspace), snap.CaseName, snap.Tenant, snap.Severity, snap.Classification, nonEmptyDelivery(snap.IRISCaseID, "-"))
+			tgTpl := o.loadPromptContent(ctx, "telegram_message")
+			host, dateRange := ExtractHeaderMetaFromMarkdown(snap.ReportMarkdown)
+			msg := RenderTelegramTemplate(tgTpl, EmailTemplateData{
+				CaseName:       snap.CaseName,
+				Severity:       snap.Severity,
+				Classification: snap.Classification,
+				Ticket:         nonEmptyDelivery(snap.TicketNumber, snap.ID),
+				Tenant:         nonEmptyDelivery(snap.Tenant, "-"),
+				Workspace:      snap.Workspace,
+				Host:           nonEmptyDelivery(host, "-"),
+				DateRange:      nonEmptyDelivery(dateRange, "-"),
+				IRISCaseID:     nonEmptyDelivery(snap.IRISCaseID, "-"),
+				Summary:        ExtractExecutiveSummary(snap.ReportMarkdown),
+			})
 			tRef, sim, err := o.telegram.SendMessage(ctx, botTok, chatID, msg, sandbox)
 			if err != nil {
 				status, errMsg = "failed", err.Error()

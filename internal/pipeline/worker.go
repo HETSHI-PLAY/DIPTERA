@@ -448,52 +448,30 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 	w.updateCurrentStep(ctx, run.ID, "ai_3stage")
 	primaryGPU, fallbackGPU := w.loadGPUHosts(ctx, run.GPUHostID)
 	prompts := w.loadPromptTemplates(ctx)
+	orgName, headerKey := w.resolveWorkspaceMeta(ctx, run.Workspace, run.Tenant)
+	originInfo := ClassifySourceAddresses(batch.SourceIPs, batch.TargetIPs)
 
-	headerKey := "header_asoc"
-	if run.Workspace == "soc" {
-		headerKey = "header_soc"
-	}
-	renderedHeader := RenderTemplate(prompts[headerKey], map[string]string{
-		"ticket_number":  nonEmptyStr(run.TicketNumber, "-"),
-		"iris_case_id":   nonEmptyStr(irisCaseID, "-"),
-		"case_id":        nonEmptyStr(irisCaseID, "-"),
-		"tenant":         run.Tenant,
-		"severity":       caseCtx.Severity,
-		"classification": caseCtx.Classification,
-	})
+	lockedSevUpper := strings.ToUpper(nonEmptyStr(caseCtx.Severity, "MEDIUM"))
 	reportRules := RenderTemplate(prompts["report_structure_rules"], map[string]string{
+		"locked_severity":       lockedSevUpper,
 		"locked_classification": caseCtx.Classification,
 	})
-	iocTable := BuildIOCTableWithHashes(batch.SourceIPs, ipIntelMap, batch.FileHashes, hashIntelMap)
-	deterministicDraft := BuildDeterministicReport(renderedHeader, caseCtx, batch, iocTable)
+	moduleHint := BuildModuleHint(caseCtx, batch)
 
 	prompt1 := RenderTemplate(prompts["stage1_red_sage"], map[string]string{
 		"agent_name":       caseCtx.Host,
-		"rule_description": batch.Primary.RuleDescription,
-		"haproxy_endpoint": caseCtx.Endpoint,
-		"raw_samples":      truncateStr(batch.Primary.FullLog, 1500),
+		"rule_description": nonEmptyStr(batch.Primary.RuleDescription, caseCtx.DominantVector),
+		"haproxy_endpoint": nonEmptyStr(caseCtx.Endpoint, "-"),
+		"raw_samples":      truncateStr(nonEmptyStr(batch.Primary.FullLog, run.RawAlert), 2200),
 	})
-	cveSummary := formatCVESummary(cveMap)
-	sourceIPList := strings.Join(batch.SourceIPs, ", ")
-	if sourceIPList == "" {
-		sourceIPList = "-"
-	}
-	prompt2 := RenderTemplate(prompts["stage2_report_synthesis"], map[string]string{
-		"workspace_header":       renderedHeader,
-		"report_structure_rules": reportRules,
-		"ioc_table":              iocTable,
-		"locked_classification":  caseCtx.Classification,
-		"case_name":              caseCtx.CaseName,
-		"severity":               caseCtx.Severity,
-		"agent_name":             caseCtx.Host,
-		"rule_description":       nonEmptyStr(batch.Primary.RuleDescription, caseCtx.DominantVector),
-		"haproxy_endpoint":       nonEmptyStr(caseCtx.Endpoint, "-"),
-		"cve_summary":            cveSummary,
-		"raw_alert_excerpt":      truncateStr(nonEmptyStr(batch.Primary.FullLog, run.RawAlert), 3500),
-		"total_alerts":           strconv.Itoa(batch.TotalInput),
-		"unique_alerts":          strconv.Itoa(batch.UniqueCount),
-		"source_ips":             sourceIPList,
-	})
+
+	// Build fallback deterministic JSON matching ReportJSONSchema for dry-run / AI-unavailable fallback
+	fbNarrative := BuildFallbackNarrative(caseCtx, batch, originInfo, orgName)
+	fbJSONBytes, _ := json.Marshal(fbNarrative)
+	sandboxJSON := string(fbJSONBytes)
+
+	var dossierStr string
+	reportSchema := ReportJSONSchema()
 
 	gpuDefaultStages := w.loadDefaultStagesForGPU(ctx, primaryGPU.ID)
 	mergedOverride := mergeStageMaps(gpuDefaultStages, run.StageOverride)
@@ -508,6 +486,9 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 		_, _ = w.pool.Exec(ctx, `UPDATE pipeline_runs SET stage_models_snapshot = $1::jsonb WHERE id = $2`, string(snapB), run.ID)
 	}
 
+	stage2System := "Kamu adalah Analis SOC Senior ACAD CSIRT. Analisis Evidence Dossier secara mendalam dan bebas menggunakan penalaranmu sendiri untuk menentukan verdict (True Positive / False Positive), severity WAJIB mengikuti locked_wazuh_severity dari alert Wazuh (dilarang diubah), penilaian CIA Triad (level, alasan, skenario dampak, prioritas remediasi), judul case, ringkasan 5W+1H, analisis teknis mendalam, rekomendasi operasional, serta kesimpulan dalam Bahasa Indonesia formal CSIRT. Output wajib JSON valid sesuai schema."
+	stage3System := "Kamu adalah Auditor & Editor Senior CSIRT independen untuk ACAD CSIRT. Audit draft laporan Fase 2 terhadap Evidence Dossier objektif, pastikan RAW IP tetap utuh tanpa defang, severity tetap terkunci sesuai alert Wazuh, rekomendasi khusus untuk sisi tenant, dan keluarkan JSON valid sesuai schema."
+
 	forceLiveAI, _ := run.StageOverride["forceLiveAi"].(bool)
 	aiRes, aiErr := ai.Run3Stage(ctx, w.sched, w.ollama, ai.Pipeline3StageInput{
 		PrimaryGPU:   primaryGPU,
@@ -519,14 +500,35 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 		Stage2:       st2Cfg,
 		Stage3:       st3Cfg,
 		Stage1Prompt: prompt1,
-		Stage2Prompt: prompt2,
+		Stage2System: stage2System,
+		Stage2Format: reportSchema,
+		Stage2Builder: func(threatIntent string) string {
+			_, dossierStr = BuildCompactEvidenceDossier(orgName, caseCtx, batch, originInfo, ipIntelMap, hashIntelMap, cveMap, threatIntent)
+			return RenderTemplate(prompts["stage2_report_synthesis"], map[string]string{
+				"report_structure_rules": reportRules,
+				"module_hint":            moduleHint,
+				"red_sage_intent":        nonEmptyStr(threatIntent, "Tidak ada profil intent tambahan."),
+				"evidence_dossier":       dossierStr,
+				"locked_severity":        lockedSevUpper,
+				"locked_classification":  caseCtx.Classification,
+			})
+		},
+		Stage3System: stage3System,
+		Stage3Format: reportSchema,
 		Stage3Builder: func(draftMD string) string {
+			if dossierStr == "" {
+				_, dossierStr = BuildCompactEvidenceDossier(orgName, caseCtx, batch, originInfo, ipIntelMap, hashIntelMap, cveMap, "")
+			}
 			return RenderTemplate(prompts["stage3_qwen_revision"], map[string]string{
+				"evidence_dossier":      dossierStr,
 				"draft_markdown":        draftMD,
+				"locked_severity":       lockedSevUpper,
 				"locked_classification": caseCtx.Classification,
 			})
 		},
-		SandboxDraft: deterministicDraft,
+		SandboxDraft:        sandboxJSON,
+		SandboxStage2Output: sandboxJSON,
+		SandboxStage3Output: sandboxJSON,
 		OnStage: func(st ai.StageOutcome) {
 			w.updateCurrentStep(ctx, run.ID, st.StepKey)
 			w.recordStep(ctx, run.ID, st.StepKey, st.Status, st.DurationMS, st.GPUUsed, st.ModelUsed, st.TokensPerSec,
@@ -542,20 +544,39 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 		return
 	}
 
-	// Step 7: Guardrail & Raw IP Validation
+	// Step 7: Compose 1:1 n8n 8-Section ACAD CSIRT Report & Guardrail Validation
 	startGuard := time.Now()
 	w.updateCurrentStep(ctx, run.ID, "guardrail_markdown")
-	cleanedMD := aiRes.FinalMarkdown
-	var warnings []string
+	composed := ComposeACADReport(ComposeVars{
+		Workspace:        run.Workspace,
+		TicketNumber:     run.TicketNumber,
+		IRISCaseID:       irisCaseID,
+		OrganizationName: orgName,
+		LockedSeverity:   caseCtx.Severity,
+		CaseContext:      caseCtx,
+		Batch:            batch,
+		Origin:           originInfo,
+		IPIntel:          ipIntelMap,
+		HashIntel:        hashIntelMap,
+		HeaderTemplate:   prompts[headerKey],
+		BodyTemplate:     prompts["report_template_body"],
+	}, aiRes.Stage3Output, nonEmptyStr(aiRes.Stage2Output, aiRes.FinalMarkdown))
+
+	cleanedMD := composed.Markdown
+	warnings := composed.Warnings
 	if isStageEnabled(stageEnabled, "guardrail") {
-		cleanedMD, warnings = CleanAndValidateMarkdown(aiRes.FinalMarkdown, caseCtx, renderedHeader)
+		caseCtx.CaseName = composed.CaseName
+		caseCtx.Classification = composed.Classification
+		caseCtx.Severity = composed.Severity
+		caseCtx.SeverityID = composed.SeverityID
+		ctxBytes, _ = json.Marshal(caseCtx)
 		w.recordStep(ctx, run.ID, "guardrail_markdown", "ok", time.Since(startGuard).Milliseconds(), "", "", 0,
-			map[string]any{"warnings": warnings}, "", truncateStr(cleanedMD, 1200), "")
+			map[string]any{"warnings": warnings, "aiSource": composed.AISource, "classification": composed.Classification}, "", truncateStr(cleanedMD, 1200), "")
 	} else {
 		w.recordStep(ctx, run.ID, "guardrail_markdown", "skipped", 0, "", "", 0, nil, "", "Dinonaktifkan di Pipeline Studio", "")
 	}
 
-	// Step 8: Update IRIS Summary (if enabled)
+	// Step 8: Update IRIS Summary & Metadata (Case Title + Classification status_id)
 	if isStageEnabled(stageEnabled, "iris") && repeatOpts.UpdateIrisSummary && irisCaseID != "" {
 		startUpd := time.Now()
 		w.updateCurrentStep(ctx, run.ID, "iris_update_summary")
@@ -568,6 +589,11 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 			w.failRun(ctx, run, "Update DFIR-IRIS summary gagal: "+err.Error())
 			return
 		}
+		statusID := 3
+		if strings.EqualFold(caseCtx.Classification, "False Positive") {
+			statusID = 1
+		}
+		_ = w.iris.UpdateCaseMetadata(irisCtx, irisCaseID, caseCtx.CaseName, caseCtx.SeverityID, statusID)
 		w.recordStep(ctx, run.ID, "iris_update_summary", "ok", time.Since(startUpd).Milliseconds(), "", "", 0, nil, "", "updated", "")
 	}
 
@@ -914,13 +940,9 @@ func (w *Worker) loadGPUHosts(ctx context.Context, gpuID string) (ai.GPUHost, *a
 }
 
 func (w *Worker) loadPromptTemplates(ctx context.Context) map[string]string {
-	out := map[string]string{
-		"header_asoc":             "# Laporan Insiden ASOC — {{ticket_number}} (IRIS #{{iris_case_id}})\n| Tenant | {{tenant}} |\n| Severity | {{severity}} |\n| Klasifikasi | **{{classification}}** |",
-		"header_soc":              "# Laporan Insiden SOC — {{ticket_number}} (#{{case_id}})\n| Tenant | {{tenant}} |\n| Severity | {{severity}} |\n| Klasifikasi | **{{classification}}** |",
-		"report_structure_rules":  "ATURAN MUTLAK:\n1. Gunakan RAW IP persis seperti aslinya (DILARANG defang).\n2. Klasifikasi terkunci adalah **{{locked_classification}}**.",
-		"stage1_red_sage":         "Analisis niat taktis penyerang pada {{agent_name}}: {{raw_samples}}",
-		"stage2_report_synthesis": "{{workspace_header}}\n\n{{report_structure_rules}}\n\n{{ioc_table}}\n\n{{red_sage_intent}}\nKlasifikasi: {{locked_classification}}",
-		"stage3_qwen_revision":    "Perbaiki bahasa Indonesia formal:\n{{draft_markdown}}",
+	out := db.DefaultPromptTemplateMap()
+	if w == nil || w.pool == nil {
+		return out
 	}
 	rows, err := w.pool.Query(ctx, `SELECT key, content FROM prompt_templates`)
 	if err != nil {
@@ -934,6 +956,40 @@ func (w *Worker) loadPromptTemplates(ctx context.Context) map[string]string {
 		}
 	}
 	return out
+}
+
+func (w *Worker) resolveWorkspaceMeta(ctx context.Context, workspace, tenant string) (string, string) {
+	headerKey := "header_asoc"
+	if strings.EqualFold(workspace, "soc") {
+		headerKey = "header_soc"
+	}
+	orgName := nonEmptyStr(tenant, strings.ToUpper(nonEmptyStr(workspace, "ASOC")))
+	if w == nil || w.pool == nil {
+		return orgName, headerKey
+	}
+	ws := db.NormalizeWorkspace(workspace)
+	var dbHeaderKey string
+	var tenRaw []byte
+	if err := w.pool.QueryRow(ctx, `SELECT COALESCE(header_template_key,''), tenants_json FROM workspace_profiles WHERE workspace = $1`, ws).Scan(&dbHeaderKey, &tenRaw); err == nil {
+		if strings.TrimSpace(dbHeaderKey) != "" {
+			headerKey = strings.TrimSpace(dbHeaderKey)
+		}
+		var tenants []struct {
+			Key   string `json:"key"`
+			Label string `json:"label"`
+		}
+		if len(tenRaw) > 0 && json.Unmarshal(tenRaw, &tenants) == nil {
+			for _, t := range tenants {
+				if strings.EqualFold(strings.TrimSpace(t.Key), strings.TrimSpace(tenant)) || strings.EqualFold(strings.TrimSpace(t.Label), strings.TrimSpace(tenant)) {
+					if strings.TrimSpace(t.Label) != "" {
+						orgName = strings.TrimSpace(t.Label)
+					}
+					break
+				}
+			}
+		}
+	}
+	return orgName, headerKey
 }
 
 func (w *Worker) loadStageEnabledMap(ctx context.Context) map[string]bool {
@@ -1013,9 +1069,9 @@ func mergeStageMaps(base, override map[string]any) map[string]any {
 }
 
 func resolveStageConfigs(override map[string]any) (ai.StageConfig, ai.StageConfig, ai.StageConfig) {
-	st1 := ai.StageConfig{Enabled: true, Model: "hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M", Temperature: 0.15, NumCtx: 8192, JSONMode: true}
-	st2 := ai.StageConfig{Enabled: true, Model: "hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest", Temperature: 0.2, NumCtx: 16384, StripThinkTags: true}
-	st3 := ai.StageConfig{Enabled: true, Model: "qwen3.5:9b", Temperature: 0.1, NumCtx: 16384, StripThinkTags: true}
+	st1 := ai.StageConfig{Enabled: true, Model: "hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M", Temperature: 0.15, NumCtx: 8192, NumPredict: 2048, JSONMode: true, StripThinkTags: true}
+	st2 := ai.StageConfig{Enabled: true, Model: "hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest", Temperature: 0.3, NumCtx: 16384, NumPredict: 8192, JSONMode: true, StripThinkTags: true}
+	st3 := ai.StageConfig{Enabled: true, Model: "qwen3.5:9b", Temperature: 0.2, NumCtx: 16384, NumPredict: 8192, JSONMode: true, StripThinkTags: true}
 	if override == nil {
 		return st1, st2, st3
 	}
@@ -1041,6 +1097,33 @@ func applyStageOverride(dst *ai.StageConfig, raw any) {
 	}
 	if v, ok := m["numCtx"].(float64); ok && v > 0 {
 		dst.NumCtx = int(v)
+	}
+	if v, ok := m["numPredict"].(float64); ok && v > 0 {
+		dst.NumPredict = int(v)
+	}
+	if v, ok := m["jsonMode"].(bool); ok {
+		dst.JSONMode = v
+	}
+	if v, ok := m["stripThinkTags"].(bool); ok {
+		dst.StripThinkTags = v
+	}
+	if v, ok := m["think"].(bool); ok {
+		dst.Think = &v
+	}
+	if v, ok := m["topP"].(float64); ok && v > 0 {
+		dst.TopP = v
+	}
+	if v, ok := m["topK"].(float64); ok && v > 0 {
+		dst.TopK = int(v)
+	}
+	if v, ok := m["minP"].(float64); ok && v > 0 {
+		dst.MinP = v
+	}
+	if v, ok := m["repeatPenalty"].(float64); ok && v > 0 {
+		dst.RepeatPenalty = v
+	}
+	if v, ok := m["keepAlive"].(string); ok && strings.TrimSpace(v) != "" {
+		dst.KeepAlive = strings.TrimSpace(v)
 	}
 }
 

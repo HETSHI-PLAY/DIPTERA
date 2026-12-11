@@ -22,8 +22,15 @@ type StageConfig struct {
 	Model          string  `json:"model"`
 	Temperature    float64 `json:"temperature"`
 	NumCtx         int     `json:"numCtx"`
+	NumPredict     int     `json:"numPredict,omitempty"`
+	TopP           float64 `json:"topP,omitempty"`
+	TopK           int     `json:"topK,omitempty"`
+	MinP           float64 `json:"minP,omitempty"`
+	RepeatPenalty  float64 `json:"repeatPenalty,omitempty"`
+	KeepAlive      string  `json:"keepAlive,omitempty"`
 	JSONMode       bool    `json:"jsonMode"`
 	StripThinkTags bool    `json:"stripThinkTags"`
+	Think          *bool   `json:"think,omitempty"`
 }
 
 // StageOutcome records execution telemetry for one AI stage.
@@ -41,25 +48,35 @@ type StageOutcome struct {
 
 // Pipeline3StageInput holds rendered prompts and runtime flags for the 3-stage AI runner.
 type Pipeline3StageInput struct {
-	PrimaryGPU    GPUHost
-	FallbackGPU   *GPUHost
-	AlertType     string // attack | system | cve
-	SandboxMode   bool
-	ForceLiveAI   bool
-	Stage1        StageConfig
-	Stage2        StageConfig
-	Stage3        StageConfig
-	Stage1Prompt  string
-	Stage2Prompt  string
-	Stage3Builder func(draftMarkdown string) string
-	SandboxDraft  string
-	OnStage       func(StageOutcome)
+	PrimaryGPU          GPUHost
+	FallbackGPU         *GPUHost
+	AlertType           string // attack | system | cve
+	SandboxMode         bool
+	ForceLiveAI         bool
+	Stage1              StageConfig
+	Stage2              StageConfig
+	Stage3              StageConfig
+	Stage1System        string
+	Stage1Prompt        string
+	Stage2System        string
+	Stage2Prompt        string
+	Stage2Builder       func(threatIntent string) string
+	Stage2Format        any
+	Stage3System        string
+	Stage3Builder       func(draftMarkdown string) string
+	Stage3Format        any
+	SandboxDraft        string
+	SandboxStage2Output string
+	SandboxStage3Output string
+	OnStage             func(StageOutcome)
 }
 
 // Pipeline3StageResult aggregates all 3 stage outcomes and final markdown text.
 type Pipeline3StageResult struct {
 	Stages        []StageOutcome
 	ThreatIntent  string
+	Stage2Output  string
+	Stage3Output  string
 	FinalMarkdown string
 }
 
@@ -91,7 +108,7 @@ func Run3Stage(ctx context.Context, sched *GPUScheduler, client *OllamaClient, i
 			in.OnStage(st1)
 		}
 	} else {
-		st1, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_1", in.Stage1, in.Stage1Prompt, in.SandboxMode, in.ForceLiveAI, `{"attackSophistication":"Medium","confidenceLevel":"High","behavioralIndicators":["Automated probe"]}`)
+		st1, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_1", in.Stage1, in.Stage1System, in.Stage1Prompt, nil, in.SandboxMode, in.ForceLiveAI, `{"attacker_intent":{"actor_typology_and_tooling":{"profile_archetype":"Automated Web Vulnerability Scanner","probable_toolchain":"Unknown","sophistication":"automated_tool"},"operational_motive":{"primary_objective":"Probing layanan target","intended_impact":"Enumerasi kerentanan","targeting_strategy":"opportunistic"},"attack_methodology":{"technique_summary":"Automated scanning","payload_characteristics":["Probe request"],"behavioral_indicators":["Automated probe"]},"targeted_assets_and_paths":["/"],"tailored_recommendations":["Perketat WAF dan rate-limit pada gateway tenant."],"confidence_assessment":{"level":"medium","basis":"Observed in log telemetry"}}}`)
 		res.Stages = append(res.Stages, st1)
 		if in.OnStage != nil {
 			in.OnStage(st1)
@@ -118,8 +135,18 @@ func Run3Stage(ctx context.Context, sched *GPUScheduler, client *OllamaClient, i
 		}
 		draft = in.SandboxDraft
 	} else {
-		prompt2 := strings.ReplaceAll(in.Stage2Prompt, "{{red_sage_intent}}", nonEmptyOr(res.ThreatIntent, "Tidak ada profil intent tambahan."))
-		st2, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_2", in.Stage2, prompt2, in.SandboxMode, in.ForceLiveAI, in.SandboxDraft)
+		var prompt2 string
+		if in.Stage2Builder != nil {
+			prompt2 = in.Stage2Builder(res.ThreatIntent)
+		} else {
+			prompt2 = strings.ReplaceAll(in.Stage2Prompt, "{{red_sage_intent}}", nonEmptyOr(res.ThreatIntent, "Tidak ada profil intent tambahan."))
+		}
+		sbStage2 := nonEmptyOr(in.SandboxStage2Output, in.SandboxDraft)
+		var fmt2 any
+		if in.Stage2.JSONMode {
+			fmt2 = in.Stage2Format
+		}
+		st2, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_2", in.Stage2, in.Stage2System, prompt2, fmt2, in.SandboxMode, in.ForceLiveAI, sbStage2)
 		res.Stages = append(res.Stages, st2)
 		if in.OnStage != nil {
 			in.OnStage(st2)
@@ -128,6 +155,7 @@ func Run3Stage(ctx context.Context, sched *GPUScheduler, client *OllamaClient, i
 			return res, err
 		}
 		draft = st2.Output
+		res.Stage2Output = st2.Output
 	}
 
 	// Stage 3: Editor & Revision (Optional bypass)
@@ -148,7 +176,12 @@ func Run3Stage(ctx context.Context, sched *GPUScheduler, client *OllamaClient, i
 	}
 
 	prompt3 := in.Stage3Builder(draft)
-	st3, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_3", in.Stage3, prompt3, in.SandboxMode, in.ForceLiveAI, draft)
+	sbStage3 := nonEmptyOr(in.SandboxStage3Output, draft)
+	var fmt3 any
+	if in.Stage3.JSONMode {
+		fmt3 = in.Stage3Format
+	}
+	st3, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_3", in.Stage3, in.Stage3System, prompt3, fmt3, in.SandboxMode, in.ForceLiveAI, sbStage3)
 	res.Stages = append(res.Stages, st3)
 	if in.OnStage != nil {
 		in.OnStage(st3)
@@ -156,6 +189,7 @@ func Run3Stage(ctx context.Context, sched *GPUScheduler, client *OllamaClient, i
 	if err != nil {
 		return res, err
 	}
+	res.Stage3Output = st3.Output
 	res.FinalMarkdown = st3.Output
 	return res, nil
 }
@@ -167,7 +201,9 @@ func callStageWithOptionalFailover(
 	fallback *GPUHost,
 	stepKey string,
 	cfg StageConfig,
+	systemPrompt string,
 	prompt string,
+	format any,
 	sandboxMode bool,
 	forceLiveAI bool,
 	sandboxOutput string,
@@ -187,9 +223,18 @@ func callStageWithOptionalFailover(
 
 	req := GenerateRequest{
 		Model:          cfg.Model,
+		System:         systemPrompt,
 		Prompt:         prompt,
+		Format:         format,
+		Think:          cfg.Think,
 		Temperature:    cfg.Temperature,
 		NumCtx:         cfg.NumCtx,
+		NumPredict:     cfg.NumPredict,
+		TopP:           cfg.TopP,
+		TopK:           cfg.TopK,
+		MinP:           cfg.MinP,
+		RepeatPenalty:  cfg.RepeatPenalty,
+		KeepAlive:      cfg.KeepAlive,
 		JSONMode:       cfg.JSONMode,
 		StripThinkTags: cfg.StripThinkTags,
 	}

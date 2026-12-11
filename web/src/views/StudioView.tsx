@@ -4,45 +4,28 @@ import {
   ArrowUp,
   Download,
   FileJson,
+  FileText,
   GripVertical,
   History,
-  Plus,
   RotateCcw,
   Save,
-  Star,
-  Trash2,
   Upload,
   X,
 } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import {
-  deleteStudioPreset,
-  discoverGPUModels,
   exportStudioBundle,
   getStudioOverview,
   importStudioBundle,
   listPromptVersions,
+  previewPromptPdf,
   resetStudioPrompt,
   rollbackStudioPrompt,
   updateStudioPipelineConfig,
   updateStudioPrompt,
-  upsertStudioPreset,
-  type AiPresetItem,
 } from '../lib/api';
+import { AIPresetManager } from '../components/studio/AIPresetManager';
 import { SectionCard } from '../components/ui/Primitives';
-
-interface StageSpec {
-  enabled: boolean;
-  model: string;
-  temperature: number;
-  numCtx: number;
-}
-
-const DEFAULT_STAGES: Record<'stage1' | 'stage2' | 'stage3', StageSpec> = {
-  stage1: { enabled: true, model: 'hf.co/mradermacher/RedSage-Qwen3-8B-DPO-GGUF:Q4_K_M', temperature: 0.15, numCtx: 8192 },
-  stage2: { enabled: true, model: 'hf.co/fdtn-ai/Foundation-Sec-8B-Reasoning-Q4_K_M-GGUF:latest', temperature: 0.2, numCtx: 16384 },
-  stage3: { enabled: true, model: 'qwen3.5:9b', temperature: 0.1, numCtx: 16384 },
-};
 
 export function StudioView({
   onToast,
@@ -67,14 +50,6 @@ export function StudioView({
   const [promptContent, setPromptContent] = useState('');
   const [changeNote, setChangeNote] = useState('');
 
-  // Preset Create/Edit state
-  const [editingPresetId, setEditingPresetId] = useState('');
-  const [presetName, setPresetName] = useState('');
-  const [presetGPU, setPresetGPU] = useState('a30');
-  const [presetDesc, setPresetDesc] = useState('');
-  const [presetDefault, setPresetDefault] = useState(false);
-  const [presetStages, setPresetStages] = useState<Record<'stage1' | 'stage2' | 'stage3', StageSpec>>(DEFAULT_STAGES);
-
   // Bundle JSON import/export
   const [importJson, setImportJson] = useState('');
 
@@ -86,13 +61,6 @@ export function StudioView({
       setChannels([...data.pipelineConfigs.delivery_channels].sort((a, b) => a.order - b.order));
     }
   }, [data?.pipelineConfigs]);
-
-  const gpuModelsQ = useQuery({
-    queryKey: ['gpu-models', presetGPU],
-    queryFn: () => discoverGPUModels(presetGPU),
-    enabled: Boolean(presetGPU) && tab === 'presets',
-  });
-  const discoveredModels = gpuModelsQ.data?.models ?? [];
 
   const activePrompt = (data?.promptTemplates ?? []).find((p) => p.key === selectedPromptKey) ?? data?.promptTemplates[0];
 
@@ -148,38 +116,21 @@ export function StudioView({
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Reset prompt gagal'),
   });
 
-  const savePresetMut = useMutation({
-    mutationFn: (override?: AiPresetItem) =>
-      upsertStudioPreset(
-        override ?? {
-          id: editingPresetId.trim() || `preset-${presetGPU}-${Date.now().toString(36)}`,
-          name: presetName.trim(),
-          gpuHostId: presetGPU,
-          description: presetDesc.trim(),
-          isDefault: presetDefault,
-          stages: presetStages,
-        },
-      ),
-    onSuccess: () => {
-      setEditingPresetId('');
-      setPresetName('');
-      setPresetDesc('');
-      setPresetDefault(false);
-      void qc.invalidateQueries({ queryKey: ['studio-overview'] });
-      void qc.invalidateQueries({ queryKey: ['presets'] });
-      onToast('success', 'Preset Model AI disimpan');
+  const previewPdfMut = useMutation({
+    mutationFn: () =>
+      previewPromptPdf({
+        workspace: 'asoc',
+        headerTemplate: activePrompt?.key === 'header_asoc' ? promptContent : undefined,
+        reportTemplateBody: activePrompt?.key === 'report_template_body' ? promptContent : undefined,
+        customCss: activePrompt?.key === 'pdf_css' ? promptContent : undefined,
+      }),
+    onSuccess: (blob) => {
+      const url = URL.createObjectURL(blob);
+      window.open(url, '_blank', 'noopener,noreferrer');
+      window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      onToast('success', 'Contoh PDF berhasil dirender via Gotenberg');
     },
-    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal menyimpan preset'),
-  });
-
-  const delPresetMut = useMutation({
-    mutationFn: deleteStudioPreset,
-    onSuccess: () => {
-      void qc.invalidateQueries({ queryKey: ['studio-overview'] });
-      void qc.invalidateQueries({ queryKey: ['presets'] });
-      onToast('success', 'Preset AI dihapus');
-    },
-    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal hapus preset'),
+    onError: (err) => onToast('error', err instanceof Error ? err.message : 'Pratinjau PDF gagal'),
   });
 
   const moveStage = (from: number, to: number) => {
@@ -196,34 +147,6 @@ export function StudioView({
     const [moved] = copy.splice(from, 1);
     copy.splice(to, 0, moved);
     setChannels(copy.map((c, idx) => ({ ...c, order: idx + 1 })));
-  };
-
-  const loadPresetForEdit = (p: AiPresetItem) => {
-    setEditingPresetId(p.id);
-    setPresetName(p.name);
-    setPresetGPU(p.gpuHostId);
-    setPresetDesc(p.description || '');
-    setPresetDefault(p.isDefault);
-    setPresetStages({
-      stage1: {
-        enabled: p.stages.stage1?.enabled ?? true,
-        model: p.stages.stage1?.model ?? DEFAULT_STAGES.stage1.model,
-        temperature: p.stages.stage1?.temperature ?? 0.15,
-        numCtx: p.stages.stage1?.numCtx ?? 8192,
-      },
-      stage2: {
-        enabled: p.stages.stage2?.enabled ?? true,
-        model: p.stages.stage2?.model ?? DEFAULT_STAGES.stage2.model,
-        temperature: p.stages.stage2?.temperature ?? 0.2,
-        numCtx: p.stages.stage2?.numCtx ?? 16384,
-      },
-      stage3: {
-        enabled: p.stages.stage3?.enabled ?? true,
-        model: p.stages.stage3?.model ?? DEFAULT_STAGES.stage3.model,
-        temperature: p.stages.stage3?.temperature ?? 0.1,
-        numCtx: p.stages.stage3?.numCtx ?? 16384,
-      },
-    });
   };
 
   const handleExport = async () => {
@@ -464,15 +387,26 @@ export function StudioView({
                             {activePrompt.key} · v{activePrompt.currentVersion}
                           </div>
                         </div>
-                        <button
-                          type="button"
-                          disabled={resetPromptMut.isPending}
-                          onClick={() => resetPromptMut.mutate()}
-                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium"
-                        >
-                          <RotateCcw className="w-3.5 h-3.5" />
-                          Reset Default
-                        </button>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            disabled={previewPdfMut.isPending}
+                            onClick={() => previewPdfMut.mutate()}
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)] disabled:opacity-50"
+                          >
+                            <FileText className="w-3.5 h-3.5" />
+                            {previewPdfMut.isPending ? 'Merender PDF...' : 'Pratinjau Contoh PDF'}
+                          </button>
+                          <button
+                            type="button"
+                            disabled={resetPromptMut.isPending}
+                            onClick={() => resetPromptMut.mutate()}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium"
+                          >
+                            <RotateCcw className="w-3.5 h-3.5" />
+                            Reset Default
+                          </button>
+                        </div>
                       </div>
 
                       {activePrompt.variables?.length > 0 && (
@@ -558,215 +492,13 @@ export function StudioView({
             </SectionCard>
           )}
 
-          {/* TAB 3: PRESET MODEL AI (CREATE / EDIT / DELETE / DEFAULT PER GPU) */}
+          {/* TAB 3: PRESET MODEL AI MODULAR */}
           {tab === 'presets' && (
-            <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-              <SectionCard className="xl:col-span-5" title="Daftar Preset Model AI">
-                <div className="space-y-2.5">
-                  {(data?.aiPresets ?? []).map((p) => (
-                    <div
-                      key={p.id}
-                      className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3 space-y-2 text-xs"
-                    >
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="min-w-0">
-                          <div className="font-bold text-[var(--text)] flex flex-wrap items-center gap-1.5">
-                            <span>{p.name}</span>
-                            <span className="font-mono-tabular px-1.5 py-0.5 rounded bg-[var(--control)] text-[var(--ws-accent-text)]">
-                              {p.gpuHostId.toUpperCase()}
-                            </span>
-                            {p.isDefault && (
-                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-[var(--green-bg)] text-[var(--green)] border border-[var(--green-line)]">
-                                <Star className="w-3 h-3" />
-                                Default {p.gpuHostId.toUpperCase()}
-                              </span>
-                            )}
-                          </div>
-                          {p.description && <div className="text-[var(--muted)] mt-0.5">{p.description}</div>}
-                        </div>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => loadPresetForEdit(p)}
-                          className="px-2.5 py-1 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] font-medium"
-                        >
-                          Edit
-                        </button>
-                        {!p.isDefault && (
-                          <button
-                            type="button"
-                            onClick={() => savePresetMut.mutate({ ...p, isDefault: true })}
-                            className="px-2.5 py-1 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] font-medium"
-                          >
-                            Jadikan Default {p.gpuHostId.toUpperCase()}
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (window.confirm(`Hapus preset ${p.name}?`)) delPresetMut.mutate(p.id);
-                          }}
-                          className="px-2.5 py-1 rounded-lg border border-[var(--rose-line)] text-[var(--rose)] hover:bg-[var(--rose-bg)] ml-auto"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </SectionCard>
-
-              <SectionCard
-                className="xl:col-span-7"
-                title={editingPresetId ? `Edit Preset: ${editingPresetId}` : 'Buat Preset Model AI Baru'}
-                action={
-                  editingPresetId && (
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setEditingPresetId('');
-                        setPresetName('');
-                        setPresetDesc('');
-                        setPresetDefault(false);
-                      }}
-                      className="text-xs text-[var(--muted)] hover:text-[var(--text)]"
-                    >
-                      Batal Edit
-                    </button>
-                  )
-                }
-              >
-                <div className="space-y-3 text-xs">
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                    <label className="space-y-1">
-                      <span className="font-semibold text-[var(--text-2)]">Nama Preset</span>
-                      <input
-                        type="text"
-                        value={presetName}
-                        onChange={(e) => setPresetName(e.target.value)}
-                        placeholder="Misal: GTX Fast Qwen"
-                        className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)]"
-                      />
-                    </label>
-                    <label className="space-y-1">
-                      <span className="font-semibold text-[var(--text-2)]">Target GPU Host</span>
-                      <select
-                        value={presetGPU}
-                        onChange={(e) => setPresetGPU(e.target.value)}
-                        className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)]"
-                      >
-                        {(data?.gpuHosts ?? []).map((g) => (
-                          <option key={g.id} value={g.id}>
-                            {g.name} ({g.id.toUpperCase()})
-                          </option>
-                        ))}
-                      </select>
-                    </label>
-                  </div>
-
-                  <input
-                    type="text"
-                    value={presetDesc}
-                    onChange={(e) => setPresetDesc(e.target.value)}
-                    placeholder="Deskripsi singkat preset..."
-                    className="w-full h-[38px] px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)]"
-                  />
-
-                  <label className="inline-flex items-center gap-2 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={presetDefault}
-                      onChange={(e) => setPresetDefault(e.target.checked)}
-                    />
-                    <span>Jadikan preset default untuk GPU {presetGPU.toUpperCase()}</span>
-                  </label>
-
-                  <div className="space-y-2.5 pt-2 border-t border-[var(--line)]">
-                    {(['stage1', 'stage2', 'stage3'] as const).map((sk, idx) => {
-                      const st = presetStages[sk];
-                      const opts = Array.from(new Set([st.model, ...discoveredModels]));
-                      const labels = ['Tahap 1 — Threat Intent', 'Tahap 2 — Report Synthesis', 'Tahap 3 — Editor & Revisi'];
-                      return (
-                        <div key={sk} className="rounded-xl border border-[var(--line)] bg-[var(--surface-2)] p-3 space-y-2">
-                          <div className="flex items-center justify-between">
-                            <span className="font-bold text-[var(--text)]">{labels[idx]}</span>
-                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={st.enabled}
-                                onChange={(e) =>
-                                  setPresetStages((prev) => ({
-                                    ...prev,
-                                    [sk]: { ...prev[sk], enabled: e.target.checked },
-                                  }))
-                                }
-                              />
-                              <span>Aktif</span>
-                            </label>
-                          </div>
-                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
-                            <select
-                              disabled={!st.enabled}
-                              value={st.model}
-                              onChange={(e) =>
-                                setPresetStages((prev) => ({
-                                  ...prev,
-                                  [sk]: { ...prev[sk], model: e.target.value },
-                                }))
-                              }
-                              className="sm:col-span-6 h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular text-xs"
-                            >
-                              {opts.map((m) => (
-                                <option key={m} value={m}>
-                                  {m}
-                                </option>
-                              ))}
-                            </select>
-                            <input
-                              type="text"
-                              value={st.model}
-                              onChange={(e) =>
-                                setPresetStages((prev) => ({
-                                  ...prev,
-                                  [sk]: { ...prev[sk], model: e.target.value },
-                                }))
-                              }
-                              placeholder="Nama model Ollama"
-                              className="sm:col-span-4 h-[36px] px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular text-xs"
-                            />
-                            <input
-                              type="number"
-                              step="0.05"
-                              min="0"
-                              max="1.5"
-                              value={st.temperature}
-                              onChange={(e) =>
-                                setPresetStages((prev) => ({
-                                  ...prev,
-                                  [sk]: { ...prev[sk], temperature: Number(e.target.value) || 0.1 },
-                                }))
-                              }
-                              className="sm:col-span-2 h-[36px] px-2 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] font-mono-tabular text-xs"
-                            />
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  <button
-                    type="button"
-                    disabled={!presetName.trim() || savePresetMut.isPending}
-                    onClick={() => savePresetMut.mutate(undefined)}
-                    className="h-[38px] inline-flex items-center gap-1.5 px-4 rounded-lg bg-[var(--primary-bg)] text-[var(--primary-ink)] font-semibold disabled:opacity-50"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    {editingPresetId ? 'Simpan Perubahan Preset' : 'Simpan Preset Baru'}
-                  </button>
-                </div>
-              </SectionCard>
-            </div>
+            <AIPresetManager
+              gpuHosts={data?.gpuHosts ?? []}
+              presets={data?.aiPresets ?? []}
+              onToast={onToast}
+            />
           )}
         </div>
       </div>

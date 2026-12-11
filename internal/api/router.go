@@ -133,6 +133,7 @@ func NewRouter(deps Dependencies) http.Handler {
 		pr.Delete("/api/approvals/{id}", handleApprovalDelete(deps))
 		pr.Post("/api/approvals/{id}/classification", handleApprovalClassificationSync(deps))
 		pr.Post("/api/approvals/{id}/decide", handleApprovalDecide(deps))
+		pr.Post("/api/approvals/{id}/cancel", handleApprovalCancel(deps))
 		pr.Post("/api/approvals/check-deadlines", handleApprovalCheckDeadlines(deps))
 
 		pr.Get("/api/reports/{source}/{id}/pdf", handleReportPDF(deps))
@@ -176,6 +177,7 @@ func NewRouter(deps Dependencies) http.Handler {
 			ar.Get("/api/studio/prompts/{key}/versions", handleStudioPromptVersions(deps))
 			ar.Post("/api/studio/prompts/{key}/rollback", handleStudioRollbackPrompt(deps))
 			ar.Post("/api/studio/prompts/{key}/reset", handleStudioResetPrompt(deps))
+			ar.Post("/api/studio/prompts/preview-pdf", handleStudioPreviewPromptPDF(deps))
 			ar.Get("/api/studio/secrets", handleStudioListSecrets(deps))
 			ar.Put("/api/studio/secrets/{key}", handleStudioPutSecret(deps))
 			ar.Delete("/api/studio/secrets/{key}", handleStudioDeleteSecret(deps))

@@ -175,6 +175,28 @@ func handleApprovalDelete(deps Dependencies) http.HandlerFunc {
 	}
 }
 
+func handleApprovalCancel(deps Dependencies) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !requireDB(deps, w) || deps.Approvals == nil {
+			return
+		}
+		user := auth.UserFromContext(r.Context())
+		var body struct {
+			ConfirmPhrase string `json:"confirmPhrase"`
+		}
+		_ = decodeJSON(w, r, &body, defaultMaxBodyBytes)
+		if strings.TrimSpace(body.ConfirmPhrase) == "" {
+			body.ConfirmPhrase = r.URL.Query().Get("confirmPhrase")
+		}
+		res, err := deps.Approvals.CancelCase(r.Context(), chi.URLParam(r, "id"), body.ConfirmPhrase, user.ID, user.DisplayName, clientIP(r))
+		if err != nil {
+			writeError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, res)
+	}
+}
+
 func handleApprovalPurge(deps Dependencies) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !requireDB(deps, w) || deps.Approvals == nil {

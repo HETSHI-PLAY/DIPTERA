@@ -32,14 +32,14 @@ type PDFRenderBundle struct {
 var (
 	stripDocHeaderRe1 = regexp.MustCompile(`(?im)^\s*#\s*SECURITY OPERATIONS CENTER\s*[-—]\s*LEVEL 1 INCIDENT REPORT\s*(?:\r?\n)+`)
 	stripDocHeaderRe2 = regexp.MustCompile(`(?im)^\s*\*{0,2}\s*INFOGUARD ACAD CSIRT\s*\|\s*RESTRICTED\s*\*{0,2}\s*(?:\r?\n)+`)
-	stripDocHeaderRe3 = regexp.MustCompile(`(?im)^\s*ACAD CSIRT\s*[-—]\s*CONFIDENTIAL\s*/\s*INTERNAL USE ONLY\s*(?:\r?\n)+`)
+	stripDocHeaderRe3 = regexp.MustCompile(`(?im)^\s*\*{0,2}ACAD CSIRT\s*[-—]\s*CONFIDENTIAL\s*/\s*INTERNAL USE ONLY\*{0,2}\s*(?:\r?\n)+`)
 	stripLeadingHRRe  = regexp.MustCompile(`^\s*---\s*(?:\r?\n)+`)
 	stripEndMarkerRe  = regexp.MustCompile(`(?is)(?:\r?\n)+\s*[-—–]+\s*end of document\s*[-—–]+[\s\S]*$`)
 
 	semanticBoldWrapRe = regexp.MustCompile(`^\*\*(.*?)\*\*$`)
 	inlineHeadingRe    = regexp.MustCompile(`^(#{1,3})\s+(\S.*)$`)
 	lonelyHashRe       = regexp.MustCompile(`^(#{1,3})\s*$`)
-	indicatorSubRe     = regexp.MustCompile(`(?i)^\d+\.\s+INDICATOR OF`)
+	indicatorSubRe     = regexp.MustCompile(`(?i)^[123]\.\s+(?:INDICATOR OF|INDIKATOR\s+(?:SERANGAN|AKTIVITAS|KOMPROMI))`)
 	numberedHeadingRe  = regexp.MustCompile(`^\d+\.\s+([\p{L}0-9][\p{L}0-9\s\-/&,.()]*)$`)
 	orderedItemRe      = regexp.MustCompile(`^\d+\.\s+(.*)$`)
 	tableSepLineRe     = regexp.MustCompile(`^\|[\s\-:\r\n|]+\|$`)

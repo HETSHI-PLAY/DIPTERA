@@ -179,8 +179,10 @@ export interface AiPresetItem {
       model: string;
       temperature: number;
       numCtx: number;
+      numPredict?: number;
       jsonMode?: boolean;
       stripThinkTags?: boolean;
+      think?: boolean;
     }
   >;
   isDefault: boolean;
@@ -318,6 +320,7 @@ export interface ApprovalListResult {
     approved: number;
     rejected: number;
     expired: number;
+    cancelled?: number;
   };
 }
 
@@ -816,6 +819,11 @@ export const deleteApproval = (id: string, confirmPhrase: string) =>
     `/api/approvals/${encodeURIComponent(id)}`,
     { method: 'DELETE', body: JSON.stringify({ confirmPhrase }) },
   );
+export const cancelApproval = (id: string, confirmPhrase: string) =>
+  request<{ ok: boolean; status?: string; alreadyCancelled?: boolean; cancelledRun?: boolean; irisPreserved?: boolean; deliverySkipped?: boolean }>(
+    `/api/approvals/${encodeURIComponent(id)}/cancel`,
+    { method: 'POST', body: JSON.stringify({ confirmPhrase }) },
+  );
 export const purgeApprovals = (payload: { workspace?: string; status?: string; confirmPhrase: string }) =>
   request<{
     ok: boolean;
@@ -903,6 +911,33 @@ export const resetStudioPrompt = (key: string) =>
     `/api/studio/prompts/${encodeURIComponent(key)}/reset`,
     { method: 'POST', body: JSON.stringify({}) },
   );
+export const previewPromptPdf = async (payload: {
+  workspace?: 'asoc' | 'soc';
+  markdown?: string;
+  headerTemplate?: string;
+  reportTemplateBody?: string;
+  customCss?: string;
+  alertSample?: string;
+}): Promise<Blob> => {
+  const res = await fetch('/api/studio/prompts/preview-pdf', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/pdf' },
+    credentials: 'include',
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    let msg = `HTTP ${res.status}`;
+    try {
+      const parsed = JSON.parse(text) as { error?: string; message?: string };
+      msg = parsed.error || parsed.message || msg;
+    } catch {
+      if (text) msg = text;
+    }
+    throw new APIError(res.status, msg);
+  }
+  return res.blob();
+};
 
 export const listStudioSecrets = () =>
   request<{ items: Array<{ key: string; description?: string; updatedBy?: string; updatedAt: string }> }>(

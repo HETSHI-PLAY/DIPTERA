@@ -25,14 +25,15 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
-var casePrefixRe = regexp.MustCompile(`^\[[^\]]+\]\s*\[[^\]]+\]\s*`)
+var casePrefixRe = regexp.MustCompile(`^(?:\[[^\]]+\]\s*)+`)
 
 // ApprovalCounts summarizes approval queue counts across states.
 type ApprovalCounts struct {
-	Pending  int `json:"pending"`
-	Approved int `json:"approved"`
-	Rejected int `json:"rejected"`
-	Expired  int `json:"expired"`
+	Pending   int `json:"pending"`
+	Approved  int `json:"approved"`
+	Rejected  int `json:"rejected"`
+	Expired   int `json:"expired"`
+	Cancelled int `json:"cancelled"`
 }
 
 // ApprovalItem represents one approval record with optional post-approval channel states.
@@ -368,6 +369,8 @@ func (s *Service) ListFiltered(ctx context.Context, f ApprovalListFilter) (Appro
 					res.Counts.Rejected += cnt
 				case "expired", "expired_preserved":
 					res.Counts.Expired += cnt
+				case "cancelled":
+					res.Counts.Cancelled += cnt
 				}
 			}
 		}
@@ -715,6 +718,8 @@ func (s *Service) runAIRevision(ctx context.Context, id, reason, actorID, actorN
 	_ = s.pool.QueryRow(ctx, `SELECT id, name, base_url, concurrency_limit FROM gpu_hosts WHERE id = $1`, strings.TrimSpace(gpuID)).Scan(&gpu.ID, &gpu.Name, &gpu.BaseURL, &gpu.ConcurrencyLimit)
 
 	st3 := s.resolveRevisionStage3Config(ctx, gpu.ID, snapRaw)
+	// Prompt approval_ai_revision meminta Markdown utuh 8 bagian, bukan JSON terstruktur.
+	st3.JSONMode = false
 	revTpl := s.loadPromptTemplate(ctx, "approval_ai_revision",
 		"Anda adalah Editor Senior SOC. Revisi laporan SOC LAB berikut sesuai instruksi reviewer: \"{{reviewer_instruction}}\".\nPertahankan semua IP mentah (RAW IP) dan klasifikasi **{{locked_classification}}**.\n\nDraft Laporan:\n{{draft_markdown}}")
 
@@ -883,6 +888,87 @@ func (s *Service) DeleteCase(ctx context.Context, id, confirmPhrase, actorID, ac
 	}, nil
 }
 
+// CancelCase stops any active run and marks the approval & history as cancelled after 3FA,
+// WITHOUT deleting/closing DFIR-IRIS and WITHOUT running post-approval delivery or stats increments.
+func (s *Service) CancelCase(ctx context.Context, id, confirmPhrase, actorID, actorName, ip string) (map[string]any, error) {
+	if strings.TrimSpace(confirmPhrase) != "CANCEL CASE" {
+		return nil, &auth.APIError{Status: 400, Message: `Frasa konfirmasi harus persis "CANCEL CASE"`}
+	}
+	cur, err := s.Get(ctx, id)
+	if err != nil {
+		return nil, &auth.APIError{Status: 404, Message: "Approval tidak ditemukan"}
+	}
+	if strings.EqualFold(cur.Status, "cancelled") {
+		return map[string]any{
+			"ok":               true,
+			"alreadyCancelled": true,
+			"irisPreserved":    true,
+			"status":           "cancelled",
+		}, nil
+	}
+	if strings.EqualFold(cur.Status, "approved") {
+		return nil, &auth.APIError{Status: 409, Message: "Case sudah disetujui dan delivery sudah berjalan; gunakan Hapus Case jika ingin membersihkan"}
+	}
+
+	cancelledRun := false
+	if cur.JobID != "" {
+		if s.worker != nil {
+			cancelledRun = s.worker.CancelActiveRun(cur.JobID)
+		}
+		_, _ = s.pool.Exec(ctx, `UPDATE pipeline_runs SET status = 'cancelled', current_step = 'cancelled', finished_at = NOW(), updated_at = NOW() WHERE id = $1`, cur.JobID)
+	}
+
+	reasonText := "Dibatalkan via Cancel Case (3FA) — DFIR-IRIS dipertahankan tanpa delivery lanjutan"
+	if _, err := s.pool.Exec(ctx, `
+		UPDATE approvals
+		SET status = 'cancelled',
+			decided_by_user_id = $1,
+			decided_by = $2,
+			decided_at = NOW(),
+			decision = 'cancelled',
+			reason = $3,
+			updated_at = NOW()
+		WHERE id = $4`, nullIfEmptyStr(actorID), nonEmptyStr(actorName, "Analyst"), reasonText, id); err != nil {
+		return nil, err
+	}
+
+	_, _ = s.pool.Exec(ctx, `
+		UPDATE history_entries
+		SET status = 'cancelled', completed_at = COALESCE(completed_at, NOW()), updated_at = NOW()
+		WHERE id = $1 OR approval_id = $2`, cur.JobID, id)
+	_, _ = s.pool.Exec(ctx, `
+		UPDATE rejections
+		SET status = 'resolved', resolved_at = NOW()
+		WHERE approval_id = $1 AND status = 'open'`, id)
+
+	if s.audit != nil {
+		_ = s.audit.Record(ctx, audit.Entry{
+			ActorID: actorID, ActorName: actorName, Action: "approval.cancelled",
+			ResourceType: "approval", ResourceID: id,
+			Before:    map[string]any{"status": cur.Status, "caseName": cur.CaseName, "irisCaseId": cur.IRISCaseID, "jobId": cur.JobID, "tenant": cur.Tenant},
+			After:     map[string]any{"status": "cancelled", "cancelledRun": cancelledRun, "irisPreserved": true, "deliverySkipped": true},
+			IPAddress: ip,
+		})
+	}
+	if s.console != nil {
+		s.console.Log("warn", "approval", fmt.Sprintf("Case approval %s dibatalkan (Cancel Case 3FA, DFIR-IRIS #%s dipertahankan)", id, nonEmptyStr(cur.IRISCaseID, "-")), map[string]any{
+			"approvalId": id, "irisCaseId": cur.IRISCaseID, "actor": actorName, "cancelledRun": cancelledRun,
+		})
+	}
+	if s.sseHub != nil {
+		s.sseHub.Publish("approval.decided", map[string]any{"approvalId": id, "decision": "cancelled", "status": "cancelled", "irisCaseId": cur.IRISCaseID})
+		s.sseHub.Publish("queue.updated", map[string]any{"runId": cur.JobID, "status": "cancelled"})
+		s.sseHub.Publish("rejection.updated", map[string]any{"approvalId": id, "status": "resolved"})
+	}
+	return map[string]any{
+		"ok":              true,
+		"status":          "cancelled",
+		"cancelledRun":    cancelledRun,
+		"irisPreserved":   true,
+		"deliverySkipped": true,
+	}, nil
+}
+
 // Purge stops active runs, deletes open DFIR-IRIS cases, and clears matching approvals/rejections after 3FA.
 func (s *Service) Purge(ctx context.Context, workspace, status, confirmPhrase, actorID, actorName, ip string) (PurgeResult, error) {
 	var res PurgeResult
@@ -1002,6 +1088,15 @@ func applyRevisionStage(dst *ai.StageConfig, raw any) bool {
 	if v, ok := m["numCtx"].(float64); ok && v > 0 {
 		dst.NumCtx = int(v)
 	}
+	if v, ok := m["numPredict"].(float64); ok && v > 0 {
+		dst.NumPredict = int(v)
+	}
+	if v, ok := m["stripThinkTags"].(bool); ok {
+		dst.StripThinkTags = v
+	}
+	if v, ok := m["think"].(bool); ok {
+		dst.Think = &v
+	}
 	return applied
 }
 
@@ -1013,48 +1108,48 @@ func (s *Service) loadPromptTemplate(ctx context.Context, key, fallback string) 
 	return fallback
 }
 
-// RecomputeCaseName updates the standardized `[SEVERITY] [Classification] ...` prefix cleanly.
+// RecomputeCaseName updates the n8n-parity `[SEVERITY] <base>` prefix cleanly (without [Classification]).
 func RecomputeCaseName(currentCaseName, severity, classification string) string {
+	_ = classification
 	base := casePrefixRe.ReplaceAllString(strings.TrimSpace(currentCaseName), "")
 	if base == "" {
 		base = "Incident Case"
 	}
-	return fmt.Sprintf("[%s] [%s] %s", strings.ToUpper(normalizeSeverity(severity)), strings.TrimSpace(classification), base)
+	return fmt.Sprintf("[%s] %s", strings.ToUpper(normalizeSeverity(severity)), base)
 }
 
 func normalizeSeverity(sev string) string {
 	switch strings.ToLower(strings.TrimSpace(sev)) {
-	case "critical", "5":
+	case "critical", "6":
 		return "Critical"
-	case "high", "4":
+	case "high", "5":
 		return "High"
-	case "medium", "3":
+	case "medium", "1", "3":
 		return "Medium"
-	case "low", "2":
+	case "low", "4", "2":
 		return "Low"
+	case "informational", "info":
+		return "Informational"
 	default:
 		return "Medium"
 	}
 }
 
 func severityToID(sev string) int {
-	switch normalizeSeverity(sev) {
-	case "Critical":
-		return 5
-	case "High":
-		return 4
-	case "Medium":
-		return 3
-	default:
-		return 2
-	}
+	return pipeline.MapSeverityToIRISID(normalizeSeverity(sev))
 }
 
 func syncMarkdownClassification(md, cls string) string {
-	clsHeader := regexp.MustCompile(`(?im)(\|\s*Klasifikasi\s*\|\s*)\*\*[^*]+\*\*(\s*\|)`)
+	clsHeader4Col := regexp.MustCompile(`(?im)(\|\s*\*\*Klasifikasi\*\*\s*\|\s*)(?:True Positive|False Positive|Uncertain|\*\*[^*]+\*\*)(\s*\|)`)
+	clsHeaderLegacy := regexp.MustCompile(`(?im)(\|\s*Klasifikasi\s*\|\s*)\*\*[^*]+\*\*(\s*\|)`)
+	clsSec8 := regexp.MustCompile(`(?im)(\|\s*Klasifikasi Final\s*\|\s*)\*\*[^*]+\*\*(\s*\|)`)
 	clsFinal := regexp.MustCompile(`(?im)(Klasifikasi Final:\s*)\*\*[^*]+\*\*`)
-	out := clsHeader.ReplaceAllString(md, "${1}**"+cls+"**${2}")
+	iocNote := regexp.MustCompile(`(?im)(Klasifikasi:\s*)\*\*[^*]+\*\*`)
+	out := clsHeader4Col.ReplaceAllString(md, "${1}"+cls+"${2}")
+	out = clsHeaderLegacy.ReplaceAllString(out, "${1}**"+cls+"**${2}")
+	out = clsSec8.ReplaceAllString(out, "${1}**"+cls+"**${2}")
 	out = clsFinal.ReplaceAllString(out, "${1}**"+cls+"**")
+	out = iocNote.ReplaceAllString(out, "${1}**"+cls+"**")
 	return out
 }
 

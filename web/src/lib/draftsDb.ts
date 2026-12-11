@@ -3,6 +3,10 @@ export interface StageOverrideConfig {
   model: string;
   temperature: number;
   numCtx: number;
+  numPredict?: number;
+  jsonMode?: boolean;
+  stripThinkTags?: boolean;
+  think?: boolean;
 }
 
 export interface RepeatOptionsDraft {
