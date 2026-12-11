@@ -12,17 +12,31 @@ interface DialogLine {
   readHoldMs?: number;
 }
 
-interface PokeLine {
+interface PokeReaction {
   text: string;
   sprite: string;
+  silent?: boolean;
+  chainNext?: { text: string; sprite: string };
 }
 
 type ChoreoStep =
   | { kind: 'idle'; sprite: string; durationMs: number }
+  | { kind: 'emote'; sprite: string; durationMs: number }
   | { kind: 'talk'; dialogIndex: number }
-  | { kind: 'react'; sprite: string; text: string; holdMs: number };
+  | { kind: 'react'; sprite: string; text: string; holdMs?: number };
+
+interface SpriteMeta {
+  durationMs: number;
+  oneShot: boolean;
+  core?: boolean;
+  expand?: { atMs: number; shrinkAtMs: number; widthPx: number };
+}
+
+type WIBTimeSlot = 'morning' | 'day' | 'night';
 
 const STORAGE_KEY = 'diptera_mascot_character';
+const DEFER_PRELOAD_DELAY_MS = 1200;
+const POKE_COMBO_WINDOW_MS = 6000;
 
 const TERA_SPRITES: Record<string, string> = {
   idle_neutral: '/mascot/idle_neutral.webp',
@@ -35,25 +49,89 @@ const TERA_SPRITES: Record<string, string> = {
   talk_nag: '/mascot/talk_nag.webp',
 };
 
-const FEMME_VERSION = 'v=5';
-const UWAH_EXPAND_DELAY_MS = 2278 - 180;
-const UWAH_SHRINK_DELAY_MS = 3618 + 250;
+const FEMME_VERSION = 'v=6';
 const FEMME_SPRITES: Record<string, string> = {
+  // Core & expressive looping idles
   idle_blink: `/mascot/femme/idle_blink.webp?${FEMME_VERSION}`,
   idle_happy: `/mascot/femme/idle_happy.webp?${FEMME_VERSION}`,
   idle_smug: `/mascot/femme/idle_smug.webp?${FEMME_VERSION}`,
   idle_chill: `/mascot/femme/idle_chill.webp?${FEMME_VERSION}`,
   idle_stare: `/mascot/femme/idle_stare.webp?${FEMME_VERSION}`,
   idle_dance: `/mascot/femme/idle_dance.webp?${FEMME_VERSION}`,
+  idle_sideeye: `/mascot/femme/idle_sideeye.webp?${FEMME_VERSION}`,
+  idle_sleepy: `/mascot/femme/idle_sleepy.webp?${FEMME_VERSION}`,
+  idle_blush: `/mascot/femme/idle_blush.webp?${FEMME_VERSION}`,
+  idle_curious: `/mascot/femme/idle_curious.webp?${FEMME_VERSION}`,
+  idle_pout: `/mascot/femme/idle_pout.webp?${FEMME_VERSION}`,
+  idle_bounce: `/mascot/femme/idle_bounce.webp?${FEMME_VERSION}`,
+  act_shuffle: `/mascot/femme/act_shuffle.webp?${FEMME_VERSION}`,
+  // Anti-snap one-shot actions
   act_bow: `/mascot/femme/act_bow.webp?${FEMME_VERSION}`,
   act_cheers: `/mascot/femme/act_cheers.webp?${FEMME_VERSION}`,
+  act_cheers_hype: `/mascot/femme/act_cheers_hype.webp?${FEMME_VERSION}`,
   act_yes: `/mascot/femme/act_yes.webp?${FEMME_VERSION}`,
+  act_yes_wink: `/mascot/femme/act_yes_wink.webp?${FEMME_VERSION}`,
   act_win: `/mascot/femme/act_win.webp?${FEMME_VERSION}`,
   act_drink: `/mascot/femme/act_drink.webp?${FEMME_VERSION}`,
   act_drink_uwah: `/mascot/femme/act_drink_uwah.webp?${FEMME_VERSION}`,
+  act_drink_ko: `/mascot/femme/act_drink_ko.webp?${FEMME_VERSION}`,
   act_broken: `/mascot/femme/act_broken.webp?${FEMME_VERSION}`,
   act_suggest: `/mascot/femme/act_suggest.webp?${FEMME_VERSION}`,
+  act_suggest_smug: `/mascot/femme/act_suggest_smug.webp?${FEMME_VERSION}`,
+  act_gasp: `/mascot/femme/act_gasp.webp?${FEMME_VERSION}`,
+  act_relief: `/mascot/femme/act_relief.webp?${FEMME_VERSION}`,
+  // Interactive poke reactions & mini-gags
   poke_shock: `/mascot/femme/poke_shock.webp?${FEMME_VERSION}`,
+  poke_peek: `/mascot/femme/poke_peek.webp?${FEMME_VERSION}`,
+  poke_rock: `/mascot/femme/poke_rock.webp?${FEMME_VERSION}`,
+  poke_flip_shot: `/mascot/femme/poke_flip_shot.webp?${FEMME_VERSION}`,
+  poke_splat: `/mascot/femme/poke_splat.webp?${FEMME_VERSION}`,
+};
+
+const SPRITE_META: Record<string, SpriteMeta> = {
+  // Core looping sprites
+  idle_blink: { durationMs: 1980, oneShot: false, core: true },
+  idle_happy: { durationMs: 1980, oneShot: false, core: true },
+  idle_smug: { durationMs: 1980, oneShot: false, core: true },
+  idle_chill: { durationMs: 1980, oneShot: false },
+  idle_stare: { durationMs: 1980, oneShot: false, core: true },
+  idle_dance: { durationMs: 497, oneShot: false, core: true },
+  idle_sideeye: { durationMs: 2010, oneShot: false },
+  idle_sleepy: { durationMs: 2010, oneShot: false },
+  idle_blush: { durationMs: 2010, oneShot: false },
+  idle_curious: { durationMs: 2010, oneShot: false },
+  idle_pout: { durationMs: 2010, oneShot: false },
+  idle_bounce: { durationMs: 1005, oneShot: false },
+  act_shuffle: { durationMs: 1742, oneShot: false },
+  act_suggest: { durationMs: 3545, oneShot: false },
+  poke_shock: { durationMs: 1980, oneShot: false },
+  // One-shot animated sprites (always replayed from frame 0 via blob: URL)
+  act_bow: { durationMs: 2200, oneShot: true, core: true },
+  act_cheers: { durationMs: 1850, oneShot: true, core: true },
+  act_cheers_hype: { durationMs: 2306, oneShot: true, core: true },
+  act_yes: { durationMs: 1800, oneShot: true },
+  act_yes_wink: { durationMs: 1876, oneShot: true },
+  act_win: { durationMs: 2100, oneShot: true },
+  act_drink: { durationMs: 3750, oneShot: true },
+  act_broken: { durationMs: 2200, oneShot: true },
+  act_suggest_smug: { durationMs: 2272, oneShot: true },
+  act_gasp: { durationMs: 2088, oneShot: true },
+  act_relief: { durationMs: 2238, oneShot: true },
+  act_drink_uwah: {
+    durationMs: 3618,
+    oneShot: true,
+    core: true,
+    expand: { atMs: 2098, shrinkAtMs: 3868, widthPx: 288 },
+  },
+  act_drink_ko: {
+    durationMs: 4084,
+    oneShot: true,
+    expand: { atMs: 88, shrinkAtMs: 4334, widthPx: 274 },
+  },
+  poke_peek: { durationMs: 2546, oneShot: true },
+  poke_rock: { durationMs: 2546, oneShot: true },
+  poke_flip_shot: { durationMs: 2277, oneShot: true },
+  poke_splat: { durationMs: 2538, oneShot: true },
 };
 
 const CHOREOGRAPHY: Record<CharacterId, Record<CompanionMode, ChoreoStep[]>> = {
@@ -104,53 +182,88 @@ const CHOREOGRAPHY: Record<CharacterId, Record<CompanionMode, ChoreoStep[]>> = {
   femme: {
     lit_low: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'react', sprite: 'act_cheers', text: 'Cheers~ Ayo isi energi sebentar sebelum pantau lagi!', holdMs: 1200 },
-      { kind: 'react', sprite: 'act_drink_uwah', text: 'Gulp... Uwah~!! Segar! Oke, lanjut pantau dengan tenang~', holdMs: 2700 },
-      { kind: 'idle', sprite: 'idle_happy', durationMs: 6000 },
-      { kind: 'idle', sprite: 'idle_dance', durationMs: 5500 },
+      { kind: 'idle', sprite: 'idle_happy', durationMs: 4200 },
+      { kind: 'react', sprite: 'act_cheers', text: 'Cheers sebentar~ Biar shift hari ini terasa ringan!' },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Gulp... Uwah~!! Segar! Yuk lanjut pantau lagi.' },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 4200 },
+      { kind: 'emote', sprite: 'idle_dance', durationMs: 3800 },
+      { kind: 'idle', sprite: 'idle_smug', durationMs: 3600 },
       { kind: 'talk', dialogIndex: 1 },
-      { kind: 'idle', sprite: 'idle_smug', durationMs: 6500 },
       { kind: 'talk', dialogIndex: 2 },
-      { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
+      { kind: 'emote', sprite: 'poke_flip_shot', durationMs: 2600 },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 4400 },
+      { kind: 'talk', dialogIndex: 3 },
+      { kind: 'talk', dialogIndex: 4 },
+      { kind: 'idle', sprite: 'idle_chill', durationMs: 4500 },
+      { kind: 'talk', dialogIndex: 5 },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 4800 },
     ],
     lit_high: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'react', sprite: 'act_cheers', text: 'Bersulang dulu! Rekor kita makin menyala nih~', holdMs: 1200 },
-      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Mantap sekali! Semangat jaga SOC!', holdMs: 2700 },
-      { kind: 'idle', sprite: 'idle_dance', durationMs: 5500 },
-      { kind: 'idle', sprite: 'idle_smug', durationMs: 6500 },
+      { kind: 'emote', sprite: 'idle_bounce', durationMs: 3200 },
+      { kind: 'idle', sprite: 'idle_happy', durationMs: 3800 },
+      { kind: 'react', sprite: 'act_cheers_hype', text: 'Rekor terus menanjak! Angkat gelas dulu untuk tim SOC~' },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Mantap sekali! Pertahankan ritmenya!' },
+      { kind: 'idle', sprite: 'idle_smug', durationMs: 4200 },
       { kind: 'talk', dialogIndex: 1 },
-      { kind: 'idle', sprite: 'idle_happy', durationMs: 6500 },
+      { kind: 'emote', sprite: 'idle_dance', durationMs: 4200 },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 3800 },
       { kind: 'talk', dialogIndex: 2 },
-      { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
+      { kind: 'talk', dialogIndex: 3 },
+      { kind: 'emote', sprite: 'poke_rock', durationMs: 2700 },
+      { kind: 'idle', sprite: 'idle_happy', durationMs: 4200 },
+      { kind: 'talk', dialogIndex: 4 },
+      { kind: 'talk', dialogIndex: 5 },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 4800 },
     ],
     pending: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'idle', sprite: 'idle_stare', durationMs: 6500 },
+      { kind: 'idle', sprite: 'idle_curious', durationMs: 4500 },
       { kind: 'talk', dialogIndex: 1 },
-      { kind: 'idle', sprite: 'idle_dance', durationMs: 5000 },
-      { kind: 'react', sprite: 'act_cheers', text: 'Belum submit hari ini? Tenang, bersulang sebentar bareng aku~', holdMs: 1200 },
-      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Nah, sekarang ayo kejar case pertamamu!', holdMs: 2700 },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 4200 },
       { kind: 'talk', dialogIndex: 2 },
-      { kind: 'idle', sprite: 'idle_blink', durationMs: 6500 },
+      { kind: 'emote', sprite: 'poke_peek', durationMs: 2800 },
+      { kind: 'idle', sprite: 'idle_stare', durationMs: 4200 },
+      { kind: 'react', sprite: 'act_cheers', text: 'Belum submit hari ini? Isi energi bareng aku dulu~' },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Nah, ayo kejar case pertamamu!' },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 4000 },
+      { kind: 'talk', dialogIndex: 3 },
+      { kind: 'emote', sprite: 'idle_dance', durationMs: 3600 },
+      { kind: 'idle', sprite: 'idle_sideeye', durationMs: 4000 },
+      { kind: 'talk', dialogIndex: 4 },
+      { kind: 'talk', dialogIndex: 5 },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 4800 },
     ],
     broken: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'idle', sprite: 'idle_stare', durationMs: 6500 },
+      { kind: 'idle', sprite: 'idle_stare', durationMs: 4600 },
       { kind: 'talk', dialogIndex: 1 },
-      { kind: 'idle', sprite: 'idle_chill', durationMs: 6000 },
+      { kind: 'idle', sprite: 'idle_chill', durationMs: 4200 },
       { kind: 'talk', dialogIndex: 2 },
-      { kind: 'idle', sprite: 'idle_dance', durationMs: 5000 },
+      { kind: 'emote', sprite: 'idle_bounce', durationMs: 3000 },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 4200 },
+      { kind: 'talk', dialogIndex: 3 },
+      { kind: 'idle', sprite: 'idle_pout', durationMs: 4200 },
+      { kind: 'talk', dialogIndex: 4 },
+      { kind: 'talk', dialogIndex: 5 },
+      { kind: 'idle', sprite: 'idle_chill', durationMs: 4600 },
     ],
     weekend: [
       { kind: 'talk', dialogIndex: 0 },
-      { kind: 'idle', sprite: 'idle_chill', durationMs: 6500 },
+      { kind: 'idle', sprite: 'idle_chill', durationMs: 4800 },
       { kind: 'talk', dialogIndex: 1 },
-      { kind: 'idle', sprite: 'idle_dance', durationMs: 5500 },
+      { kind: 'emote', sprite: 'idle_dance', durationMs: 4000 },
+      { kind: 'idle', sprite: 'idle_happy', durationMs: 4200 },
       { kind: 'talk', dialogIndex: 2 },
-      { kind: 'react', sprite: 'act_cheers', text: 'Akhir pekan paling pas untuk bersulang santai~', holdMs: 1200 },
-      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Akhir pekan paling enak buat santai~', holdMs: 2700 },
-      { kind: 'idle', sprite: 'idle_smug', durationMs: 6500 },
+      { kind: 'react', sprite: 'act_cheers', text: 'Akhir pekan paling pas buat bersulang santai~' },
+      { kind: 'react', sprite: 'act_drink_uwah', text: 'Glug... Uwah~!! Waktunya rehat sejenak~' },
+      { kind: 'idle', sprite: 'idle_smug', durationMs: 4500 },
+      { kind: 'talk', dialogIndex: 3 },
+      { kind: 'emote', sprite: 'poke_flip_shot', durationMs: 2600 },
+      { kind: 'idle', sprite: 'idle_chill', durationMs: 4800 },
+      { kind: 'talk', dialogIndex: 4 },
+      { kind: 'talk', dialogIndex: 5 },
+      { kind: 'idle', sprite: 'idle_blink', durationMs: 5000 },
     ],
   },
 };
@@ -185,106 +298,225 @@ function deriveMode(streak: StatsUserRow['streak']): CompanionMode {
   return 'broken';
 }
 
+function getWIBTimeSlot(): WIBTimeSlot {
+  const hourWIB = (new Date().getUTCHours() + 7) % 24;
+  if (hourWIB >= 6 && hourWIB < 11) return 'morning';
+  if (hourWIB >= 11 && hourWIB < 18) return 'day';
+  return 'night';
+}
+
+function computeTalkTiming(spriteKey: string, text: string, explicitHoldMs?: number): { charIntervalMs: number; readHoldMs: number } {
+  const charIntervalMs = 24;
+  const typingMs = text.length * charIntervalMs;
+  const baseReadMs = Math.min(2400, Math.max(1250, 850 + text.length * 20));
+  const readHoldMs = explicitHoldMs ?? baseReadMs;
+  const meta = SPRITE_META[spriteKey];
+  if (meta?.oneShot) {
+    const totalTargetMs = Math.max(typingMs + readHoldMs, meta.durationMs + 280);
+    return { charIntervalMs, readHoldMs: Math.max(950, totalTargetMs - typingMs) };
+  }
+  return { charIntervalMs, readHoldMs };
+}
+
 function buildDialogLines(
   character: CharacterId,
   mode: CompanionMode,
   firstName: string,
   curDays: number,
   bestDays: number,
+  timeSlot: WIBTimeSlot,
 ): DialogLine[] {
   const name = firstName || 'Analis';
   if (character === 'femme') {
+    const timeLine = (morning: DialogLine, day: DialogLine, night: DialogLine): DialogLine =>
+      timeSlot === 'morning' ? morning : timeSlot === 'day' ? day : night;
+
     switch (mode) {
       case 'lit_high':
         return [
           {
-            text: `Hmph, ${curDays} hari tanpa putus? Cheers untuk konsistensi kelas atasmu, ${name}!`,
+            text: `Cheers untuk rekor ${curDays} hari tanpa putus, ${name}!`,
             sprite: 'act_cheers',
-            readHoldMs: 2400,
           },
           {
-            text: `Rekor ${bestDays} hari makin kokoh di tanganmu. Malam ini aku ikut angkat gelas!`,
+            text: `Rekor ${bestDays} hari makin kokoh! Malam ini aku ikut selebrasi!`,
             sprite: 'act_win',
-            readHoldMs: 2400,
           },
           {
-            text: `Ritme kerja yang elegan, ${name}. Pertahankan sampai akhir shift ya~`,
-            sprite: 'act_drink',
-            readHoldMs: 2400,
+            text: `Antrean beres, semua rapi tersusun. Kerja bagus, ${name}!`,
+            sprite: 'act_shuffle',
           },
+          {
+            text: `Yakin tadi alert-nya cuma False Positive? Mata jeli kita tetap waspada lho~`,
+            sprite: 'idle_sideeye',
+          },
+          {
+            text: `Dipuji atasan? Jangan merah dong, memang layak dirayakan kok~`,
+            sprite: 'idle_blush',
+          },
+          timeLine(
+            {
+              text: `Pagi yang cerah buat tambah streak, ${name}! Ritme sudah on fire~`,
+              sprite: 'act_yes_wink',
+            },
+            {
+              text: `Shift siang aman terkendali. Pelan tapi pasti sampai selesai~`,
+              sprite: 'act_drink',
+            },
+            {
+              text: `Jaga malam gini memang paling enak ditemani segelas biar nggak ngantuk...`,
+              sprite: 'idle_sleepy',
+            },
+          ),
         ];
       case 'lit_low':
         return [
           {
-            text: `Satu lagi beres dengan rapi. Cheers — hari ke-${curDays} sudah aman di genggamanmu, ${name}!`,
+            text: `Satu lagi beres! Hari ke-${curDays} aman di tanganmu, ${name}.`,
             sprite: 'act_cheers',
-            readHoldMs: 2300,
           },
           {
-            text: `Nice work! Tinggal selangkah demi selangkah untuk menyusul rekor ${bestDays} harimu.`,
-            sprite: 'act_yes',
-            readHoldMs: 2300,
+            text: `Bang! Sedikit lagi menyusul rekor ${bestDays} harimu, lanjutkan!`,
+            sprite: 'act_yes_wink',
           },
           {
-            text: `Jangan terburu-buru, ${name}. Yang penting setiap laporan keluar bersih dan akurat.`,
+            text: `Sambil kuacak ulang prioritas alert, pastikan tidak ada yang terlewat.`,
+            sprite: 'act_shuffle',
+          },
+          {
+            text: `Oh, hampir saja ketinggalan cek IP attacker-nya! Untung teliti.`,
+            sprite: 'act_gasp',
+          },
+          {
+            text: `Pelan tapi bersih dan akurat—itu gaya analis andalan kita~`,
             sprite: 'act_suggest',
-            readHoldMs: 2400,
           },
+          timeLine(
+            {
+              text: `Energi pagi masih penuh nih! Yuk bereskan satu per satu.`,
+              sprite: 'idle_bounce',
+            },
+            {
+              text: `Tengah hari begini paling pas jaga fokus biar laporan keluar mulus.`,
+              sprite: 'act_yes',
+            },
+            {
+              text: `Hooam... shift malam memang sunyi, untung log-nya masih bersahabat.`,
+              sprite: 'idle_sleepy',
+            },
+          ),
         ];
       case 'pending':
         return [
           {
-            text: `Ara~ belum ada satu pun case masuk hari ini, ${name}? Sayang lho kalau streak ${curDays} hari menguap.`,
+            text: `Ara~ belum ada case masuk hari ini, ${name}? Sayang lho streak ${curDays} harimu.`,
+            sprite: 'act_suggest_smug',
+          },
+          {
+            text: `Antrean sensor terus berdetak... kita intip dulu ada alert apa saja ya.`,
+            sprite: 'idle_curious',
+          },
+          {
+            text: `Kubilang sih satu laporan sebelum ganti hari WIB itu gampang buatmu~`,
             sprite: 'act_suggest',
-            readHoldMs: 2500,
           },
           {
-            text: `Antrean sensor terus berdetak. Kirim minimal 1 laporan sebelum pergantian hari WIB ya.`,
-            sprite: 'idle_stare',
-            readHoldMs: 2400,
+            text: `Hm? Benaran belum pilih satu alert pun dari antrean?`,
+            sprite: 'idle_sideeye',
           },
           {
-            text: `Aku tunggu kabar baik pertamamu malam ini — ayo selesaikan satu kasus dulu~`,
-            sprite: 'act_yes',
-            readHoldMs: 2300,
+            text: `Ayo ambil satu kasus paling ringan dulu, sisanya biar mengalir!`,
+            sprite: 'act_yes_wink',
           },
+          timeLine(
+            {
+              text: `Mumpung masih pagi, amankan streak ke-${curDays} lebih awal yuk!`,
+              sprite: 'idle_bounce',
+            },
+            {
+              text: `Jangan nunggu sore mepet, nanti antrean keburu menumpuk lho.`,
+              sprite: 'act_shuffle',
+            },
+            {
+              text: `Sudah malam nih, ${name}... kirim satu case sebelum jam 00:00 WIB ya.`,
+              sprite: 'idle_sleepy',
+            },
+          ),
         ];
       case 'weekend':
         return [
           {
-            text: `Selamat beristirahat di akhir pekan, ${name}. Streak ${curDays} harimu aman dijaga sampai Senin.`,
+            text: `Selamat akhir pekan, ${name}. Streak ${curDays} harimu aman sampai Senin!`,
             sprite: 'act_bow',
-            readHoldMs: 2400,
           },
           {
-            text: `Tutup dulu radar dashboard-nya sejenak, hari ini waktunya bersantai.`,
-            sprite: 'act_drink',
-            readHoldMs: 2500,
+            text: `Tutup dulu radar dashboard sejenak—hari ini waktunya menarik napas lega.`,
+            sprite: 'act_relief',
           },
           {
-            text: `Cheers untuk minggu kerja yang solid~ Kita lanjut tancap gas hari Senin nanti.`,
+            text: `Cheers untuk minggu kerja yang solid~ Kita lanjut tancap gas Senin.`,
             sprite: 'act_cheers',
-            readHoldMs: 2400,
           },
+          {
+            text: `Sesekali aku santai minum tanpa buru-buru mengejar deadline case~`,
+            sprite: 'act_drink',
+          },
+          {
+            text: `Lho, masih buka Diptera pas weekend? Jangan-jangan kamu kangen aku ya?`,
+            sprite: 'idle_blush',
+          },
+          timeLine(
+            {
+              text: `Pagi akhir pekan paling enak buat rebahan tanpa bunyi alert~`,
+              sprite: 'idle_chill',
+            },
+            {
+              text: `Nikmati hari liburmu, biar sensor jalan di background saja.`,
+              sprite: 'act_relief',
+            },
+            {
+              text: `Malam minggu tenang... bahkan aku hampir ketiduran saking damainya.`,
+              sprite: 'idle_sleepy',
+            },
+          ),
         ];
       case 'broken':
       default:
         return [
           {
-            text: `Yah... apinya padam nih, ${name}. Agak hambar rasanya melihat counter kembali ke nol.`,
+            text: `Yah... streak-nya padam nih, ${name}. Agak hambar melihat angka kembali nol.`,
             sprite: 'act_broken',
-            readHoldMs: 2400,
           },
           {
-            text: `Dulu kamu pernah menembus ${bestDays} hari berturut-turut. Ayo kita nyalakan lagi dari hari ke-1.`,
-            sprite: 'act_suggest',
-            readHoldMs: 2400,
+            text: `Hmph... ayo jangan biarkan kosong terlalu lama, aku agak bete lihatnya.`,
+            sprite: 'idle_pout',
           },
           {
-            text: `Satu report saja sekarang sudah cukup untuk membuka ronde baru hari ini!`,
+            text: `Kamu pernah tembus ${bestDays} hari lho. Satu report cukup untuk mulai ronde baru!`,
+            sprite: 'act_suggest_smug',
+          },
+          {
+            text: `Halah, kebanyakan begadang minum ya semalam sampai lupa submit~?`,
+            sprite: 'act_drink_ko',
+          },
+          {
+            text: `Yuk ambil satu alert di antrean dan nyalakan lagi api hari ke-1!`,
             sprite: 'act_yes',
-            readHoldMs: 2300,
           },
+          timeLine(
+            {
+              text: `Hari baru, peluang baru! Ayo nyalakan ulang dari pagi ini.`,
+              sprite: 'idle_curious',
+            },
+            {
+              text: `Masih sempat kejar satu laporan hari ini, biar malam nanti lega~`,
+              sprite: 'act_relief',
+            },
+            {
+              text: `Sebelum shift malam selesai, yuk tutup hari dengan 1 case pertama!`,
+              sprite: 'idle_sleepy',
+            },
+          ),
         ];
     }
   }
@@ -295,17 +527,21 @@ function buildDialogLines(
         {
           text: `Hehe, ${curDays} hari tanpa putus, ${name}! Rekor terbaik ${bestDays} hari makin kokoh.`,
           sprite: 'talk_happy',
-          readHoldMs: 2200,
         },
         {
           text: `Telemetry bersih dan streak ${curDays} hari menyala terang. SOC aman di tangan kamu!`,
           sprite: 'lit_smug',
-          readHoldMs: 2200,
         },
         {
           text: `Konsistensi kelas A+, ${name}. Pertahankan ritme bagusnya sampai akhir shift ya.`,
           sprite: 'lit_happy',
-          readHoldMs: 2200,
+        },
+        {
+          text:
+            timeSlot === 'night'
+              ? `Shift malam dengan streak ${curDays} hari! Tera-Chan tetap siaga menemanimu.`
+              : `Semua sensor Wazuh dan IRIS dalam pantauan optimal hari ini!`,
+          sprite: 'talk_happy',
         },
       ];
     case 'lit_low':
@@ -313,17 +549,18 @@ function buildDialogLines(
         {
           text: `Mantap ${name}! Streak ${curDays} hari berturut-turut menyala. Lanjut jaga ritme hari ini ya!`,
           sprite: 'talk_happy',
-          readHoldMs: 2200,
         },
         {
           text: `Report hari ini sudah aman masuk antrean. Tera-Chan bangga sama konsistensi kamu!`,
           sprite: 'lit_happy',
-          readHoldMs: 2200,
         },
         {
           text: `Hari ke-${curDays} aman! Sedikit lagi bisa pecahin rekor ${bestDays} hari nih.`,
           sprite: 'lit_smug',
-          readHoldMs: 2200,
+        },
+        {
+          text: `Langkah kecil setiap hari bikin statistik tim makin solid, semangat terus!`,
+          sprite: 'lit_happy',
         },
       ];
     case 'pending':
@@ -331,17 +568,21 @@ function buildDialogLines(
         {
           text: `Eh ${name}, hari ini belum ada submit case lho! Yuk kirim minimal 1 alert sebelum ganti hari WIB.`,
           sprite: 'talk_nag',
-          readHoldMs: 2300,
         },
         {
           text: `Sayang banget kalau streak ${curDays} hari putus malam ini... ayo gas 1 case dulu!`,
           sprite: 'pending_work',
-          readHoldMs: 2300,
         },
         {
           text: `Sensor Wazuh terus jalan nih, tinggal submit 1 report biar streak hari ini langsung menyala.`,
           sprite: 'talk_nag',
-          readHoldMs: 2300,
+        },
+        {
+          text:
+            timeSlot === 'night'
+              ? `Waktunya mepet pergantian hari WIB nih! Satu submit lagi sebelum tidur ya.`
+              : `Ada antrean yang siap dianalisis tuh, Tera-Chan bantu pantau dari sini!`,
+          sprite: 'pending_work',
         },
       ];
     case 'weekend':
@@ -349,12 +590,14 @@ function buildDialogLines(
         {
           text: `Akhir pekan WIB, ${name}! Streak ${curDays} hari tetap aman tanpa submit. Istirahat dulu ya!`,
           sprite: 'talk_happy',
-          readHoldMs: 2300,
         },
         {
           text: `Weekend mode aktif! Tidak perlu kejar streak sampai Senin nanti.`,
           sprite: 'lit_smug',
-          readHoldMs: 2200,
+        },
+        {
+          text: `Semoga akhir pekannya santai, nanti hari Senin kita kejar rekor ${bestDays} hari lagi!`,
+          sprite: 'lit_happy',
         },
       ];
     case 'broken':
@@ -363,23 +606,20 @@ function buildDialogLines(
         {
           text: `Hmph... streak-nya lagi padam nih, ${name}. Ayo mulai nyalakan lagi dari hari ke-1 sekarang!`,
           sprite: 'talk_nag',
-          readHoldMs: 2300,
         },
         {
           text: `Jangan lama-lama kosong ya, Tera-Chan nungguin case pertama kamu hari ini.`,
           sprite: 'broken_pout',
-          readHoldMs: 2300,
         },
         {
           text: `Pernah tembus ${bestDays} hari lho! Pasti bisa balikin lagi ritmenya hari ini.`,
           sprite: 'talk_nag',
-          readHoldMs: 2300,
         },
       ];
   }
 }
 
-const POKE_LINES: Record<CharacterId, PokeLine[]> = {
+const POKE_POOL: Record<CharacterId, PokeReaction[]> = {
   tera: [
     {
       text: 'Eh?! Jangan dicolek terus dong, nanti fokus monitor Wazuh-nya buyar nih!',
@@ -393,6 +633,10 @@ const POKE_LINES: Record<CharacterId, PokeLine[]> = {
       text: 'Siap komandan! Klik aja kapan pun butuh semangat shift.',
       sprite: 'lit_smug',
     },
+    {
+      text: 'Lagi ngebut beresin antrean? Tera-Chan bantu awasi metriknya ya!',
+      sprite: 'talk_happy',
+    },
   ],
   femme: [
     {
@@ -400,16 +644,54 @@ const POKE_LINES: Record<CharacterId, PokeLine[]> = {
       sprite: 'poke_shock',
     },
     {
-      text: 'Butuh teman ngobrol di tengah shift? Tenang, aku masih di sini menemanimu.',
-      sprite: 'act_cheers',
+      text: 'Butuh penyegar di tengah shift? Ayo bersulang dulu~',
+      sprite: 'act_cheers_hype',
+      chainNext: {
+        text: 'Glug... Uwah~!! Segar sekali! Oke, balik pantau SOC lagi~',
+        sprite: 'act_drink_uwah',
+      },
     },
     {
-      text: 'Bang! Kena deh. Ayo balik fokus pantau alert biar tidak kecolongan.',
-      sprite: 'act_yes',
+      text: 'Bang! Kena deh. Jangan lengah, pantau alert yang mencurigakan ya.',
+      sprite: 'act_yes_wink',
     },
     {
-      text: 'Hehe, mood lagi bagus nih~ Yuk beresin antrean alert hari ini bareng!',
-      sprite: 'idle_dance',
+      text: 'Whoa?! Mengagetkan saja! Kubayangkan tadi ada alert kritikal masuk.',
+      sprite: 'act_gasp',
+    },
+    {
+      text: 'Psst... lagi sibuk ya? Tenang, aku cuma ngintip dari bawah kok.',
+      sprite: 'poke_peek',
+    },
+    {
+      text: '',
+      sprite: 'poke_flip_shot',
+      silent: true,
+    },
+    {
+      text: '',
+      sprite: 'poke_rock',
+      silent: true,
+    },
+    {
+      text: 'E-eh, kenapa lihat-lihat sambil senyum begitu? Fokus ke dashboard sana...',
+      sprite: 'idle_blush',
+    },
+    {
+      text: 'Hm? Ada IP aneh yang bikin curiga lagi di log Wazuh?',
+      sprite: 'idle_sideeye',
+    },
+    {
+      text: 'Sebentar... kuatur dulu antrean laporannya biar kelihatan lebih rapi~',
+      sprite: 'act_shuffle',
+    },
+    {
+      text: 'Mood lagi bagus nih! Yuk beresin antrean alert hari ini bareng~',
+      sprite: 'idle_bounce',
+    },
+    {
+      text: 'Gulp... eh, agak kebanyakan tadi... pusing dikit tapi aku baik-baik saja~',
+      sprite: 'act_drink_ko',
     },
   ],
 };
@@ -441,10 +723,11 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
   const [prevSrc, setPrevSrc] = useState<string | null>(null);
   const [fadeIn, setFadeIn] = useState(true);
   const [playNonce, setPlayNonce] = useState(0);
-  const [expandedFrame, setExpandedFrame] = useState(false);
+  const [expandedWidth, setExpandedWidth] = useState<number | null>(null);
 
   const [displayedText, setDisplayedText] = useState('');
   const [isTyping, setIsTyping] = useState(false);
+  const [isSilent, setIsSilent] = useState(false);
 
   const curSrcRef = useRef(activeSrc);
   const blobCacheRef = useRef<Record<string, Blob>>({});
@@ -457,18 +740,24 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
   const expandTimerRef = useRef<number | null>(null);
   const shrinkTimerRef = useRef<number | null>(null);
   const justSwitchedRef = useRef(false);
+  const pokeBagRef = useRef<Record<CharacterId, number[]>>({ tera: [], femme: [] });
+  const pokeComboRef = useRef<{ count: number; lastAt: number }>({ count: 0, lastAt: 0 });
 
+  const wibSlot = getWIBTimeSlot();
   const lines = useMemo(
-    () => buildDialogLines(character, mode, firstName, streak?.currentStreak ?? 0, streak?.bestStreak ?? 0),
-    [character, mode, firstName, streak?.currentStreak, streak?.bestStreak],
+    () => buildDialogLines(character, mode, firstName, streak?.currentStreak ?? 0, streak?.bestStreak ?? 0, wibSlot),
+    [character, mode, firstName, streak?.currentStreak, streak?.bestStreak, wibSlot],
   );
 
-  // Preload active character's WebP assets; cache one-shot `act_*` assets as Blobs
-  // so every replay allocates a fresh blob: URL and always starts cleanly at frame 0.
+  // Staged preload: load core sprites immediately and defer secondary sprites
+  // so initial render stays fast; one-shot sprites use Blob URLs to always restart at frame 0.
   useEffect(() => {
     let cancelled = false;
-    Object.entries(spriteMap).forEach(([key, src]) => {
-      if (key.startsWith('act_')) {
+    const entries = Object.entries(spriteMap);
+
+    const preloadOne = (key: string, src: string) => {
+      const meta = SPRITE_META[key];
+      if (meta?.oneShot) {
         if (!blobCacheRef.current[src]) {
           fetch(src)
             .then((res) => (res.ok ? res.blob() : null))
@@ -478,18 +767,33 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
               }
             })
             .catch(() => {
-              // ignore preload network errors; direct src fallback remains available
+              // fallback gracefully to direct src
             });
         }
       } else {
         const img = new Image();
         img.src = src;
       }
-    });
+    };
+
+    const coreEntries = character === 'femme' ? entries.filter(([k]) => SPRITE_META[k]?.core) : entries;
+    const secondaryEntries = character === 'femme' ? entries.filter(([k]) => !SPRITE_META[k]?.core) : [];
+
+    coreEntries.forEach(([k, src]) => preloadOne(k, src));
+    const deferTimer =
+      secondaryEntries.length > 0
+        ? window.setTimeout(() => {
+            if (!cancelled) {
+              secondaryEntries.forEach(([k, src]) => preloadOne(k, src));
+            }
+          }, DEFER_PRELOAD_DELAY_MS)
+        : null;
+
     return () => {
       cancelled = true;
+      if (deferTimer !== null) window.clearTimeout(deferTimer);
     };
-  }, [spriteMap]);
+  }, [character, spriteMap]);
 
   const clearFrameTimers = useCallback(() => {
     if (expandTimerRef.current !== null) {
@@ -500,7 +804,7 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
       window.clearTimeout(shrinkTimerRef.current);
       shrinkTimerRef.current = null;
     }
-    setExpandedFrame(false);
+    setExpandedWidth(null);
   }, []);
 
   const showSprite = useCallback(
@@ -512,20 +816,33 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
       }
       clearFrameTimers();
 
+      const meta = SPRITE_META[nextKey];
       let nextRenderSrc = rawNextSrc;
       let nextObjUrl: string | null = null;
-      if (nextKey.startsWith('act_') && blobCacheRef.current[rawNextSrc]) {
-        nextObjUrl = URL.createObjectURL(blobCacheRef.current[rawNextSrc]);
-        nextRenderSrc = nextObjUrl;
+      if (meta?.oneShot) {
+        const cachedBlob = blobCacheRef.current[rawNextSrc];
+        if (cachedBlob) {
+          nextObjUrl = URL.createObjectURL(cachedBlob);
+          nextRenderSrc = nextObjUrl;
+        } else {
+          // Warm blob cache immediately on demand if secondary preload hasn't completed yet
+          fetch(rawNextSrc)
+            .then((res) => (res.ok ? res.blob() : null))
+            .then((blob) => {
+              if (blob) blobCacheRef.current[rawNextSrc] = blob;
+            })
+            .catch(() => {});
+        }
       }
 
-      if (nextKey === 'act_drink_uwah') {
+      if (meta?.expand) {
+        const { atMs, shrinkAtMs, widthPx } = meta.expand;
         expandTimerRef.current = window.setTimeout(() => {
-          setExpandedFrame(true);
-        }, UWAH_EXPAND_DELAY_MS);
+          setExpandedWidth(widthPx);
+        }, atMs);
         shrinkTimerRef.current = window.setTimeout(() => {
-          setExpandedFrame(false);
-        }, UWAH_SHRINK_DELAY_MS);
+          setExpandedWidth(null);
+        }, shrinkAtMs);
       }
 
       const previous = curSrcRef.current;
@@ -552,7 +869,7 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
             URL.revokeObjectURL(prevObjUrlRef.current);
             prevObjUrlRef.current = null;
           }
-        }, 240);
+        }, 340);
       } else {
         setPrevSrc(null);
         if (prevObjUrlRef.current) {
@@ -601,12 +918,14 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
   const runTalkStep = useCallback(
     (line: DialogLine, map: Record<string, string>, onDone: () => void) => {
       clearChoreoTimers();
+      setIsSilent(false);
       setDisplayedText('');
       setIsTyping(true);
       showSprite(line.sprite, map);
 
-      let pos = 0;
       const text = line.text;
+      const { charIntervalMs, readHoldMs } = computeTalkTiming(line.sprite, text, line.readHoldMs);
+      let pos = 0;
       typeTimerRef.current = window.setInterval(() => {
         pos += 1;
         setDisplayedText(text.slice(0, pos));
@@ -616,9 +935,24 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
             typeTimerRef.current = null;
           }
           setIsTyping(false);
-          settleTimerRef.current = window.setTimeout(onDone, line.readHoldMs ?? 2300);
+          settleTimerRef.current = window.setTimeout(onDone, readHoldMs);
         }
-      }, 24);
+      }, charIntervalMs);
+    },
+    [clearChoreoTimers, showSprite],
+  );
+
+  const runSilentStep = useCallback(
+    (spriteKey: string, durationMs: number, map: Record<string, string>, onDone: () => void) => {
+      clearChoreoTimers();
+      setDisplayedText('');
+      setIsTyping(false);
+      setIsSilent(true);
+      showSprite(spriteKey, map);
+      const effectiveMs = SPRITE_META[spriteKey]?.oneShot
+        ? Math.max(durationMs, (SPRITE_META[spriteKey]?.durationMs ?? durationMs) + 220)
+        : durationMs;
+      stepTimerRef.current = window.setTimeout(onDone, effectiveMs);
     },
     [clearChoreoTimers, showSprite],
   );
@@ -650,12 +984,19 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
         return;
       }
 
+      if (step.kind === 'emote') {
+        runSilentStep(step.sprite, step.durationMs, map, () => {
+          scheduleNextChoreo(charId, nextMode, modeLines, map, idx + 1);
+        });
+        return;
+      }
+
       showSprite(step.sprite, map);
       stepTimerRef.current = window.setTimeout(() => {
         scheduleNextChoreo(charId, nextMode, modeLines, map, idx + 1);
       }, step.durationMs);
     },
-    [runTalkStep, showSprite],
+    [runSilentStep, runTalkStep, showSprite],
   );
 
   // Enter calm dialogue-synced loop on mount, streak change, or character switch
@@ -668,12 +1009,10 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
           ? {
               text: `Selamat datang kembali, ${firstName}. Giliran Femme Soule menemani shift SOC-mu hari ini.`,
               sprite: 'act_bow',
-              readHoldMs: 2300,
             }
           : {
               text: `Tera-Chan siap bertugas lagi, ${firstName}! Semua sensor SOC tetap dalam pantauan.`,
               sprite: 'talk_happy',
-              readHoldMs: 2200,
             };
       runTalkStep(greeting, spriteMap, () => {
         scheduleNextChoreo(character, mode, lines, spriteMap, 1);
@@ -696,27 +1035,73 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
     clearChoreoTimers,
   ]);
 
+  const drawFromPokeBag = (charId: CharacterId, poolLen: number): number => {
+    let bag = pokeBagRef.current[charId];
+    if (!bag || bag.length === 0) {
+      bag = Array.from({ length: poolLen }, (_, i) => i);
+      for (let i = bag.length - 1; i > 0; i -= 1) {
+        const j = Math.floor(Math.random() * (i + 1));
+        [bag[i], bag[j]] = [bag[j], bag[i]];
+      }
+      pokeBagRef.current[charId] = bag;
+    }
+    return bag.pop() ?? 0;
+  };
+
   const handlePoke = () => {
     clearChoreoTimers();
-    const pool = POKE_LINES[character];
-    const picked = pool[Math.floor(Math.random() * pool.length)];
-    if (character === 'femme' && picked.sprite === 'act_cheers') {
-      runTalkStep({ text: picked.text, sprite: 'act_cheers', readHoldMs: 1200 }, spriteMap, () => {
+    const now = Date.now();
+    const prevCombo = pokeComboRef.current;
+    const count = now - prevCombo.lastAt <= POKE_COMBO_WINDOW_MS ? prevCombo.count + 1 : 1;
+    pokeComboRef.current = { count, lastAt: now };
+
+    if (character === 'femme') {
+      if (count === 4) {
         runTalkStep(
           {
-            text: 'Glug... Uwah~!! Segar sekali! Oke, balik pantau SOC lagi~',
-            sprite: 'act_drink_uwah',
-            readHoldMs: 2700,
+            text: 'Eh, jangan dicolek terus dong... antrean Wazuh-nya masih nungguin tuh!',
+            sprite: 'idle_pout',
           },
           spriteMap,
-          () => {
-            scheduleNextChoreo(character, mode, lines, spriteMap, 1);
-          },
+          () => scheduleNextChoreo(character, mode, lines, spriteMap, 1),
         );
+        return;
+      }
+      if (count >= 5) {
+        pokeComboRef.current = { count: 0, lastAt: now };
+        runTalkStep(
+          {
+            text: 'Splat... ampun, aku meleleh nih kebanyakan dicolek terus~',
+            sprite: 'poke_splat',
+          },
+          spriteMap,
+          () => scheduleNextChoreo(character, mode, lines, spriteMap, 1),
+        );
+        return;
+      }
+    }
+
+    const pool = POKE_POOL[character];
+    const picked = pool[drawFromPokeBag(character, pool.length)];
+
+    if (picked.silent) {
+      runSilentStep(picked.sprite, 2600, spriteMap, () => {
+        scheduleNextChoreo(character, mode, lines, spriteMap, 1);
       });
       return;
     }
-    runTalkStep({ text: picked.text, sprite: picked.sprite, readHoldMs: 2600 }, spriteMap, () => {
+
+    if (picked.chainNext) {
+      const followUp = picked.chainNext;
+      runTalkStep({ text: picked.text, sprite: picked.sprite }, spriteMap, () => {
+        runTalkStep({ text: followUp.text, sprite: followUp.sprite }, spriteMap, () => {
+          scheduleNextChoreo(character, mode, lines, spriteMap, 1);
+        });
+      });
+      return;
+    }
+
+    runTalkStep({ text: picked.text, sprite: picked.sprite }, spriteMap, () => {
       scheduleNextChoreo(character, mode, lines, spriteMap, 1);
     });
   };
@@ -724,6 +1109,7 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
   const handleSwitchCharacter = () => {
     const next: CharacterId = character === 'tera' ? 'femme' : 'tera';
     justSwitchedRef.current = true;
+    pokeComboRef.current = { count: 0, lastAt: 0 };
     clearChoreoTimers();
     try {
       window.localStorage.setItem(STORAGE_KEY, next);
@@ -787,9 +1173,8 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
           <div className="flex flex-col sm:flex-row items-stretch gap-3.5">
             {/* Companion Monitor Frame */}
             <div
-              className={`relative shrink-0 mx-auto sm:mx-0 h-[252px] rounded-xl bg-[var(--mascot-bezel)] overflow-hidden flex flex-col shadow-xs transition-[width] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)] ${
-                expandedFrame && character === 'femme' ? 'w-[288px] max-w-full' : 'w-[168px]'
-              }`}
+              style={expandedWidth && character === 'femme' ? { width: `${expandedWidth}px` } : undefined}
+              className="relative shrink-0 mx-auto sm:mx-0 w-[168px] max-w-full h-[252px] rounded-xl bg-[var(--mascot-bezel)] overflow-hidden flex flex-col shadow-xs transition-[width] duration-500 ease-[cubic-bezier(0.22,1,0.36,1)]"
             >
               <div className="relative z-20 px-2.5 py-1.5 bg-[var(--mascot-bezel-bar)] backdrop-blur-xs border-b border-[var(--line)] flex items-center justify-between gap-1 text-xs font-mono-tabular">
                 <span className="inline-flex items-center gap-1.5 font-bold tracking-wide text-[var(--text)] truncate">
@@ -828,7 +1213,7 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
                       alt=""
                       aria-hidden="true"
                       draggable={false}
-                      className={`transition-opacity duration-200 ease-out pointer-events-none select-none ${spriteFrameCls} ${
+                      className={`transition-opacity duration-300 ease-in-out pointer-events-none select-none ${spriteFrameCls} ${
                         fadeIn ? 'opacity-0' : 'opacity-100'
                       }`}
                     />
@@ -839,7 +1224,7 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
                   src={activeSrc}
                   alt={`${charLabel} SOC Companion`}
                   draggable={false}
-                  className={`relative z-20 transition-[opacity,transform] duration-200 ease-out select-none ${spriteFrameCls} ${
+                  className={`relative z-20 transition-[opacity,transform] duration-300 ease-in-out select-none ${spriteFrameCls} ${
                     fadeIn ? 'opacity-100' : 'opacity-0'
                   }`}
                 />
@@ -859,10 +1244,16 @@ export function TeraChanStreakCard({ streak, displayName }: TeraChanStreakCardPr
                   {charLabel}
                 </span>
                 <p className="text-sm sm:text-[15px] leading-relaxed text-[var(--text)] font-medium min-h-[46px] flex items-center justify-center">
-                  <span>
-                    {displayedText}
-                    {isTyping && <span className="typing-cursor" />}
-                  </span>
+                  {isSilent ? (
+                    <span className="text-xs font-mono-tabular tracking-[0.3em] text-[var(--muted)] opacity-50 select-none">
+                      •••
+                    </span>
+                  ) : (
+                    <span>
+                      {displayedText}
+                      {isTyping && <span className="typing-cursor" />}
+                    </span>
+                  )}
                 </p>
               </div>
 
