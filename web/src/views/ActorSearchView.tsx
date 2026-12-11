@@ -15,11 +15,20 @@ import { useEffect, useMemo, useRef, useState, type FormEvent, type KeyboardEven
 import { ActorDetailPanel } from '../components/actor/ActorDetailPanel';
 import { EmptyState, SectionCard, SeverityBadge, StatusPill } from '../components/ui/Primitives';
 import { backfillActors, searchActor, searchActorsBatch, type ActorBatchSearchItem } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 
 const MAX_BATCH = 50;
 
-type BatchFilter = 'all' | 'malicious' | 'seen' | 'clean';
+type BatchFilter = 'all' | 'malicious' | 'seen' | 'not_seen' | 'clean';
 type SortKey = 'score' | 'cases' | 'normalized' | 'lastSeen';
+
+const BATCH_FILTER_LABELS: Record<BatchFilter, string> = {
+  all: 'Semua',
+  malicious: 'Malicious',
+  seen: 'Ada di Diptera',
+  not_seen: 'Tidak ada di Diptera',
+  clean: 'Clean',
+};
 
 function isValidIPv4WithOptionalCIDR(tok: string): boolean {
   const [ipPart, maskPart] = tok.split('/');
@@ -217,6 +226,7 @@ export function ActorSearchView({
       const isMal = score > 0 && it.intel?.reputationSource !== 'cdn_edge';
       if (batchFilter === 'malicious') return isMal;
       if (batchFilter === 'seen') return it.totalMatches > 0;
+      if (batchFilter === 'not_seen') return it.totalMatches === 0;
       if (batchFilter === 'clean') return !isMal && it.totalMatches === 0;
       return true;
     });
@@ -259,25 +269,17 @@ export function ActorSearchView({
 
   const selectedSummaryItem = selectedIndex >= 0 ? filteredBatchItems[selectedIndex] : undefined;
 
-  const copySummaryMarkdown = async () => {
+  const copyFilteredIPs = async () => {
     if (filteredBatchItems.length === 0) return;
-    const lines = [
-      '| IP / CIDR | Abuse Score | Negara / ISP | Case Diptera | Hit | Tenant | Verdict | Last Seen |',
-      '| :--- | :---: | :--- | :---: | :---: | :--- | :--- | :--- |',
-      ...filteredBatchItems.map((it) => {
-        const sc = it.intel ? `${it.intel.score}%` : '-';
-        const geo = it.intel ? `${it.intel.country || '-'} (${it.intel.isp || it.intel.asn || '-'})` : '-';
-        const tens = it.tenantsSeen.length > 0 ? it.tenantsSeen.join(', ') : '-';
-        const verdict = [it.dominantSeverity, it.dominantClassification].filter(Boolean).join(' · ') || '-';
-        const seen = it.lastSeenAt ? new Date(it.lastSeenAt).toLocaleString('id-ID') : '-';
-        return `| ${it.normalized} | ${sc} | ${geo.replace(/\|/g, '/')} | ${it.uniqueCases} | ${it.totalMatches} | ${tens} | ${verdict} | ${seen} |`;
-      }),
-    ];
-    try {
-      await navigator.clipboard.writeText(lines.join('\n'));
-      onToast('success', `${filteredBatchItems.length} ringkasan aktor disalin dalam format Markdown`);
-    } catch {
-      onToast('error', 'Gagal menyalin ringkasan ke clipboard');
+    const ipList = filteredBatchItems.map((it) => it.normalized).join('\n');
+    const ok = await copyToClipboard(ipList);
+    if (ok) {
+      onToast(
+        'success',
+        `${filteredBatchItems.length} IP (${BATCH_FILTER_LABELS[batchFilter]}) berhasil disalin ke clipboard`,
+      );
+    } else {
+      onToast('error', 'Gagal menyalin daftar IP ke clipboard');
     }
   };
 
@@ -452,12 +454,13 @@ export function ActorSearchView({
             subtitle="Klik salah satu baris untuk membuka analitik lengkap, distribusi tenant, dan riwayat case aktor tersebut"
             action={
               <div className="flex flex-wrap items-center gap-2">
-                <div className="inline-flex p-0.5 rounded-lg bg-[var(--control)] border border-[var(--line)] text-xs">
+                <div className="inline-flex flex-wrap p-0.5 rounded-lg bg-[var(--control)] border border-[var(--line)] text-xs">
                   {(
                     [
                       { k: 'all', label: 'Semua' },
                       { k: 'malicious', label: 'Malicious' },
                       { k: 'seen', label: 'Ada di Diptera' },
+                      { k: 'not_seen', label: 'Tidak ada di Diptera' },
                       { k: 'clean', label: 'Clean' },
                     ] as const
                   ).map((f) => (
@@ -478,11 +481,12 @@ export function ActorSearchView({
                 <button
                   type="button"
                   disabled={filteredBatchItems.length === 0}
-                  onClick={() => void copySummaryMarkdown()}
+                  onClick={() => void copyFilteredIPs()}
+                  title={`Salin daftar IP yang sedang ditampilkan (${BATCH_FILTER_LABELS[batchFilter]})`}
                   className="h-[30px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text-2)] disabled:opacity-45"
                 >
                   <Copy className="w-3.5 h-3.5" />
-                  Salin Ringkasan
+                  Salin IP ({filteredBatchItems.length})
                 </button>
                 <button
                   type="button"

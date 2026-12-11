@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Copy, Download, FileText, RefreshCw } from 'lucide-react';
 import { useEffect, useState } from 'react';
+import { copyToClipboard } from '../../lib/clipboard';
 import { getRunDetail, reportDocxUrl, reportPdfUrl, retryDeliveryChannel, retryRunStep } from '../../lib/api';
 import { formatIrisID } from '../../lib/numbering';
 import { ReportPreviewModal } from '../ui/ReportPreviewModal';
@@ -109,12 +110,8 @@ export function RunInspectorDrawer({
   const isApprovalSelected = selectedNodeId === 'approval:gate';
 
   const copyPayload = async (label: string, text: string) => {
-    try {
-      await navigator.clipboard.writeText(text);
-      onToast('info', `${label} disalin ke clipboard`);
-    } catch {
-      onToast('error', 'Gagal menyalin ke clipboard');
-    }
+    const ok = await copyToClipboard(text);
+    onToast(ok ? 'info' : 'error', ok ? `${label} disalin ke clipboard` : 'Gagal menyalin ke clipboard');
   };
 
   const activeRunLive = Boolean(data && ['queued', 'running', 'delivering'].includes(data.run.status));

@@ -40,6 +40,7 @@ import {
   syncApprovalClassification,
   updateApprovalInline,
 } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
 import { buildIrisCaseUrl, formatIrisID } from '../lib/numbering';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
@@ -486,8 +487,9 @@ export function ApprovalView({
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard.writeText(mdText);
-                  onToast('success', 'Markdown laporan disalin');
+                  void copyToClipboard(mdText).then((ok) =>
+                    onToast(ok ? 'success' : 'error', ok ? 'Markdown laporan disalin' : 'Gagal menyalin Markdown'),
+                  );
                 }}
                 className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
               >

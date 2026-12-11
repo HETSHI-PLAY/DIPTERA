@@ -10,6 +10,7 @@ import {
   type WazuhHitsResponse,
   type WazuhTenantGroup,
 } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
 import { SectionCard } from '../components/ui/Primitives';
 
@@ -158,8 +159,9 @@ export function WazuhHitView({
             <button
               type="button"
               onClick={() => {
-                void navigator.clipboard.writeText(result.formattedFull || '');
-                onToast('success', 'Ringkasan Wazuh Hit disalin');
+                void copyToClipboard(result.formattedFull || '').then((ok) =>
+                  onToast(ok ? 'success' : 'error', ok ? 'Ringkasan Wazuh Hit disalin' : 'Gagal menyalin ringkasan'),
+                );
               }}
               className="h-[36px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium"
             >

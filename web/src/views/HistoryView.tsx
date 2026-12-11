@@ -11,6 +11,7 @@ import {
   reportPdfUrl,
   type HistoryEntry,
 } from '../lib/api';
+import { copyToClipboard } from '../lib/clipboard';
 import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
 import { buildIrisCaseUrl, formatIrisID } from '../lib/numbering';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
@@ -100,8 +101,8 @@ export function HistoryView({
     setCopyingLogId(entryId);
     try {
       const res = await getHistoryRawLog(entryId);
-      await navigator.clipboard.writeText(res.rawLog);
-      onToast('success', 'Raw log alert berhasil disalin ke clipboard');
+      const ok = await copyToClipboard(res.rawLog);
+      onToast(ok ? 'success' : 'error', ok ? 'Raw log alert berhasil disalin ke clipboard' : 'Gagal menyalin raw log');
     } catch (err) {
       onToast('error', err instanceof Error ? err.message : 'Raw log tidak tersedia untuk entri ini');
     } finally {
@@ -402,8 +403,9 @@ export function HistoryView({
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard.writeText(drawerMD);
-                    onToast('success', 'Markdown laporan disalin');
+                    void copyToClipboard(drawerMD).then((ok) =>
+                      onToast(ok ? 'success' : 'error', ok ? 'Markdown laporan disalin' : 'Gagal menyalin Markdown'),
+                    );
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium"
                 >

@@ -1,5 +1,6 @@
 import { Copy, ExternalLink, Eye, Shield } from 'lucide-react';
 import { useState } from 'react';
+import { copyToClipboard } from '../../lib/clipboard';
 import { getHistory, type ActorSearchResponse, type HistoryEntry } from '../../lib/api';
 import { renderSafeMarkdownHTML } from '../../lib/markdown';
 import { EmptyState, SectionCard, SeverityBadge, SlideDrawer, StatusPill } from '../ui/Primitives';
@@ -322,8 +323,9 @@ export function ActorDetailPanel({
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard.writeText(previewMD);
-                    onToast('success', 'Markdown disalin');
+                    void copyToClipboard(previewMD).then((ok) =>
+                      onToast(ok ? 'success' : 'error', ok ? 'Markdown disalin' : 'Gagal menyalin ke clipboard'),
+                    );
                   }}
                   className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] text-xs font-medium"
                 >
