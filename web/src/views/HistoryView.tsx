@@ -1,6 +1,19 @@
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { Clock, Copy, Download, ExternalLink, Eye, FileJson, FileText, RotateCcw, Search, Trash2 } from 'lucide-react';
-import { useEffect, useMemo, useState } from 'react';
+import {
+  ChevronDown,
+  Clock,
+  Copy,
+  Download,
+  ExternalLink,
+  Eye,
+  FileJson,
+  FileText,
+  MoreHorizontal,
+  RotateCcw,
+  Search,
+  Trash2,
+} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   deleteHistory,
   getHistoryRawLog,
@@ -12,7 +25,7 @@ import {
   type HistoryEntry,
 } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
-import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
+import { renderSafeMarkdownHTML, resolveCaseAttackerIPs } from '../lib/markdown';
 import { buildIrisCaseUrl, formatIrisID } from '../lib/numbering';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
 import { ReportPreviewModal } from '../components/ui/ReportPreviewModal';
@@ -44,6 +57,30 @@ export function HistoryView({
   const [drawerEntry, setDrawerEntry] = useState<HistoryEntry | null>(null);
   const [pdfOpen, setPdfOpen] = useState(false);
   const [copyingLogId, setCopyingLogId] = useState<string | null>(null);
+  const [drawerMoreOpen, setDrawerMoreOpen] = useState(false);
+  const drawerMoreRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    setDrawerMoreOpen(false);
+  }, [drawerEntry?.id]);
+
+  useEffect(() => {
+    if (!drawerMoreOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (drawerMoreRef.current && !drawerMoreRef.current.contains(e.target as Node)) {
+        setDrawerMoreOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setDrawerMoreOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [drawerMoreOpen]);
 
   useEffect(() => {
     setTenant('all');
@@ -114,7 +151,10 @@ export function HistoryView({
   const total = histQ.data?.total ?? items.length;
   const drawerMD = drawerEntry?.data?.reportMarkdown ?? drawerEntry?.data?.markdown ?? '';
   const drawerCls = drawerEntry?.data?.reportClassification ?? drawerEntry?.data?.classification ?? '-';
-  const drawerIPs = extractIPsFromText(drawerMD);
+  const drawerIPChips = useMemo(
+    () => resolveCaseAttackerIPs(drawerEntry?.data as Record<string, unknown> | undefined, drawerMD),
+    [drawerEntry?.data, drawerMD],
+  );
   const repeatLabel = workspace === 'asoc' ? 'Ulangi' : 'Duplikat';
 
   return (
@@ -352,20 +392,22 @@ export function HistoryView({
       >
         {drawerEntry && (
           <div className="space-y-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-[var(--line)]">
-              <div className="space-y-1.5">
-                <div className="flex flex-wrap items-center gap-2">
-                  <SeverityBadge severity={drawerEntry.severity} />
-                  <StatusPill status={drawerCls} label={drawerCls} />
-                  <StatusPill status={drawerEntry.approvalStatus || drawerEntry.status} />
+            <div className="pb-3 border-b border-[var(--line)] space-y-2.5">
+              {/* Row 1: Badges + Analis metadata + IRIS link */}
+              <div className="flex flex-wrap items-start justify-between gap-3">
+                <div className="space-y-1.5 min-w-0">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <SeverityBadge severity={drawerEntry.severity} />
+                    <StatusPill status={drawerCls} label={drawerCls} />
+                    <StatusPill status={drawerEntry.approvalStatus || drawerEntry.status} />
+                  </div>
+                  <div className="text-xs font-mono-tabular text-[var(--muted)]">
+                    Pembuat: <strong className="text-[var(--text)]">{drawerEntry.createdByName || '-'}</strong>
+                    {' · '}
+                    Reviewer: <strong className="text-[var(--text)]">{drawerEntry.reviewedByName || 'Belum direview'}</strong>
+                  </div>
                 </div>
-                <div className="text-xs font-mono-tabular text-[var(--muted)]">
-                  Pembuat: <strong className="text-[var(--text)]">{drawerEntry.createdByName || '-'}</strong>
-                  {' · '}
-                  Reviewer: <strong className="text-[var(--text)]">{drawerEntry.reviewedByName || 'Belum direview'}</strong>
-                </div>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
+
                 {(() => {
                   const irisHref = buildIrisCaseUrl(irisBaseUrl, drawerEntry.irisCaseId);
                   return irisHref ? (
@@ -373,115 +415,168 @@ export function HistoryView({
                       href={irisHref}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
+                      title={`Buka DFIR-IRIS Case ${formatIrisID(drawerEntry.irisCaseId)} di tab baru`}
+                      className="h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)] hover:opacity-90 shrink-0"
                     >
                       <ExternalLink className="w-3.5 h-3.5" />
                       IRIS {formatIrisID(drawerEntry.irisCaseId)}
                     </a>
                   ) : null;
                 })()}
-                {drawerMD && (
-                  <>
+              </div>
+
+              {/* Row 2: Segmented Document & Log Bar + Operations + Lainnya Menu */}
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[var(--line)]/60">
+                <div className="flex flex-wrap items-center gap-2">
+                  <div className="inline-flex items-center rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] divide-x divide-[var(--line)] overflow-hidden">
+                    {drawerMD && (
+                      <>
+                        <button
+                          type="button"
+                          onClick={() => setPdfOpen(true)}
+                          className="h-[32px] inline-flex items-center gap-1.5 px-2.5 bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)] hover:opacity-90 transition-opacity"
+                        >
+                          <FileText className="w-3.5 h-3.5" />
+                          Lihat PDF
+                        </button>
+                        <a
+                          href={reportDocxUrl('history', drawerEntry.id)}
+                          download
+                          className="h-[32px] inline-flex items-center gap-1.5 px-2.5 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-hover)] transition-colors"
+                        >
+                          <Download className="w-3.5 h-3.5" />
+                          DOCX
+                        </a>
+                      </>
+                    )}
                     <button
                       type="button"
-                      onClick={() => setPdfOpen(true)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
+                      onClick={() => {
+                        void copyToClipboard(drawerMD).then((ok) =>
+                          onToast(ok ? 'success' : 'error', ok ? 'Markdown laporan disalin' : 'Gagal menyalin Markdown'),
+                        );
+                      }}
+                      className="h-[32px] inline-flex items-center gap-1.5 px-2.5 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-hover)] transition-colors"
                     >
-                      <FileText className="w-3.5 h-3.5" />
-                      Lihat PDF
+                      <Copy className="w-3.5 h-3.5" />
+                      Salin MD
                     </button>
-                    <a
-                      href={reportDocxUrl('history', drawerEntry.id)}
-                      download
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      DOCX
-                    </a>
-                  </>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    void copyToClipboard(drawerMD).then((ok) =>
-                      onToast(ok ? 'success' : 'error', ok ? 'Markdown laporan disalin' : 'Gagal menyalin Markdown'),
-                    );
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium"
-                >
-                  <Copy className="w-3.5 h-3.5" />
-                  Salin MD
-                </button>
-                {drawerEntry.hasRawLog && (
-                  <button
-                    type="button"
-                    disabled={copyingLogId === drawerEntry.id}
-                    onClick={() => void handleCopyRawLog(drawerEntry.id)}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium"
-                  >
-                    <FileJson className="w-3.5 h-3.5" />
-                    {copyingLogId === drawerEntry.id ? 'Menyalin...' : 'Salin Log'}
-                  </button>
-                )}
-                {onRepeatCase && (
+                    {drawerEntry.hasRawLog && (
+                      <button
+                        type="button"
+                        disabled={copyingLogId === drawerEntry.id}
+                        onClick={() => void handleCopyRawLog(drawerEntry.id)}
+                        className="h-[32px] inline-flex items-center gap-1.5 px-2.5 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-hover)] transition-colors disabled:opacity-50"
+                      >
+                        <FileJson className="w-3.5 h-3.5" />
+                        {copyingLogId === drawerEntry.id ? 'Menyalin...' : 'Salin Log'}
+                      </button>
+                    )}
+                  </div>
+
                   <button
                     type="button"
                     onClick={() => {
-                      const target = drawerEntry;
                       setDrawerEntry(null);
-                      onRepeatCase({
-                        workspace: target.workspace,
-                        tenant: target.tenant,
-                        ticketNumber: target.ticketNumber,
-                        irisCaseId: target.irisCaseId,
-                      });
+                      onInspectRun(drawerEntry.id);
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
+                    className="h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text-2)]"
                   >
-                    <RotateCcw className="w-3.5 h-3.5" />
-                    {repeatLabel}
+                    <Eye className="w-3.5 h-3.5" />
+                    Inspeksi Step
                   </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    setDrawerEntry(null);
-                    onInspectRun(drawerEntry.id);
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium"
-                >
-                  <Eye className="w-3.5 h-3.5" />
-                  Inspeksi Step
-                </button>
-                <button
-                  type="button"
-                  disabled={delMut.isPending}
-                  onClick={() => {
-                    if (window.confirm(`Hapus riwayat ${drawerEntry.ticketNumber || drawerEntry.id}?`)) {
-                      delMut.mutate(drawerEntry.id);
-                    }
-                  }}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--rose-line)] text-[var(--rose)] hover:bg-[var(--rose-bg)] text-xs font-medium"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                  Hapus
-                </button>
+
+                  {onRepeatCase && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = drawerEntry;
+                        setDrawerEntry(null);
+                        onRepeatCase({
+                          workspace: target.workspace,
+                          tenant: target.tenant,
+                          ticketNumber: target.ticketNumber,
+                          irisCaseId: target.irisCaseId,
+                        });
+                      }}
+                      className="h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      {repeatLabel}
+                    </button>
+                  )}
+                </div>
+
+                <div className="relative shrink-0" ref={drawerMoreRef}>
+                  <button
+                    type="button"
+                    onClick={() => setDrawerMoreOpen((v) => !v)}
+                    aria-expanded={drawerMoreOpen}
+                    aria-haspopup="menu"
+                    className="h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface-2)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text-2)] transition-colors"
+                  >
+                    <MoreHorizontal className="w-3.5 h-3.5" />
+                    <span>Lainnya</span>
+                    <ChevronDown className="w-3 h-3 opacity-75" />
+                  </button>
+
+                  {drawerMoreOpen && (
+                    <div
+                      role="menu"
+                      className="absolute right-0 top-full mt-1.5 z-50 min-w-[185px] rounded-xl border border-[var(--line-strong)] bg-[var(--surface-solid)] shadow-lg p-1"
+                    >
+                      <button
+                        type="button"
+                        role="menuitem"
+                        disabled={delMut.isPending}
+                        onClick={() => {
+                          setDrawerMoreOpen(false);
+                          if (window.confirm(`Hapus riwayat ${drawerEntry.ticketNumber || drawerEntry.id}?`)) {
+                            delMut.mutate(drawerEntry.id);
+                          }
+                        }}
+                        className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left text-xs font-semibold text-[var(--rose)] hover:bg-[var(--rose-bg)] transition-colors disabled:opacity-50"
+                      >
+                        <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                        <span>Hapus Riwayat</span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
             </div>
 
-            {drawerIPs.length > 0 && (
+            {drawerIPChips.length > 0 && (
               <div className="flex flex-wrap items-center gap-1.5">
                 <span className="text-xs text-[var(--muted)] mr-1">Indikator IP:</span>
-                {drawerIPs.map((ip) => (
-                  <button
-                    key={ip}
-                    type="button"
-                    onClick={() => onInspectIP(ip)}
-                    className="font-mono-tabular text-xs px-2.5 py-0.5 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)]"
-                  >
-                    {ip}
-                  </button>
-                ))}
+                {drawerIPChips.map((chip) => {
+                  const metaBadge = [
+                    typeof chip.abuseScore === 'number' && chip.abuseScore > 0 ? `${chip.abuseScore}%` : '',
+                    typeof chip.hits === 'number' && chip.hits > 1 ? `${chip.hits}x` : '',
+                  ]
+                    .filter(Boolean)
+                    .join(' · ');
+                  return (
+                    <button
+                      key={chip.ip}
+                      type="button"
+                      onClick={() => onInspectIP(chip.ip)}
+                      title={
+                        chip.isPrimary
+                          ? 'IP penyerang utama pada laporan ini — klik untuk inspeksi profil aktor'
+                          : 'Klik untuk inspeksi profil aktor'
+                      }
+                      className={`inline-flex items-center gap-1.5 font-mono-tabular text-xs px-2.5 py-0.5 rounded-full border transition-colors ${
+                        chip.isPrimary
+                          ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border-[var(--ws-accent-line)] font-semibold'
+                          : 'bg-[var(--surface-2)] text-[var(--text-2)] border-[var(--line-strong)] hover:bg-[var(--surface-hover)]'
+                      }`}
+                    >
+                      <span>{chip.ip}</span>
+                      {metaBadge && <span className="text-[10px] opacity-80">({metaBadge})</span>}
+                    </button>
+                  );
+                })}
               </div>
             )}
 

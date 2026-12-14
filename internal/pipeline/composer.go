@@ -77,6 +77,7 @@ var (
 	stripNumPrefixRe       = regexp.MustCompile(`^(?:\(?\d+[.)\]]\s*)+`)
 	stripBulletPrefixRe    = regexp.MustCompile(`^(?:[-*•]\s*)+`)
 	stripCIALevelPrefixRe  = regexp.MustCompile(`(?i)^\s*(?:\[\s*(?:LOW|MEDIUM|HIGH|CRITICAL)\s*\]|\b(?:LOW|MEDIUM|HIGH|CRITICAL)\b)\s*[-:—:]?\s*`)
+	leadCIALevelCaptureRe  = regexp.MustCompile(`(?is)^\s*(?:\[\s*(LOW|MEDIUM|HIGH|CRITICAL)\s*\]|\b(LOW|MEDIUM|HIGH|CRITICAL)\b)\s*[-:—:]?\s*(.*)$`)
 	headingPrefixRe        = regexp.MustCompile(`(?m)^\s{0,3}#{1,6}\s*`)
 	extractIPv4Re          = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	extractCVERe           = regexp.MustCompile(`(?i)\bCVE-\d{4}-\d{4,7}\b`)
@@ -136,8 +137,25 @@ func ParseReportNarrative(raw string) (*AIReportNarrative, bool) {
 		out.CIAAssessment.Confidentiality = parseCIAPillar(ciaMap["confidentiality"])
 		out.CIAAssessment.Integrity = parseCIAPillar(ciaMap["integrity"])
 		out.CIAAssessment.Availability = parseCIAPillar(ciaMap["availability"])
-		out.CIAAssessment.BusinessImpactScenario, _ = ciaMap["business_impact_scenario"].(string)
-		out.CIAAssessment.RemediationPriority, _ = ciaMap["remediation_priority"].(string)
+		out.CIAAssessment.BusinessImpactScenario = firstMapString(ciaMap, "business_impact_scenario", "business_impact", "impact_scenario", "dampak_bisnis")
+		out.CIAAssessment.RemediationPriority = firstMapString(ciaMap, "remediation_priority", "priority", "prioritas_remediasi")
+	}
+	if expMap, ok := obj["cia_explanations"].(map[string]any); ok {
+		if isPlaceholderText(out.CIAAssessment.Confidentiality.Reason) {
+			out.CIAAssessment.Confidentiality.Reason = firstMapString(expMap, "confidentiality", "Confidentiality", "C", "c")
+		}
+		if isPlaceholderText(out.CIAAssessment.Integrity.Reason) {
+			out.CIAAssessment.Integrity.Reason = firstMapString(expMap, "integrity", "Integrity", "I", "i")
+		}
+		if isPlaceholderText(out.CIAAssessment.Availability.Reason) {
+			out.CIAAssessment.Availability.Reason = firstMapString(expMap, "availability", "Availability", "A", "a")
+		}
+	}
+	if isPlaceholderText(out.CIAAssessment.BusinessImpactScenario) {
+		out.CIAAssessment.BusinessImpactScenario = firstMapString(obj, "business_impact_scenario", "business_impact", "dampak_bisnis")
+	}
+	if isPlaceholderText(out.CIAAssessment.RemediationPriority) {
+		out.CIAAssessment.RemediationPriority = firstMapString(obj, "remediation_priority", "prioritas_remediasi")
 	}
 
 	if recs, ok := obj["recommendations"].([]any); ok {
@@ -150,20 +168,133 @@ func ParseReportNarrative(raw string) (*AIReportNarrative, bool) {
 		}
 	}
 
-	if len(strings.TrimSpace(out.IncidentSummary)) < 20 || len(out.TechnicalAnalysis) == 0 {
+	if len(strings.TrimSpace(out.IncidentSummary)) < 20 && len(out.TechnicalAnalysis) == 0 {
 		return nil, false
 	}
 	return &out, true
 }
 
+func firstMapString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if v, ok := m[k].(string); ok {
+			if s := strings.TrimSpace(v); s != "" {
+				return s
+			}
+		}
+	}
+	return ""
+}
+
+func isPlaceholderText(s string) bool {
+	t := strings.ToLower(strings.TrimSpace(s))
+	switch t {
+	case "", "-", "--", "---", ".", "..", "...", "n/a", "na", "none", "null", "nil", "tidak ada", "kosong", "tidak diketahui", "(kosong)":
+		return true
+	}
+	return len(t) <= 1
+}
+
+func pickMeaningful(vals ...string) string {
+	for _, v := range vals {
+		if !isPlaceholderText(v) {
+			return strings.TrimSpace(v)
+		}
+	}
+	return ""
+}
+
+func pickNarrativeReason(vals ...string) string {
+	for _, v := range vals {
+		c := cleanCIAReason(v)
+		if !isPlaceholderText(c) && len(c) >= 6 {
+			return c
+		}
+	}
+	return ""
+}
+
 func parseCIAPillar(raw any) CIAPillar {
-	m, ok := raw.(map[string]any)
-	if !ok {
+	switch tv := raw.(type) {
+	case map[string]any:
+		return CIAPillar{
+			Level:  firstMapString(tv, "level", "rating", "severity", "score"),
+			Reason: firstMapString(tv, "reason", "explanation", "description", "alasan", "rationale", "detail", "summary"),
+		}
+	case string:
+		s := strings.TrimSpace(tv)
+		if m := leadCIALevelCaptureRe.FindStringSubmatch(s); len(m) == 4 {
+			lvl := nonEmptyStr(m[1], m[2])
+			return CIAPillar{Level: lvl, Reason: strings.TrimSpace(m[3])}
+		}
+		return CIAPillar{Reason: s}
+	default:
 		return CIAPillar{}
 	}
-	lvl, _ := m["level"].(string)
-	rsn, _ := m["reason"].(string)
-	return CIAPillar{Level: lvl, Reason: rsn}
+}
+
+func mergeNarrativeWithFallbacks(primary, secondary *AIReportNarrative, fb AIReportNarrative) AIReportNarrative {
+	if primary == nil && secondary == nil {
+		return fb
+	}
+	var pVal, sVal AIReportNarrative
+	if primary != nil {
+		pVal = *primary
+	}
+	if secondary != nil {
+		sVal = *secondary
+	}
+
+	tech := pVal.TechnicalAnalysis
+	if len(tech) == 0 {
+		tech = sVal.TechnicalAnalysis
+	}
+	if len(tech) == 0 {
+		tech = fb.TechnicalAnalysis
+	}
+
+	recs := pVal.Recommendations
+	if len(recs) == 0 {
+		recs = sVal.Recommendations
+	}
+	if len(recs) == 0 {
+		recs = fb.Recommendations
+	}
+
+	summary := pickMeaningful(pVal.IncidentSummary, sVal.IncidentSummary, fb.IncidentSummary)
+	if len(summary) < 20 {
+		summary = pickMeaningful(sVal.IncidentSummary, fb.IncidentSummary)
+	}
+
+	return AIReportNarrative{
+		Verdict: AIReportVerdict{
+			Classification:   pickMeaningful(pVal.Verdict.Classification, sVal.Verdict.Classification, fb.Verdict.Classification),
+			Severity:         pickMeaningful(pVal.Verdict.Severity, sVal.Verdict.Severity, fb.Verdict.Severity),
+			IncidentCategory: pickMeaningful(pVal.Verdict.IncidentCategory, sVal.Verdict.IncidentCategory, fb.Verdict.IncidentCategory),
+			OutcomeImpact:    pickMeaningful(pVal.Verdict.OutcomeImpact, sVal.Verdict.OutcomeImpact, fb.Verdict.OutcomeImpact),
+			Correlation:      pickMeaningful(pVal.Verdict.Correlation, sVal.Verdict.Correlation, fb.Verdict.Correlation),
+			Rationale:        pickMeaningful(pVal.Verdict.Rationale, sVal.Verdict.Rationale, fb.Verdict.Rationale),
+		},
+		CaseTitle:         pickMeaningful(pVal.CaseTitle, sVal.CaseTitle, fb.CaseTitle),
+		IncidentSummary:   summary,
+		TechnicalAnalysis: tech,
+		CIAAssessment: CIAAssessment{
+			Confidentiality: CIAPillar{
+				Level:  pickMeaningful(pVal.CIAAssessment.Confidentiality.Level, sVal.CIAAssessment.Confidentiality.Level, fb.CIAAssessment.Confidentiality.Level),
+				Reason: pickNarrativeReason(pVal.CIAAssessment.Confidentiality.Reason, sVal.CIAAssessment.Confidentiality.Reason, fb.CIAAssessment.Confidentiality.Reason),
+			},
+			Integrity: CIAPillar{
+				Level:  pickMeaningful(pVal.CIAAssessment.Integrity.Level, sVal.CIAAssessment.Integrity.Level, fb.CIAAssessment.Integrity.Level),
+				Reason: pickNarrativeReason(pVal.CIAAssessment.Integrity.Reason, sVal.CIAAssessment.Integrity.Reason, fb.CIAAssessment.Integrity.Reason),
+			},
+			Availability: CIAPillar{
+				Level:  pickMeaningful(pVal.CIAAssessment.Availability.Level, sVal.CIAAssessment.Availability.Level, fb.CIAAssessment.Availability.Level),
+				Reason: pickNarrativeReason(pVal.CIAAssessment.Availability.Reason, sVal.CIAAssessment.Availability.Reason, fb.CIAAssessment.Availability.Reason),
+			},
+			BusinessImpactScenario: pickMeaningful(pVal.CIAAssessment.BusinessImpactScenario, sVal.CIAAssessment.BusinessImpactScenario, fb.CIAAssessment.BusinessImpactScenario),
+			RemediationPriority:    pickMeaningful(pVal.CIAAssessment.RemediationPriority, sVal.CIAAssessment.RemediationPriority, fb.CIAAssessment.RemediationPriority),
+		},
+		Recommendations: recs,
+	}
 }
 
 // BuildFallbackNarrative builds deterministic Indonesian CSIRT fields when running in dry-run or when AI JSON is unavailable.
@@ -260,11 +391,17 @@ func ComposeACADReport(vars ComposeVars, stage3Raw, stage2Raw string) ComposeRes
 	var active *AIReportNarrative
 	aiSource := "deterministic_fallback"
 
-	if p3, ok := ParseReportNarrative(stage3Raw); ok {
-		active = p3
+	fb := BuildFallbackNarrative(vars.CaseContext, vars.Batch, vars.Origin, vars.OrganizationName)
+	p3, ok3 := ParseReportNarrative(stage3Raw)
+	p2, ok2 := ParseReportNarrative(stage2Raw)
+
+	if ok3 {
+		merged := mergeNarrativeWithFallbacks(p3, p2, fb)
+		active = &merged
 		aiSource = "stage3"
-	} else if p2, ok := ParseReportNarrative(stage2Raw); ok {
-		active = p2
+	} else if ok2 {
+		merged := mergeNarrativeWithFallbacks(p2, nil, fb)
+		active = &merged
 		aiSource = "stage2_fallback"
 		warnings = append(warnings, "stage3_invalid_json_used_stage2")
 	} else {
@@ -287,7 +424,6 @@ func ComposeACADReport(vars ComposeVars, stage3Raw, stage2Raw string) ComposeRes
 				Warnings:       warnings,
 			}
 		}
-		fb := BuildFallbackNarrative(vars.CaseContext, vars.Batch, vars.Origin, vars.OrganizationName)
 		active = &fb
 		if strings.TrimSpace(stage2Raw) != "" || strings.TrimSpace(stage3Raw) != "" {
 			warnings = append(warnings, "ai_json_parse_failed_used_deterministic_template")
@@ -346,19 +482,27 @@ func ComposeACADReport(vars ComposeVars, stage3Raw, stage2Raw string) ComposeRes
 		recRows = append(recRows, fmt.Sprintf("| %d | %s |", idx+1, escapeTableCellMD(r)))
 	}
 
-	cLvl := normalizeCIALevel(active.CIAAssessment.Confidentiality.Level, "MEDIUM")
-	iLvl := normalizeCIALevel(active.CIAAssessment.Integrity.Level, "MEDIUM")
-	aLvl := normalizeCIALevel(active.CIAAssessment.Availability.Level, "LOW")
-	cReason := cleanCIAReason(active.CIAAssessment.Confidentiality.Reason)
-	iReason := cleanCIAReason(active.CIAAssessment.Integrity.Reason)
-	aReason := cleanCIAReason(active.CIAAssessment.Availability.Reason)
+	cLvl := normalizeCIALevel(active.CIAAssessment.Confidentiality.Level, fb.CIAAssessment.Confidentiality.Level)
+	iLvl := normalizeCIALevel(active.CIAAssessment.Integrity.Level, fb.CIAAssessment.Integrity.Level)
+	aLvl := normalizeCIALevel(active.CIAAssessment.Availability.Level, fb.CIAAssessment.Availability.Level)
+	cReason := pickNarrativeReason(active.CIAAssessment.Confidentiality.Reason, fb.CIAAssessment.Confidentiality.Reason)
+	iReason := pickNarrativeReason(active.CIAAssessment.Integrity.Reason, fb.CIAAssessment.Integrity.Reason)
+	aReason := pickNarrativeReason(active.CIAAssessment.Availability.Reason, fb.CIAAssessment.Availability.Reason)
 	impactBoxHeader := "Jika berhasil tereksploitasi"
 	if isFP {
 		impactBoxHeader = "Dampak aktual yang teramati"
 	}
-	impactScenario := cleanSingleLine(nonEmptyStr(active.CIAAssessment.BusinessImpactScenario,
-		terStr(isFP, "Tidak terdapat indikasi kompromi keamanan aktif; dampak terbatas pada kebisingan alert.", "Potensi paparan atau gangguan layanan apabila celah tidak dimitigasi.")))
-	remPriority := cleanSingleLine(nonEmptyStr(active.CIAAssessment.RemediationPriority, "P3 - Medium (Investigasi dan perbaikan terjadwal)"))
+	impactScenarioRaw := pickMeaningful(
+		active.CIAAssessment.BusinessImpactScenario,
+		fb.CIAAssessment.BusinessImpactScenario,
+		terStr(isFP, "Tidak terdapat indikasi kompromi keamanan aktif; dampak terbatas pada kebisingan alert.", "Potensi paparan atau gangguan layanan apabila celah tidak dimitigasi."),
+	)
+	impactScenario := cleanSingleLine(impactScenarioRaw)
+	remPriority := cleanSingleLine(pickMeaningful(
+		active.CIAAssessment.RemediationPriority,
+		fb.CIAAssessment.RemediationPriority,
+		"P3 - Medium (Investigasi dan perbaikan terjadwal)",
+	))
 
 	section4Heading := "INDIKATOR SERANGAN & KOMPROMI"
 	ioaSubheading := "INDIKATOR SERANGAN (IOA)"
@@ -416,9 +560,9 @@ func ComposeACADReport(vars ComposeVars, stage3Raw, stage2Raw string) ComposeRes
 		"business_impact_scenario": escapeTableCellMD(impactScenario),
 		"remediation_priority":     remPriority,
 		"recommendation_rows":      strings.Join(recRows, "\n"),
-		"incident_category":        escapeTableCellMD(cleanSingleLine(nonEmptyStr(active.Verdict.IncidentCategory, vars.CaseContext.DominantVector))),
-		"outcome_impact":           escapeTableCellMD(cleanSingleLine(nonEmptyStr(active.Verdict.OutcomeImpact, "Tercatat pada telemetri log Wazuh"))),
-		"correlation":              escapeTableCellMD(cleanSingleLine(nonEmptyStr(active.Verdict.Correlation, vars.CaseContext.CorrelationSummary))),
+		"incident_category":        escapeTableCellMD(cleanSingleLine(pickMeaningful(active.Verdict.IncidentCategory, fb.Verdict.IncidentCategory, vars.CaseContext.DominantVector))),
+		"outcome_impact":           escapeTableCellMD(cleanSingleLine(pickMeaningful(active.Verdict.OutcomeImpact, fb.Verdict.OutcomeImpact, "Tercatat pada telemetri log Wazuh"))),
+		"correlation":              escapeTableCellMD(cleanSingleLine(pickMeaningful(active.Verdict.Correlation, fb.Verdict.Correlation, vars.CaseContext.CorrelationSummary))),
 	})
 
 	// Refang any accidental [.] / [:] / hxxp

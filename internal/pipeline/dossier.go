@@ -37,6 +37,138 @@ type SourceOriginInfo struct {
 	PerIP       map[string]SourceOriginMeta `json:"perIp"`
 }
 
+// RankedIPIndicator captures a ranked source IP with its alert volume and threat intelligence metadata.
+type RankedIPIndicator struct {
+	IP         string `json:"ip"`
+	Hits       int    `json:"hits"`
+	AbuseScore int    `json:"abuseScore"`
+	Country    string `json:"country,omitempty"`
+	IsExternal bool   `json:"isExternal"`
+	IsTarget   bool   `json:"isTarget,omitempty"`
+	Reputation string `json:"reputation,omitempty"`
+}
+
+// RankAttackerIPs orders source IPs by threat severity and alert volume so the primary attacker IP
+// always appears first across case indicators, Section 2 detail, Section 4 IoC table, and UI chips.
+func RankAttackerIPs(batch BatchParseResult, intelMap map[string]enrich.IPIntel) ([]string, []RankedIPIndicator) {
+	if len(batch.SourceIPs) == 0 {
+		return nil, nil
+	}
+
+	targetSet := map[string]struct{}{}
+	for _, rawT := range batch.TargetIPs {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(rawT)); err == nil {
+			targetSet[addr.Unmap().String()] = struct{}{}
+		}
+	}
+	for _, rawT := range batch.AffectedAgentIPs {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(rawT)); err == nil {
+			targetSet[addr.Unmap().String()] = struct{}{}
+		}
+	}
+
+	seen := map[string]struct{}{}
+	candidates := make([]RankedIPIndicator, 0, len(batch.SourceIPs))
+	hasNonTargetExternal := false
+
+	for _, rawIP := range batch.SourceIPs {
+		trimmed := strings.TrimSpace(rawIP)
+		if trimmed == "" {
+			continue
+		}
+		norm := trimmed
+		var addr netip.Addr
+		hasAddr := false
+		if parsed, err := netip.ParseAddr(trimmed); err == nil {
+			addr = parsed.Unmap()
+			norm = addr.String()
+			hasAddr = true
+		}
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+
+		_, isTarget := targetSet[norm]
+		intel, hasIntel := intelMap[norm]
+		if !hasIntel && norm != trimmed {
+			intel, hasIntel = intelMap[trimmed]
+		}
+
+		isPrivateAddr := hasAddr && (addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() || addr.IsUnspecified())
+		isExternal := hasAddr && !isPrivateAddr && intel.ReputationSource != "private"
+
+		hits := batch.SourceIPCounts[norm]
+		if hits == 0 && norm != trimmed {
+			hits = batch.SourceIPCounts[trimmed]
+		}
+		if hits <= 0 {
+			hits = 1
+		}
+
+		if isExternal && !isTarget {
+			hasNonTargetExternal = true
+		}
+
+		candidates = append(candidates, RankedIPIndicator{
+			IP:         norm,
+			Hits:       hits,
+			AbuseScore: intel.Score,
+			Country:    intel.Country,
+			IsExternal: isExternal,
+			IsTarget:   isTarget,
+			Reputation: intel.ReputationSource,
+		})
+	}
+
+	if hasNonTargetExternal {
+		filtered := make([]RankedIPIndicator, 0, len(candidates))
+		for _, c := range candidates {
+			if c.IsTarget {
+				continue
+			}
+			filtered = append(filtered, c)
+		}
+		if len(filtered) > 0 {
+			candidates = filtered
+		}
+	}
+
+	isHighThreat := func(c RankedIPIndicator) bool {
+		return c.AbuseScore >= 50 || (c.Reputation == "virustotal" && c.AbuseScore > 0)
+	}
+
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		aExtNonTarget := a.IsExternal && !a.IsTarget
+		bExtNonTarget := b.IsExternal && !b.IsTarget
+		if aExtNonTarget != bExtNonTarget {
+			return aExtNonTarget
+		}
+		if a.IsTarget != b.IsTarget {
+			return !a.IsTarget
+		}
+		aHigh := isHighThreat(a)
+		bHigh := isHighThreat(b)
+		if aHigh != bHigh {
+			return aHigh
+		}
+		if a.AbuseScore != b.AbuseScore {
+			return a.AbuseScore > b.AbuseScore
+		}
+		if a.Hits != b.Hits {
+			return a.Hits > b.Hits
+		}
+		return a.IP < b.IP
+	})
+
+	ordered := make([]string, len(candidates))
+	for i, c := range candidates {
+		ordered[i] = c.IP
+	}
+	return ordered, candidates
+}
+
 var (
 	uaCurlRe       = regexp.MustCompile(`(?i)curl/([\d.]+)`)
 	uaWgetRe       = regexp.MustCompile(`(?i)Wget/([\d.]+)`)

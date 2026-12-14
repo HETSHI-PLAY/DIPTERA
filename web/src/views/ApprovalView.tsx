@@ -5,6 +5,7 @@ import {
   ArrowUpNarrowWide,
   Ban,
   CheckCircle2,
+  ChevronDown,
   Clock,
   Copy,
   Download,
@@ -14,6 +15,7 @@ import {
   Filter,
   Maximize2,
   Minimize2,
+  MoreHorizontal,
   RefreshCw,
   RotateCcw,
   Save,
@@ -41,7 +43,7 @@ import {
   updateApprovalInline,
 } from '../lib/api';
 import { copyToClipboard } from '../lib/clipboard';
-import { extractIPsFromText, renderSafeMarkdownHTML } from '../lib/markdown';
+import { resolveCaseAttackerIPs, renderSafeMarkdownHTML } from '../lib/markdown';
 import { buildIrisCaseUrl, formatIrisID } from '../lib/numbering';
 import { DateTimeRangePicker } from '../components/ui/DateTimeRangePicker';
 import { PurgeConfirmModal } from '../components/ui/PurgeConfirmModal';
@@ -98,6 +100,8 @@ export function ApprovalView({
   const [deleteTargetId, setDeleteTargetId] = useState<string | null>(null);
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
   const [purgeOpen, setPurgeOpen] = useState(false);
+  const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const moreMenuRef = useRef<HTMLDivElement>(null);
 
   const studioQ = useQuery({ queryKey: ['studio-overview'], queryFn: getStudioOverview });
   const usersQ = useQuery({ queryKey: ['users-directory'], queryFn: listUserDirectory });
@@ -159,6 +163,28 @@ export function ApprovalView({
       window.removeEventListener('keydown', onKey);
     };
   }, [filterOpen]);
+
+  useEffect(() => {
+    setMoreMenuOpen(false);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (!moreMenuOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (moreMenuRef.current && !moreMenuRef.current.contains(e.target as Node)) {
+        setMoreMenuOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setMoreMenuOpen(false);
+    };
+    window.addEventListener('mousedown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('mousedown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [moreMenuOpen]);
 
   const listQ = useQuery({
     queryKey: [
@@ -378,7 +404,10 @@ export function ApprovalView({
 
   const counts = listQ.data?.counts ?? { pending: 0, approved: 0, rejected: 0, expired: 0, cancelled: 0 };
   const mdText = editing ? draftMD : detail?.data?.reportMarkdown ?? (detail?.data?.markdown as string) ?? '';
-  const ips = extractIPsFromText(mdText);
+  const ipChips = useMemo(
+    () => resolveCaseAttackerIPs(detail?.data as Record<string, unknown> | undefined, mdText),
+    [detail?.data, mdText],
+  );
 
   const renderDetailContent = () => {
     if (detailQ.isLoading && !detail) {
@@ -399,167 +428,191 @@ export function ApprovalView({
             {detailQ.error instanceof Error ? detailQ.error.message : 'Gagal sinkron detail terbaru — menampilkan cache daftar.'}
           </div>
         )}
-        <div className="p-4 border-b border-[var(--line)] bg-[var(--surface-2)] space-y-3">
+        <div className="p-4 border-b border-[var(--line)] bg-[var(--surface-2)] space-y-2.5">
           {(() => {
             const irisHref = buildIrisCaseUrl(irisBaseUrl, detail.irisCaseId);
+            const showCancelAction = detail.status !== 'approved' && detail.status !== 'cancelled';
             return (
-              <div className="flex flex-wrap items-start justify-between gap-2">
-                <div className="min-w-0">
-                  <h2 className="text-base font-bold text-[var(--text)] font-display">{detail.caseName}</h2>
-                  <div className="text-xs font-mono-tabular text-[var(--muted)] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <span>{detail.tenant || '-'}</span>
-                    {irisHref ? (
+              <>
+                {/* Row 1: Case identity + IRIS link + Quick Classification */}
+                <div className="flex flex-wrap items-start justify-between gap-3">
+                  <div className="min-w-0 flex-1">
+                    <h2 className="text-base font-bold text-[var(--text)] font-display leading-snug">{detail.caseName}</h2>
+                    <div className="text-xs font-mono-tabular text-[var(--muted)] mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span>{detail.tenant || '-'}</span>
+                      <span>
+                        · Pembuat: <strong className="text-[var(--text)]">{detail.createdByName || 'Otomatis'}</strong>
+                      </span>
+                      {detail.decidedBy && (
+                        <span>
+                          · Reviewer: <strong className="text-[var(--text)]">{detail.decidedBy}</strong>
+                        </span>
+                      )}
+                      {detail.deadlineAt && <span>· Deadline: {new Date(detail.deadlineAt).toLocaleString('id-ID')}</span>}
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-2 shrink-0">
+                    {irisHref && (
                       <a
                         href={irisHref}
                         target="_blank"
                         rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1 font-semibold text-[var(--ws-accent-text)] hover:underline"
+                        title={`Buka DFIR-IRIS Case ${formatIrisID(detail.irisCaseId)} di tab baru`}
+                        className="h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)] hover:opacity-90"
                       >
-                        · IRIS {formatIrisID(detail.irisCaseId)}
-                        <ExternalLink className="w-3 h-3" />
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        IRIS {formatIrisID(detail.irisCaseId)}
                       </a>
-                    ) : (
-                      <span>· IRIS {formatIrisID(detail.irisCaseId)}</span>
                     )}
-                    <span>
-                      · Pembuat: <strong className="text-[var(--text)]">{detail.createdByName || 'Otomatis'}</strong>
-                    </span>
-                    {detail.decidedBy && (
-                      <span>
-                        · Reviewer: <strong className="text-[var(--text)]">{detail.decidedBy}</strong>
-                      </span>
+                    {isActionable && !editing && (
+                      <select
+                        value={curClassification.toLowerCase().includes('false') ? 'False Positive' : 'True Positive'}
+                        disabled={quickClsMut.isPending}
+                        onChange={(e) => quickClsMut.mutate({ id: detail.id, classification: e.target.value })}
+                        title="Ubah cepat TP/FP & sinkron ke DFIR-IRIS"
+                        aria-label="Ubah cepat klasifikasi"
+                        className={`h-[32px] px-2.5 rounded-lg border text-xs font-semibold transition-colors ${
+                          curClassification.toLowerCase().includes('false')
+                            ? 'border-[var(--amber-line)] bg-[var(--amber-bg)] text-[var(--amber)]'
+                            : 'border-[var(--green-line)] bg-[var(--green-bg)] text-[var(--green)]'
+                        }`}
+                      >
+                        <option value="True Positive">True Positive</option>
+                        <option value="False Positive">False Positive</option>
+                      </select>
                     )}
-                    {detail.deadlineAt && <span>· Deadline: {new Date(detail.deadlineAt).toLocaleString('id-ID')}</span>}
                   </div>
                 </div>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {irisHref && (
-                    <a
-                      href={irisHref}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      title={`Buka DFIR-IRIS Case ${formatIrisID(detail.irisCaseId)} di tab baru`}
-                      className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)] hover:opacity-90"
+                {/* Row 2: Segmented Export & Editor Actions + More Actions Menu */}
+                <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 border-t border-[var(--line)]/60">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <div className="inline-flex items-center rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] divide-x divide-[var(--line)] overflow-hidden">
+                      <button
+                        type="button"
+                        onClick={() => setPdfPreviewOpen(true)}
+                        title="Pratinjau PDF via Gotenberg"
+                        className="h-[32px] inline-flex items-center gap-1.5 px-2.5 bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)] hover:opacity-90 transition-opacity"
+                      >
+                        <FileText className="w-3.5 h-3.5" />
+                        Lihat PDF
+                      </button>
+                      <a
+                        href={docxDownloadLink}
+                        download
+                        title="Unduh laporan format Microsoft Word (.docx)"
+                        className="h-[32px] inline-flex items-center gap-1.5 px-2.5 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-hover)] transition-colors"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        DOCX
+                      </a>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void copyToClipboard(mdText).then((ok) =>
+                            onToast(ok ? 'success' : 'error', ok ? 'Markdown laporan disalin' : 'Gagal menyalin Markdown'),
+                          );
+                        }}
+                        className="h-[32px] inline-flex items-center gap-1.5 px-2.5 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-hover)] transition-colors"
+                      >
+                        <Copy className="w-3.5 h-3.5" />
+                        Salin MD
+                      </button>
+                    </div>
+
+                    {isActionable && (
+                      <button
+                        type="button"
+                        onClick={() => setEditing((v) => !v)}
+                        className="h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text-2)]"
+                      >
+                        <Edit3 className="w-3.5 h-3.5" />
+                        {editing ? 'Batal Edit' : 'Edit Inline'}
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => setEnlarged((v) => !v)}
+                      className="h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text-2)]"
                     >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      IRIS {formatIrisID(detail.irisCaseId)}
-                    </a>
-                  )}
-                  {isActionable && !editing && (
-                <select
-                  value={curClassification.toLowerCase().includes('false') ? 'False Positive' : 'True Positive'}
-                  disabled={quickClsMut.isPending}
-                  onChange={(e) => quickClsMut.mutate({ id: detail.id, classification: e.target.value })}
-                  title="Ubah cepat TP/FP & sinkron ke DFIR-IRIS"
-                  aria-label="Ubah cepat klasifikasi"
-                  className={`h-[34px] px-2.5 rounded-lg border text-xs font-semibold transition-colors ${
-                    curClassification.toLowerCase().includes('false')
-                      ? 'border-[var(--amber-line)] bg-[var(--amber-bg)] text-[var(--amber)]'
-                      : 'border-[var(--green-line)] bg-[var(--green-bg)] text-[var(--green)]'
-                  }`}
-                >
-                  <option value="True Positive">True Positive</option>
-                  <option value="False Positive">False Positive</option>
-                </select>
-              )}
+                      {enlarged ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
+                      {enlarged ? 'Kecilkan' : 'Perbesar'}
+                    </button>
 
-              <button
-                type="button"
-                onClick={() => setPdfPreviewOpen(true)}
-                title="Pratinjau PDF via Gotenberg"
-                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-xs font-semibold text-[var(--ws-accent-text)]"
-              >
-                <FileText className="w-3.5 h-3.5" />
-                Lihat PDF
-              </button>
+                    {(detail.status === 'rejected' || detail.status === 'denied') && onRepeatCase && detail.workspace === 'asoc' && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onRepeatCase({
+                            workspace: detail.workspace,
+                            tenant: detail.tenant,
+                            ticketNumber: String(detail.data?.ticketNumber || ''),
+                            irisCaseId: detail.irisCaseId,
+                          })
+                        }
+                        className="h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] text-xs font-semibold"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        Ulangi
+                      </button>
+                    )}
+                  </div>
 
-              <a
-                href={docxDownloadLink}
-                download
-                title="Unduh laporan format Microsoft Word (.docx)"
-                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
-              >
-                <Download className="w-3.5 h-3.5" />
-                DOCX
-              </a>
+                  <div className="relative shrink-0" ref={moreMenuRef}>
+                    <button
+                      type="button"
+                      onClick={() => setMoreMenuOpen((v) => !v)}
+                      aria-expanded={moreMenuOpen}
+                      aria-haspopup="menu"
+                      className="h-[32px] inline-flex items-center gap-1.5 px-2.5 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-medium text-[var(--text-2)] transition-colors"
+                    >
+                      <MoreHorizontal className="w-3.5 h-3.5" />
+                      <span>Lainnya</span>
+                      <ChevronDown className="w-3 h-3 opacity-75" />
+                    </button>
 
-              <button
-                type="button"
-                onClick={() => {
-                  void copyToClipboard(mdText).then((ok) =>
-                    onToast(ok ? 'success' : 'error', ok ? 'Markdown laporan disalin' : 'Gagal menyalin Markdown'),
-                  );
-                }}
-                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
-              >
-                <Copy className="w-3.5 h-3.5" />
-                Salin MD
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setEnlarged((v) => !v)}
-                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold text-[var(--text-2)]"
-              >
-                {enlarged ? <Minimize2 className="w-3.5 h-3.5" /> : <Maximize2 className="w-3.5 h-3.5" />}
-                {enlarged ? 'Kecilkan' : 'Perbesar'}
-              </button>
-
-              {isActionable && (
-                <button
-                  type="button"
-                  onClick={() => setEditing((v) => !v)}
-                  className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--line-strong)] bg-[var(--surface)] hover:bg-[var(--surface-hover)] text-xs font-semibold"
-                >
-                  <Edit3 className="w-3.5 h-3.5" />
-                  {editing ? 'Batal Edit' : 'Edit Inline'}
-                </button>
-              )}
-
-              {(detail.status === 'rejected' || detail.status === 'denied') && onRepeatCase && detail.workspace === 'asoc' && (
-                <button
-                  type="button"
-                  onClick={() =>
-                    onRepeatCase({
-                      workspace: detail.workspace,
-                      tenant: detail.tenant,
-                      ticketNumber: String(detail.data?.ticketNumber || ''),
-                      irisCaseId: detail.irisCaseId,
-                    })
-                  }
-                  className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] text-xs font-semibold"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Ulangi
-                </button>
-              )}
-
-              {detail.status !== 'approved' && detail.status !== 'cancelled' && (
-                <button
-                  type="button"
-                  onClick={() => setCancelTargetId(detail.id)}
-                  title="Batalkan case dari antrean approval tanpa menghapus di DFIR-IRIS & tanpa delivery lanjutan (3FA)"
-                  className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-[var(--amber)] hover:opacity-90 text-xs font-semibold"
-                >
-                  <Ban className="w-3.5 h-3.5" />
-                  Cancel Case
-                </button>
-              )}
-
-              <button
-                type="button"
-                onClick={() => setDeleteTargetId(detail.id)}
-                title="Hentikan eksekusi & hapus case dari DFIR-IRIS (3FA)"
-                className="h-[34px] inline-flex items-center gap-1.5 px-3 rounded-lg border border-[var(--rose-line)] bg-[var(--surface)] text-[var(--rose)] hover:bg-[var(--rose-bg)] text-xs font-semibold"
-              >
-                <Trash2 className="w-3.5 h-3.5" />
-                Hapus Case
-              </button>
-            </div>
-          </div>
-          );
-        })()}
+                    {moreMenuOpen && (
+                      <div
+                        role="menu"
+                        className="absolute right-0 top-full mt-1.5 z-50 min-w-[205px] rounded-xl border border-[var(--line-strong)] bg-[var(--surface)] shadow-lg p-1 space-y-0.5"
+                      >
+                        {showCancelAction && (
+                          <button
+                            type="button"
+                            role="menuitem"
+                            onClick={() => {
+                              setMoreMenuOpen(false);
+                              setCancelTargetId(detail.id);
+                            }}
+                            title="Batalkan case dari antrean approval tanpa menghapus di DFIR-IRIS & tanpa delivery lanjutan (3FA)"
+                            className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left text-xs font-semibold text-[var(--amber)] hover:bg-[var(--amber-bg)] transition-colors"
+                          >
+                            <Ban className="w-3.5 h-3.5 shrink-0" />
+                            <span>Cancel Case (3FA)</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          role="menuitem"
+                          onClick={() => {
+                            setMoreMenuOpen(false);
+                            setDeleteTargetId(detail.id);
+                          }}
+                          title="Hentikan eksekusi & hapus case dari DFIR-IRIS (3FA)"
+                          className="w-full flex items-center gap-2 px-2.5 py-2 rounded-lg text-left text-xs font-semibold text-[var(--rose)] hover:bg-[var(--rose-bg)] transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5 shrink-0" />
+                          <span>Hapus Case (3FA)</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </>
+            );
+          })()}
 
           {isActionable && isOwnCase && (
             <div className="px-3 py-2 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-xs text-[var(--amber)] flex items-center gap-2">
@@ -619,19 +672,37 @@ export function ApprovalView({
           )}
         </div>
 
-        {ips.length > 0 && (
+        {ipChips.length > 0 && (
           <div className="px-4 py-2 border-b border-[var(--line)] flex flex-wrap items-center gap-1.5">
             <span className="text-xs text-[var(--muted)] mr-1">Indikator IP:</span>
-            {ips.map((ip) => (
-              <button
-                key={ip}
-                type="button"
-                onClick={() => onInspectIP(ip)}
-                className="font-mono-tabular text-xs px-2.5 py-0.5 rounded-full bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border border-[var(--ws-accent-line)]"
-              >
-                {ip}
-              </button>
-            ))}
+            {ipChips.map((chip) => {
+              const metaBadge = [
+                typeof chip.abuseScore === 'number' && chip.abuseScore > 0 ? `${chip.abuseScore}%` : '',
+                typeof chip.hits === 'number' && chip.hits > 1 ? `${chip.hits}x` : '',
+              ]
+                .filter(Boolean)
+                .join(' · ');
+              return (
+                <button
+                  key={chip.ip}
+                  type="button"
+                  onClick={() => onInspectIP(chip.ip)}
+                  title={
+                    chip.isPrimary
+                      ? 'IP penyerang utama pada laporan ini — klik untuk inspeksi profil aktor'
+                      : 'Klik untuk inspeksi profil aktor'
+                  }
+                  className={`inline-flex items-center gap-1.5 font-mono-tabular text-xs px-2.5 py-0.5 rounded-full border transition-colors ${
+                    chip.isPrimary
+                      ? 'bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] border-[var(--ws-accent-line)] font-semibold'
+                      : 'bg-[var(--surface-2)] text-[var(--text-2)] border-[var(--line-strong)] hover:bg-[var(--surface-hover)]'
+                  }`}
+                >
+                  <span>{chip.ip}</span>
+                  {metaBadge && <span className="text-[10px] opacity-80">({metaBadge})</span>}
+                </button>
+              );
+            })}
           </div>
         )}
 

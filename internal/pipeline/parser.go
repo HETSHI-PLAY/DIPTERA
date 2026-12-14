@@ -77,6 +77,7 @@ type BatchParseResult struct {
 	UniqueCount      int               `json:"uniqueCount"`
 	DuplicateDropped int               `json:"duplicateDropped"`
 	SourceIPs        []string          `json:"sourceIps"`
+	SourceIPCounts   map[string]int    `json:"sourceIpCounts,omitempty"`
 	TargetIPs        []string          `json:"targetIps,omitempty"`
 	DstPorts         []string          `json:"dstPorts,omitempty"`
 	SrcUsers         []string          `json:"srcUsers,omitempty"`
@@ -173,6 +174,7 @@ func ParseRawAlerts(raw string) (BatchParseResult, error) {
 
 	res := BatchParseResult{
 		TotalInput:       len(rawObjects),
+		SourceIPCounts:   map[string]int{},
 		HTTPStatusCounts: map[int]int{},
 		AffectedAgentIPs: map[string]string{},
 	}
@@ -190,6 +192,9 @@ func ParseRawAlerts(raw string) (BatchParseResult, error) {
 
 	for _, obj := range rawObjects {
 		p := normalizeSingleAlert(obj)
+		if sip := strings.TrimSpace(p.SrcIP); sip != "" {
+			res.SourceIPCounts[sip]++
+		}
 		sig := alertSignature(p)
 		if _, dup := seenAlerts[sig]; dup {
 			res.DuplicateDropped++

@@ -225,6 +225,16 @@ export interface DeliveryChannelState {
   updatedAt: string;
 }
 
+export interface RankedIPIndicator {
+  ip: string;
+  hits?: number;
+  abuseScore?: number;
+  country?: string;
+  isExternal?: boolean;
+  isTarget?: boolean;
+  reputation?: string;
+}
+
 export interface HistoryEntry {
   id: string;
   workspace: string;
@@ -248,6 +258,7 @@ export interface HistoryEntry {
     classification?: string;
     lockedClassification?: string;
     sourceIps?: string[];
+    ipIndicators?: RankedIPIndicator[];
     gpuHostId?: string;
     warnings?: string[];
     [key: string]: unknown;
@@ -303,6 +314,8 @@ export interface ApprovalItem {
     previousMarkdown?: string;
     lastRevisionReason?: string;
     lastRevisedBy?: string;
+    sourceIps?: string[];
+    ipIndicators?: RankedIPIndicator[];
     [key: string]: unknown;
   };
   deliveryChannels?: DeliveryChannelState[];

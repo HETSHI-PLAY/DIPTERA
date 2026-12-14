@@ -358,6 +358,13 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 		return
 	}
 
+	// Rank source IPs by threat danger (AbuseIPDB/VirusTotal) & hit count so the primary
+	// attacker IP is consistently listed #1 across reports, case_indicators, and UI chips.
+	rankedIPs, rankedIndicators := RankAttackerIPs(batch, ipIntelMap)
+	if len(rankedIPs) > 0 {
+		batch.SourceIPs = rankedIPs
+	}
+
 	// Step 3: Classify & Build CaseContext
 	startCls := time.Now()
 	w.updateCurrentStep(ctx, run.ID, "classify_context")
@@ -630,6 +637,7 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 			"caseContext":          caseCtx,
 			"warnings":             warnings,
 			"sourceIps":            batch.SourceIPs,
+			"ipIndicators":         rankedIndicators,
 			"gpuHostId":            primaryGPU.ID,
 		},
 	})
@@ -643,6 +651,8 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 			"classification":       caseCtx.Classification,
 			"lockedClassification": caseCtx.Classification,
 			"ticketNumber":         run.TicketNumber,
+			"sourceIps":            batch.SourceIPs,
+			"ipIndicators":         rankedIndicators,
 			"isDryRun":             runDry,
 			"gpuHostId":            primaryGPU.ID,
 			"deadlineAt":           deadlineAt.Format(time.RFC3339),

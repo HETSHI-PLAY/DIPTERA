@@ -98,3 +98,124 @@ func TestBuildChronologyRowsN8NParity(t *testing.T) {
 		t.Fatalf("expected plain header agent server-wicida without backticks, got %q", hdr)
 	}
 }
+
+func TestComposeACADReportFillsEmptyStage3CIAFromStage2AndFallback(t *testing.T) {
+	sample := `[{"timestamp":"2026-12-10T10:15:30+07:00","rule":{"id":"31104","level":10,"description":"Web probing"},"agent":{"id":"012","name":"SADS_INSTIKIBALI","ip":"10.20.30.15"},"data":{"srcip":"185.220.101.45","dstip":"10.20.30.15","dstport":"443","url":"/admin","method":"GET","status":"401"}}]`
+	batch, err := ParseRawAlerts(sample)
+	if err != nil {
+		t.Fatalf("ParseRawAlerts failed: %v", err)
+	}
+	clsCtx := ClassifyBatch("instikibali", batch, 75)
+	origin := ClassifySourceAddresses(batch.SourceIPs, batch.TargetIPs)
+
+	customHeader := `#SECURITY OPERATIONS CENTER - LEVEL 1 INCIDENT REPORT
+{{classification_banner}}
+---
+| Nomor Tiket | {{ticket_number}} | Severity | {{severity}} |`
+	customBody := `{{workspace_header}}
+
+**1. RINGKASAN INSIDEN**
+
+{{incident_summary}}
+
+**5. ANALISIS TEKNIS**
+
+{{technical_analysis}}
+
+**6. DAMPAK BISNIS**
+1. Tinjauan CIA Triad
+- *Confidentiality:* [ {{cia_c_level}} ] - {{cia_c_reason}}
+- *Integrity:* [ {{cia_i_level}} ] - {{cia_i_reason}}
+- *Availability:* [ {{cia_a_level}} ] - {{cia_a_reason}}
+
+| {{impact_box_header}} : |
+| :---- |
+| {{business_impact_scenario}} |
+
+2. Prioritas Remediasi
+{{remediation_priority}}
+
+**7. REKOMENDASI & TINDAKAN PERBAIKAN**
+
+| No. | Tindakan Rekomendasi |
+| ----- | ----- |
+{{recommendation_rows}}
+
+**8. KESIMPULAN**
+{{classification}}`
+
+	vars := ComposeVars{
+		Workspace:        "asoc",
+		TicketNumber:     "ASOC-9001",
+		IRISCaseID:       "900001",
+		OrganizationName: "InstikiBali",
+		LockedSeverity:   clsCtx.Severity,
+		CaseContext:      clsCtx,
+		Batch:            batch,
+		Origin:           origin,
+		HeaderTemplate:   customHeader,
+		BodyTemplate:     customBody,
+	}
+
+	// Stage 3 returns empty/placeholder CIA reasons & business impact; Stage 2 has valid CIA reasons -> Stage 2 fills gaps.
+	stage2JSON := `{"verdict":{"classification":"True Positive","severity":"Medium","incident_category":"Web Probing","outcome_impact":"Diblokir 401","correlation":"1 IP eksternal"},"case_title":"Web Probing on SADS_INSTIKIBALI","incident_summary":"Terdeteksi upaya probing endpoint administratif pada SADS_INSTIKIBALI dari 185.220.101.45.","technical_analysis":["Paragraf analisis teknis pertama terkait akses HTTP 401.","Paragraf analisis teknis kedua dari IP eksternal."],"cia_assessment":{"confidentiality":{"level":"HIGH","reason":"Akses ke panel admin dapat mengekspos kredensial atau data pengguna."},"integrity":{"level":"MEDIUM","reason":"Endpoint administratif berisiko dimodifikasi jika autentikasi berhasil ditembus."},"availability":{"level":"LOW","reason":"Tidak ada indikasi gangguan ketersediaan layanan."},"business_impact_scenario":"Risiko pengambilalihan akun admin jika brute-force berhasil.","remediation_priority":"P2 - High"},"recommendations":["Batasi akses endpoint admin hanya ke IP internal yang tepercaya."]}`
+	stage3BlankCIA := `{"verdict":{"classification":"True Positive","severity":"Medium","incident_category":"Web Probing","outcome_impact":"-","correlation":""},"case_title":"Web Probing on SADS_INSTIKIBALI","incident_summary":"Terdeteksi upaya probing endpoint administratif pada SADS_INSTIKIBALI dari 185.220.101.45 dengan respon 401.","technical_analysis":["Analisis teknis terverifikasi terhadap endpoint administratif.","Korelasi volume permintaan menunjukkan pemindaian aktif."],"cia_assessment":{"confidentiality":{"level":"MEDIUM","reason":"-"},"integrity":{"level":"MEDIUM","reason":""},"availability":{"level":"LOW","reason":"N/A"},"business_impact_scenario":"-","remediation_priority":""},"recommendations":["Aktifkan pembatasan rate limiting pada endpoint administratif."]}`
+
+	res := ComposeACADReport(vars, stage3BlankCIA, stage2JSON)
+	for _, want := range []string{
+		"Akses ke panel admin dapat mengekspos kredensial",
+		"Endpoint administratif berisiko dimodifikasi",
+		"Tidak ada indikasi gangguan ketersediaan layanan",
+		"Risiko pengambilalihan akun admin jika brute-force berhasil.",
+		"P2 - High",
+	} {
+		if !strings.Contains(res.Markdown, want) {
+			t.Fatalf("expected merged Stage 2 CIA content %q in markdown, got:\n%s", want, res.Markdown)
+		}
+	}
+
+	// Both Stage 3 and Stage 2 have blank CIA fields -> deterministic fallback must still populate every line!
+	res2 := ComposeACADReport(vars, stage3BlankCIA, stage3BlankCIA)
+	if strings.Contains(res2.Markdown, "[ MEDIUM ] -\n") || strings.Contains(res2.Markdown, "| - |") || strings.Contains(res2.Markdown, "|  |") {
+		t.Fatalf("expected non-empty deterministic fallback in Section 6, got:\n%s", res2.Markdown)
+	}
+	if !strings.Contains(res2.Markdown, "Dampak kerahasiaan dievaluasi") || !strings.Contains(res2.Markdown, "Potensi paparan data") {
+		t.Fatalf("expected fallback CIA reason & business impact scenario in Section 6, got:\n%s", res2.Markdown)
+	}
+}
+
+func TestRankAttackerIPsPrioritizesExternalMaliciousAndHighVolume(t *testing.T) {
+	// IP order in alerts: target-like internal IP, low-threat noisy IP (2 hits), low-threat 1 hit, high-threat malicious IP (1 hit), super noisy IP (4 hits)
+	raw := `[
+		{"timestamp":"2026-12-10T10:00:00+07:00","rule":{"id":"31101","level":10,"description":"Web probe"},"agent":{"id":"01","name":"web-1","ip":"103.10.10.5"},"data":{"srcip":"103.10.10.5","dstip":"103.10.10.5","url":"/a","status":"404"}},
+		{"timestamp":"2026-12-10T10:00:01+07:00","rule":{"id":"31101","level":10,"description":"Web probe"},"agent":{"id":"01","name":"web-1","ip":"103.10.10.5"},"data":{"srcip":"198.51.100.20","dstip":"103.10.10.5","url":"/b","status":"404"}},
+		{"timestamp":"2026-12-10T10:00:02+07:00","rule":{"id":"31101","level":10,"description":"Web probe"},"agent":{"id":"01","name":"web-1","ip":"103.10.10.5"},"data":{"srcip":"198.51.100.20","dstip":"103.10.10.5","url":"/b","status":"404"}},
+		{"timestamp":"2026-12-10T10:00:03+07:00","rule":{"id":"31101","level":10,"description":"Web probe"},"agent":{"id":"01","name":"web-1","ip":"103.10.10.5"},"data":{"srcip":"45.155.205.99","dstip":"103.10.10.5","url":"/admin","status":"401"}},
+		{"timestamp":"2026-12-10T10:00:04+07:00","rule":{"id":"31101","level":10,"description":"Web probe"},"agent":{"id":"01","name":"web-1","ip":"103.10.10.5"},"data":{"srcip":"203.0.113.80","dstip":"103.10.10.5","url":"/c","status":"404"}},
+		{"timestamp":"2026-12-10T10:00:05+07:00","rule":{"id":"31101","level":10,"description":"Web probe"},"agent":{"id":"01","name":"web-1","ip":"103.10.10.5"},"data":{"srcip":"203.0.113.80","dstip":"103.10.10.5","url":"/d","status":"404"}},
+		{"timestamp":"2026-12-10T10:00:06+07:00","rule":{"id":"31101","level":10,"description":"Web probe"},"agent":{"id":"01","name":"web-1","ip":"103.10.10.5"},"data":{"srcip":"203.0.113.80","dstip":"103.10.10.5","url":"/e","status":"404"}},
+		{"timestamp":"2026-12-10T10:00:07+07:00","rule":{"id":"31101","level":10,"description":"Web probe"},"agent":{"id":"01","name":"web-1","ip":"103.10.10.5"},"data":{"srcip":"203.0.113.80","dstip":"103.10.10.5","url":"/f","status":"404"}}
+	]`
+	batch, err := ParseRawAlerts(raw)
+	if err != nil {
+		t.Fatalf("ParseRawAlerts failed: %v", err)
+	}
+	intel := map[string]enrich.IPIntel{
+		"45.155.205.99": {IP: "45.155.205.99", Score: 96, Country: "NL", ReputationSource: "abuseipdb"},
+		"203.0.113.80":  {IP: "203.0.113.80", Score: 12, Country: "US", ReputationSource: "abuseipdb"},
+		"198.51.100.20": {IP: "198.51.100.20", Score: 12, Country: "SG", ReputationSource: "abuseipdb"},
+	}
+
+	ips, ranked := RankAttackerIPs(batch, intel)
+	if len(ips) != 3 {
+		t.Fatalf("expected 3 external attacker IPs (excluding target 103.10.10.5), got %v", ips)
+	}
+	// 1st: highest danger score (45.155.205.99, score 96)
+	// 2nd: tied score 12, higher hits (203.0.113.80, 4 hits vs 198.51.100.20, 2 hits)
+	if ips[0] != "45.155.205.99" || ips[1] != "203.0.113.80" || ips[2] != "198.51.100.20" {
+		t.Fatalf("unexpected ranking order: got %v, want [45.155.205.99 203.0.113.80 198.51.100.20]", ips)
+	}
+	if ranked[1].Hits != 4 || ranked[2].Hits != 2 {
+		t.Fatalf("expected raw pre-dedup hit counts preserved (4, 2), got %d, %d", ranked[1].Hits, ranked[2].Hits)
+	}
+}

@@ -336,10 +336,13 @@ KEWENANGAN & AUDIT WAJIB:
    - Pastikan tetap 2-4 paragraf naratif murni (TANPA bullet points, penomoran, atau sub-heading #).
    - Ringkas URL, endpoint, query string, atau command line panjang menggunakan elipsis (...) sambil mempertahankan parameter/payload kunci.
    - ISOLASI PRIVASI MULTI-TENANT (KRITIS): DILARANG menyebut nama, domain, industri, atau hostname milik tenant lain.
-5. Audit Khusus Section 7 (Rekomendasi KHUSUS Sisi Tenant):
+5. Audit Khusus Section 6 (CIA Triad & Dampak Bisnis WAJIB Lengkap):
+   - Pastikan cia_assessment.confidentiality, integrity, dan availability masing-masing memiliki "level" ("LOW"|"MEDIUM"|"HIGH"|"CRITICAL") DAN "reason" 1-2 kalimat Bahasa Indonesia yang bermakna (DILARANG kosong atau "-").
+   - Pastikan "business_impact_scenario" (skenario jika berhasil tereksploitasi / dampak aktual) dan "remediation_priority" ("P1/P2/P3/P4 - ...") terisi lengkap.
+6. Audit Khusus Section 7 (Rekomendasi KHUSUS Sisi Tenant):
    - Setiap rekomendasi HARUS ditujukan untuk dieksekusi oleh tim IT/Sysadmin TENANT pada server, aplikasi, CMS, firewall/WAF, atau log lokal mereka sendiri.
    - HAPUS saran mengurus/tuning Wazuh SIEM, rule Wazuh, agent Wazuh, atau ossec.conf.
-6. Editorial Bahasa Indonesia Formal-Teknis CSIRT tanpa kalimat meta ("sebagai AI", "draft sebelumnya").
+7. Editorial Bahasa Indonesia Formal-Teknis CSIRT tanpa kalimat meta ("sebagai AI", "draft sebelumnya").
 
 Output WAJIB berupa JSON valid sesuai schema yang ditentukan.
 
@@ -394,7 +397,7 @@ Draft Laporan Saat Ini:
    - ISOLASI MULTI-TENANT: DILARANG menyebut nama, domain, atau hostname milik tenant lain.
 
 5. SECTION 6 — CIA TRIAD & DAMPAK BISNIS ("cia_assessment"):
-   - Tentukan level ("LOW"|"MEDIUM"|"HIGH"|"CRITICAL") dan alasan ringkas (1-2 kalimat) untuk C, I, A, ditambah "business_impact_scenario" dan "remediation_priority" ("P1/P2/P3/P4 - ...").
+   - WAJIB mengisi lengkap seluruh sub-field: "confidentiality", "integrity", dan "availability" masing-masing berupa {"level": "LOW"|"MEDIUM"|"HIGH"|"CRITICAL", "reason": "1-2 kalimat alasan Bahasa Indonesia"}, ditambah "business_impact_scenario" (1-2 kalimat utuh) dan "remediation_priority" ("P1/P2/P3/P4 - ..."). DILARANG mengosongkan atau mengisi hanya "-".
 
 6. SECTION 7 — REKOMENDASI UNTUK TENANT ("recommendations", array 2-5 butir):
    - Ditujukan khusus untuk TIM IT / SYSADMIN / DEVOPS TENANT pada server/aplikasi/firewall mereka sendiri.
