@@ -219,3 +219,97 @@ func TestRankAttackerIPsPrioritizesExternalMaliciousAndHighVolume(t *testing.T) 
 		t.Fatalf("expected raw pre-dedup hit counts preserved (4, 2), got %d, %d", ranked[1].Hits, ranked[2].Hits)
 	}
 }
+
+func TestComposeACADReport_PriorityNormalizationBreakAndMandatoryHash(t *testing.T) {
+	sample := `[{"timestamp":"2026-12-14T10:00:00+07:00","rule":{"id":"31101","level":7,"description":"Web probing"},"agent":{"id":"012","name":"web-sgu-01","ip":"10.20.30.15"},"data":{"srcip":"34.128.104.90","dstip":"10.20.30.15","dstport":"443","url":"/admin","method":"GET","status":"403"}}]`
+	batch, err := ParseRawAlerts(sample)
+	if err != nil {
+		t.Fatalf("ParseRawAlerts failed: %v", err)
+	}
+	clsCtx := ClassifyBatch("sgu", batch, 36)
+	origin := ClassifySourceAddresses(batch.SourceIPs, batch.TargetIPs)
+
+	customHeader := `#SECURITY OPERATIONS CENTER - LEVEL 1 INCIDENT REPORT`
+	// Include older single-newline template shape to verify composer enforces paragraph break before {{remediation_priority}}
+	customBody := `{{workspace_header}}
+
+**1. RINGKASAN INSIDEN**
+
+{{incident_summary}}
+
+**4. {{section4_heading}}**
+**2. INDIKATOR KOMPROMI (IOC)**
+
+| Tipe IoC | Nilai | Negara (ASN) | AbuseIPDB | Keterangan |
+| ----- | ----- | ----- | ----- | ----- |
+{{ioc_rows}}
+
+| * | Catatan: {{threat_intel_note}} |
+| :---- | :---- |
+
+**5. ANALISIS TEKNIS**
+
+{{technical_analysis}}
+
+**6. DAMPAK BISNIS**
+1. Tinjauan CIA Triad
+- *Confidentiality:* [ {{cia_c_level}} ] - {{cia_c_reason}}
+- *Integrity:* [ {{cia_i_level}} ] - {{cia_i_reason}}
+- *Availability:* [ {{cia_a_level}} ] - {{cia_a_reason}}
+
+| {{impact_box_header}} : |
+| :---- |
+| {{business_impact_scenario}} |
+
+2. Prioritas Remediasi
+{{remediation_priority}}
+
+**7. REKOMENDASI & TINDAKAN PERBAIKAN**
+
+| No. | Tindakan Rekomendasi |
+| ----- | ----- |
+{{recommendation_rows}}
+
+**8. KESIMPULAN**
+{{classification}}`
+
+	// AI returned "P3 - Perbaikan preventif terhadap konfigurasi WAF..." without explaining "Medium (Investigasi dan perbaikan terjadwal)"
+	stage3ShortPriority := `{"verdict":{"classification":"True Positive","severity":"Medium","incident_category":"Web Probing","outcome_impact":"Diblokir 403","correlation":"1 IP eksternal"},"case_title":"Web Probing on web-sgu-01","incident_summary":"Terdeteksi probing pada web-sgu-01 oleh 34.128.104.90.","technical_analysis":["Paragraf teknis pertama.","Paragraf teknis kedua."],"cia_assessment":{"confidentiality":{"level":"LOW","reason":"Ditolak 403."},"integrity":{"level":"LOW","reason":"Tidak ada modifikasi."},"availability":{"level":"LOW","reason":"Layanan stabil."},"business_impact_scenario":"Jika berhasil dieksploitasi berpotensi kebocoran konfigurasi.","remediation_priority":"P3 - Perbaikan preventif terhadap konfigurasi WAF dan sanitasi input URI."},"recommendations":["Terapkan aturan WAF yang lebih ketat pada endpoint admin."]}`
+
+	res := ComposeACADReport(ComposeVars{
+		Workspace:        "asoc",
+		TicketNumber:     "ASOC-9999",
+		IRISCaseID:       "9999",
+		OrganizationName: "Swiss German University",
+		LockedSeverity:   "Medium",
+		CaseContext:      clsCtx,
+		Batch:            batch,
+		Origin:           origin,
+		IPIntel: map[string]enrich.IPIntel{
+			"34.128.104.90": {
+				IP:               "34.128.104.90",
+				Score:            36,
+				Country:          "ID",
+				ASN:              "AS396982",
+				ISP:              "Google LLC",
+				ReputationSource: "abuseipdb",
+			},
+		},
+		HeaderTemplate: customHeader,
+		BodyTemplate:   customBody,
+	}, stage3ShortPriority, "")
+
+	wantPriority := "2. Prioritas Remediasi\n\nP3 - Medium (Investigasi dan perbaikan terjadwal) — Perbaikan preventif terhadap konfigurasi WAF dan sanitasi input URI."
+	if !strings.Contains(res.Markdown, wantPriority) {
+		t.Fatalf("expected expanded remediation priority with blank line break:\nwant: %q\ngot:\n%s", wantPriority, res.Markdown)
+	}
+	if !strings.Contains(res.Markdown, "| IPv4 | 34.128.104.90 | Indonesia (AS396982 Google LLC) | 36% [Suspicious / Moderate Risk] | Threat Intel AbuseIPDB: Suspicious / Moderate Risk |") {
+		t.Fatalf("expected n8n-formatted IoC IP row in composed markdown, got:\n%s", res.Markdown)
+	}
+	if !strings.Contains(res.Markdown, "| Hash | Tidak ditemukan indicator terkait | N/A | N/A | N/A |") {
+		t.Fatalf("expected mandatory Hash row in composed markdown, got:\n%s", res.Markdown)
+	}
+	if !strings.Contains(res.Markdown, "Catatan: Reputasi dan geolokasi ditampilkan dari hasil intelligence check; nilai yang tidak tersedia tetap ditandai N/A.") {
+		t.Fatalf("expected n8n threat_intel_note footnote, got:\n%s", res.Markdown)
+	}
+}

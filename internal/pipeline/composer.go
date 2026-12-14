@@ -81,6 +81,9 @@ var (
 	headingPrefixRe        = regexp.MustCompile(`(?m)^\s{0,3}#{1,6}\s*`)
 	extractIPv4Re          = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b`)
 	extractCVERe           = regexp.MustCompile(`(?i)\bCVE-\d{4}-\d{4,7}\b`)
+	priorityCodeLeadRe     = regexp.MustCompile(`(?i)^\s*(P[1-4])\b\s*[-—–:]?\s*(.*)$`)
+	priorityTierLeadRe     = regexp.MustCompile(`(?i)^(Critical|High|Medium|Low)\b(?:\s*\([^)]*\))?\s*[-—–:]?\s*(.*)$`)
+	priorityBreakFixRe     = regexp.MustCompile(`(?m)^(\s*2\.\s*Prioritas Remediasi)[ \t]*\n([^\n])`)
 )
 
 // ParseReportNarrative extracts and validates AIReportNarrative from raw Ollama Stage 2/3 output.
@@ -498,11 +501,12 @@ func ComposeACADReport(vars ComposeVars, stage3Raw, stage2Raw string) ComposeRes
 		terStr(isFP, "Tidak terdapat indikasi kompromi keamanan aktif; dampak terbatas pada kebisingan alert.", "Potensi paparan atau gangguan layanan apabila celah tidak dimitigasi."),
 	)
 	impactScenario := cleanSingleLine(impactScenarioRaw)
-	remPriority := cleanSingleLine(pickMeaningful(
+	remPriorityRaw := cleanSingleLine(pickMeaningful(
 		active.CIAAssessment.RemediationPriority,
 		fb.CIAAssessment.RemediationPriority,
 		"P3 - Medium (Investigasi dan perbaikan terjadwal)",
 	))
+	remPriority := normalizeRemediationPriority(remPriorityRaw, lockedSevUpper, isFP)
 
 	section4Heading := "INDIKATOR SERANGAN & KOMPROMI"
 	ioaSubheading := "INDIKATOR SERANGAN (IOA)"
@@ -514,7 +518,7 @@ func ComposeACADReport(vars ComposeVars, stage3Raw, stage2Raw string) ComposeRes
 		ioaSubheading = "INDIKATOR AKTIVITAS (BUKAN SERANGAN)"
 	}
 
-	threatNote := "Reputasi IP diperkaya melalui IP-Intel (AbuseIPDB & VirusTotal); seluruh indikator ditampilkan dalam format mentah (RAW IP) tanpa defanging."
+	threatNote := "Reputasi dan geolokasi ditampilkan dari hasil intelligence check; nilai yang tidak tersedia tetap ditandai N/A."
 	if vars.CaseContext.AlertCategory == "cve" {
 		threatNote = "Status kerentanan mengikuti data Wazuh dan harus dikonfirmasi terhadap advisory vendor serta hasil rescan setelah remediasi."
 	}
@@ -523,7 +527,7 @@ func ComposeACADReport(vars ComposeVars, stage3Raw, stage2Raw string) ComposeRes
 	detailRows := BuildDetailAlertRows(vars.CaseContext, vars.Batch, vars.Origin)
 	chronoRows := BuildChronologyRows(vars.CaseContext, vars.Batch)
 	ioaRows := BuildIOARows(vars.CaseContext, vars.Batch, classification)
-	iocRows := BuildIOCRows(vars.Batch.SourceIPs, vars.IPIntel, vars.Batch.FileHashes, vars.HashIntel, vars.Origin, classification)
+	iocRows := BuildIOCRows(vars.Batch.SourceIPs, vars.Batch.SourceIPCounts, vars.IPIntel, vars.Batch.FileHashes, vars.HashIntel, vars.Origin, classification)
 	cveAppendix := BuildCVEAppendix(vars.Batch)
 
 	techBody := strings.Join(techParas, "\n\n")
@@ -564,6 +568,9 @@ func ComposeACADReport(vars ComposeVars, stage3Raw, stage2Raw string) ComposeRes
 		"outcome_impact":           escapeTableCellMD(cleanSingleLine(pickMeaningful(active.Verdict.OutcomeImpact, fb.Verdict.OutcomeImpact, "Tercatat pada telemetri log Wazuh"))),
 		"correlation":              escapeTableCellMD(cleanSingleLine(pickMeaningful(active.Verdict.Correlation, fb.Verdict.Correlation, vars.CaseContext.CorrelationSummary))),
 	})
+
+	// Ensure "2. Prioritas Remediasi" always sits on its own paragraph line above the priority explanation.
+	rendered = priorityBreakFixRe.ReplaceAllString(rendered, "$1\n\n$2")
 
 	// Refang any accidental [.] / [:] / hxxp
 	refanged := RefangIndicators(rendered)
@@ -694,6 +701,53 @@ func cleanRecLine(s string) string {
 		cleaned = strings.ToUpper(cleaned[:1]) + cleaned[1:]
 	}
 	return cleaned
+}
+
+func normalizeRemediationPriority(raw, lockedSevUpper string, isFP bool) string {
+	canonMap := map[string]string{
+		"P1": "P1 - Critical (Penanganan dan mitigasi segera)",
+		"P2": "P2 - High (Penanganan prioritas tinggi)",
+		"P3": "P3 - Medium (Investigasi dan perbaikan terjadwal)",
+		"P4": "P4 - Low (Pemantauan dan tuning berkala)",
+	}
+	defaultCode := "P3"
+	switch strings.ToUpper(strings.TrimSpace(lockedSevUpper)) {
+	case "CRITICAL":
+		defaultCode = "P1"
+	case "HIGH":
+		defaultCode = "P2"
+	case "LOW":
+		defaultCode = "P4"
+	}
+	if isFP && defaultCode == "P3" {
+		defaultCode = "P4"
+	}
+
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return canonMap[defaultCode]
+	}
+
+	code := defaultCode
+	rest := trimmed
+	if m := priorityCodeLeadRe.FindStringSubmatch(trimmed); len(m) == 3 {
+		code = strings.ToUpper(m[1])
+		rest = strings.TrimSpace(m[2])
+	}
+
+	canon := nonEmptyStr(canonMap[code], canonMap["P3"])
+	if strings.HasPrefix(strings.ToLower(trimmed), strings.ToLower(canon)) {
+		return trimmed
+	}
+
+	if tm := priorityTierLeadRe.FindStringSubmatch(rest); len(tm) == 3 {
+		rest = strings.TrimSpace(tm[2])
+	}
+	rest = strings.TrimLeft(rest, "-—–: ")
+	if rest == "" || isPlaceholderText(rest) {
+		return canon
+	}
+	return canon + " — " + rest
 }
 
 func cleanCIAReason(s string) string {

@@ -152,7 +152,9 @@ export function renderSafeMarkdownHTML(md: string): string {
         inUL = false;
       }
       if (!inOL) {
-        parts.push('<ol class="list-decimal pl-5 my-1.5 space-y-1 text-sm">');
+        const startNum = Number.parseInt(olMatch[1], 10);
+        const startAttr = Number.isFinite(startNum) && startNum > 1 ? ` start="${startNum}"` : '';
+        parts.push(`<ol${startAttr} class="list-decimal pl-5 my-1.5 space-y-1 text-sm">`);
         inOL = true;
       }
       parts.push(`<li>${renderInline(olMatch[2])}</li>`);

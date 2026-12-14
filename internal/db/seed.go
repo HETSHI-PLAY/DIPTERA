@@ -338,7 +338,7 @@ KEWENANGAN & AUDIT WAJIB:
    - ISOLASI PRIVASI MULTI-TENANT (KRITIS): DILARANG menyebut nama, domain, industri, atau hostname milik tenant lain.
 5. Audit Khusus Section 6 (CIA Triad & Dampak Bisnis WAJIB Lengkap):
    - Pastikan cia_assessment.confidentiality, integrity, dan availability masing-masing memiliki "level" ("LOW"|"MEDIUM"|"HIGH"|"CRITICAL") DAN "reason" 1-2 kalimat Bahasa Indonesia yang bermakna (DILARANG kosong atau "-").
-   - Pastikan "business_impact_scenario" (skenario jika berhasil tereksploitasi / dampak aktual) dan "remediation_priority" ("P1/P2/P3/P4 - ...") terisi lengkap.
+   - Pastikan "business_impact_scenario" (skenario jika berhasil tereksploitasi / dampak aktual) dan "remediation_priority" dalam format lengkap "<Kode & Arti Prioritas> — <alasan kontekstual>", misalnya "P1 - Critical (Penanganan dan mitigasi segera) — ...", "P2 - High (Penanganan prioritas tinggi) — ...", "P3 - Medium (Investigasi dan perbaikan terjadwal) — ...", atau "P4 - Low (Pemantauan dan tuning berkala) — ...".
 6. Audit Khusus Section 7 (Rekomendasi KHUSUS Sisi Tenant):
    - Setiap rekomendasi HARUS ditujukan untuk dieksekusi oleh tim IT/Sysadmin TENANT pada server, aplikasi, CMS, firewall/WAF, atau log lokal mereka sendiri.
    - HAPUS saran mengurus/tuning Wazuh SIEM, rule Wazuh, agent Wazuh, atau ossec.conf.
@@ -397,7 +397,7 @@ Draft Laporan Saat Ini:
    - ISOLASI MULTI-TENANT: DILARANG menyebut nama, domain, atau hostname milik tenant lain.
 
 5. SECTION 6 — CIA TRIAD & DAMPAK BISNIS ("cia_assessment"):
-   - WAJIB mengisi lengkap seluruh sub-field: "confidentiality", "integrity", dan "availability" masing-masing berupa {"level": "LOW"|"MEDIUM"|"HIGH"|"CRITICAL", "reason": "1-2 kalimat alasan Bahasa Indonesia"}, ditambah "business_impact_scenario" (1-2 kalimat utuh) dan "remediation_priority" ("P1/P2/P3/P4 - ..."). DILARANG mengosongkan atau mengisi hanya "-".
+   - WAJIB mengisi lengkap seluruh sub-field: "confidentiality", "integrity", dan "availability" masing-masing berupa {"level": "LOW"|"MEDIUM"|"HIGH"|"CRITICAL", "reason": "1-2 kalimat alasan Bahasa Indonesia"}, ditambah "business_impact_scenario" (1-2 kalimat utuh) dan "remediation_priority" dengan arti tingkat prioritas yang jelas: "P1 - Critical (Penanganan dan mitigasi segera) — <alasan>", "P2 - High (Penanganan prioritas tinggi) — <alasan>", "P3 - Medium (Investigasi dan perbaikan terjadwal) — <alasan>", atau "P4 - Low (Pemantauan dan tuning berkala) — <alasan>". DILARANG hanya menulis kode P1/P2/P3/P4 tanpa arti tingkat prioritas atau "-".
 
 6. SECTION 7 — REKOMENDASI UNTUK TENANT ("recommendations", array 2-5 butir):
    - Ditujukan khusus untuk TIM IT / SYSADMIN / DEVOPS TENANT pada server/aplikasi/firewall mereka sendiri.
@@ -491,6 +491,7 @@ Draft Laporan Saat Ini:
 | {{business_impact_scenario}} |
 
 2. Prioritas Remediasi
+
 {{remediation_priority}}
 
 **7. REKOMENDASI & TINDAKAN PERBAIKAN**
@@ -634,6 +635,56 @@ func seedPrompts(ctx context.Context, pool *pgxpool.Pool) error {
 		_, _ = pool.Exec(ctx, `
 			INSERT INTO pipeline_configs (key, value_json, updated_by)
 			VALUES ('n8n_prompt_parity_v1', '{"applied":true}'::jsonb, 'system_n8n_parity')
+			ON CONFLICT (key) DO NOTHING`)
+	}
+
+	var markerV2 []byte
+	parityV2Applied := pool.QueryRow(ctx, `SELECT value_json FROM pipeline_configs WHERE key = 'n8n_prompt_parity_v2'`).Scan(&markerV2) == nil && len(markerV2) > 0
+	if !parityV2Applied {
+		syncKeys := map[string]bool{
+			"report_template_body":   true,
+			"report_structure_rules": true,
+			"stage3_qwen_revision":   true,
+		}
+		for _, p := range prompts {
+			if !syncKeys[p.Key] {
+				continue
+			}
+			var curVer int
+			var curContent, updatedBy string
+			if err := pool.QueryRow(ctx, `
+				SELECT current_version, content, COALESCE(updated_by,'')
+				FROM prompt_templates WHERE key = $1`, p.Key).Scan(&curVer, &curContent, &updatedBy); err != nil {
+				continue
+			}
+			// Preserve any manual customizations done by operators in Pipeline Studio
+			if updatedBy != "" && updatedBy != "system" && updatedBy != "system_n8n_parity" {
+				continue
+			}
+			if curContent == p.Content {
+				continue
+			}
+			vb, _ := json.Marshal(p.Vars)
+			nextVer := curVer + 1
+			if _, uErr := pool.Exec(ctx, `
+				UPDATE prompt_templates
+				SET title = $1, category = $2, content = $3, variables_json = $4::jsonb,
+				    current_version = $5, updated_by = 'system_n8n_parity', updated_at = NOW()
+				WHERE key = $6`,
+				p.Title, p.Category, p.Content, string(vb), nextVer, p.Key); uErr != nil {
+				return fmt.Errorf("upgrade prompt v2 %s: %w", p.Key, uErr)
+			}
+			if _, vErr := pool.Exec(ctx, `
+				INSERT INTO prompt_template_versions (template_key, version_num, content, change_note, updated_by)
+				VALUES ($1, $2, $3, 'Migrasi parity v2: format Prioritas Remediasi & Section 6', 'system_n8n_parity')
+				ON CONFLICT (template_key, version_num) DO NOTHING`,
+				p.Key, nextVer, p.Content); vErr != nil {
+				return fmt.Errorf("upgrade prompt v2 version %s: %w", p.Key, vErr)
+			}
+		}
+		_, _ = pool.Exec(ctx, `
+			INSERT INTO pipeline_configs (key, value_json, updated_by)
+			VALUES ('n8n_prompt_parity_v2', '{"applied":true}'::jsonb, 'system_n8n_parity')
 			ON CONFLICT (key) DO NOTHING`)
 	}
 	return nil

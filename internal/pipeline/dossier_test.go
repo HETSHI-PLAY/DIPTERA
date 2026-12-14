@@ -155,3 +155,91 @@ func TestBuildCompactEvidenceDossier_N8NIPCappingAndSizeBudget(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildIOCRows_N8NParityOrderingAndMandatoryHashRow(t *testing.T) {
+	ips := []string{"192.168.1.50", "203.0.113.10", "34.128.104.90", "2001:db8::5"}
+	ipCounts := map[string]int{
+		"192.168.1.50":  10,
+		"203.0.113.10":  2,
+		"34.128.104.90": 1,
+		"2001:db8::5":   5,
+	}
+	intel := map[string]enrich.IPIntel{
+		"34.128.104.90": {
+			IP:               "34.128.104.90",
+			Score:            36,
+			Country:          "ID",
+			ASN:              "AS396982",
+			ISP:              "Google LLC",
+			ReputationSource: "abuseipdb",
+		},
+		"203.0.113.10": {
+			IP:               "203.0.113.10",
+			Score:            0,
+			Country:          "US",
+			ASN:              "AS13335",
+			ISP:              "Cloudflare",
+			ReputationSource: "abuseipdb",
+		},
+		"2001:db8::5": {
+			IP:               "2001:db8::5",
+			Score:            92,
+			Country:          "DE",
+			ASN:              "AS24940",
+			ISP:              "Hetzner",
+			ReputationSource: "abuseipdb",
+		},
+	}
+	origin := ClassifySourceAddresses(ips, []string{"10.0.0.5"})
+
+	out := BuildIOCRows(ips, ipCounts, intel, nil, nil, origin, "True Positive")
+	lines := strings.Split(out, "\n")
+	if len(lines) != 5 {
+		t.Fatalf("expected 5 IoC rows (4 IPs + 1 mandatory Hash), got %d:\n%s", len(lines), out)
+	}
+	// Row 0: highest malicious public IP (IPv6 92%)
+	if !strings.HasPrefix(lines[0], "| IPv6 | 2001:db8::5 | Germany (AS24940 Hetzner) | 92% [Malicious / High Risk] | Threat Intel AbuseIPDB: Malicious / High Risk |") {
+		t.Fatalf("unexpected row 0: %s", lines[0])
+	}
+	// Row 1: next public score 36% (Indonesia + Google LLC + Suspicious / Moderate Risk)
+	if !strings.HasPrefix(lines[1], "| IPv4 | 34.128.104.90 | Indonesia (AS396982 Google LLC) | 36% [Suspicious / Moderate Risk] | Threat Intel AbuseIPDB: Suspicious / Moderate Risk |") {
+		t.Fatalf("unexpected row 1: %s", lines[1])
+	}
+	// Row 2: benign public IP 0%
+	if !strings.HasPrefix(lines[2], "| IPv4 | 203.0.113.10 | United States (AS13335 Cloudflare) | 0% [Clean / 0% Abuse Confidence] |") {
+		t.Fatalf("unexpected row 2: %s", lines[2])
+	}
+	// Row 3: internal IP at bottom before Hash
+	if !strings.HasPrefix(lines[3], "| IPv4 | 192.168.1.50 | Internal / Private Network | N/A |") {
+		t.Fatalf("expected internal IP below public IPs, got row 3: %s", lines[3])
+	}
+	// Row 4: mandatory Hash empty row
+	if lines[4] != "| Hash | Tidak ditemukan indicator terkait | N/A | N/A | N/A |" {
+		t.Fatalf("expected mandatory empty Hash row, got: %s", lines[4])
+	}
+}
+
+func TestBuildSSHPortSeparatorsUseCommaSpace(t *testing.T) {
+	batch := BatchParseResult{
+		TotalInput:  4,
+		UniqueCount: 4,
+		DstPorts:    []string{"22", "2222", "2022"},
+		SrcUsers:    []string{"root", "admin"},
+		TargetIPs:   []string{"10.10.10.10"},
+	}
+	ctx := CaseContext{
+		Host:            "ssh-bastion-01",
+		IsSSHBruteForce: true,
+		DominantVector:  "SSH Brute Force",
+	}
+	origin := ClassifySourceAddresses([]string{"185.220.101.1"}, batch.TargetIPs)
+
+	detail := BuildDetailAlertRows(ctx, batch, origin)
+	if !strings.Contains(detail, "sshd (TCP Port 22, 2222, 2022)") || strings.Contains(detail, "22/2222") {
+		t.Fatalf("expected ', ' port separator in detail rows, got:\n%s", detail)
+	}
+	ioa := BuildIOARows(ctx, batch, "True Positive")
+	if !strings.Contains(ioa, "| Layanan Target | TCP 22, 2222, 2022 (OpenSSH Daemon / sshd) |") || strings.Contains(ioa, "22/2222") {
+		t.Fatalf("expected ', ' port separator in IoA rows, got:\n%s", ioa)
+	}
+}

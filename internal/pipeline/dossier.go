@@ -622,7 +622,7 @@ func BuildCompactEvidenceDossier(
 	}
 	if ctx.IsSSHBruteForce {
 		dossier["ssh_auth_patterns"] = map[string]any{
-			"service":         "sshd (TCP/" + nonEmptyStr(strings.Join(batch.DstPorts, ","), "22") + ")",
+			"service":         "sshd (TCP Port " + formatPortList(batch.DstPorts, 15, "22") + ")",
 			"total_events":    batch.TotalInput,
 			"attempted_users": sliceCap(batch.SrcUsers, 20),
 			"dst_ports":       batch.DstPorts,
@@ -743,7 +743,7 @@ func BuildModuleHint(ctx CaseContext, batch BatchParseResult) string {
 			users = "invalid user"
 		}
 		return fmt.Sprintf("\nCATATAN MODUL SSH (WAJIB DIPATUHI):\n- Insiden ini adalah aktivitas AUTENTIKASI / BRUTE-FORCE SSH pada layanan daemon sshd (TCP Port %s).\n- DILARANG KERAS menyebut endpoint web, URL/URI \"/\", HTTP method (GET/POST), kode status HTTP (200/400/404), User-Agent, atau WAF.\n- Fokus analisis pada: akun SSH yang dicoba (%s), Fail2ban/firewall perimeter, PasswordAuthentication no, PermitRootLogin no, serta audit /var/log/auth.log.\n",
-			nonEmptyStr(strings.Join(batch.DstPorts, ","), "22"), users)
+			formatPortList(batch.DstPorts, 15, "22"), users)
 	}
 	return ""
 }
@@ -853,7 +853,7 @@ func BuildDetailAlertRows(ctx CaseContext, batch BatchParseResult, origin Source
 	}
 	if ctx.IsSSHBruteForce {
 		endpointLabel = "Layanan Target"
-		endpointVal = "sshd (TCP Port " + nonEmptyStr(strings.Join(batch.DstPorts, "/"), "22") + ")"
+		endpointVal = "sshd (TCP Port " + formatPortList(batch.DstPorts, 15, "22") + ")"
 		gatewayLabel = "Event Autentikasi SSH"
 		if len(batch.SrcUsers) > 0 {
 			gatewayVal = "Percobaan akun: " + strings.Join(sliceCap(batch.SrcUsers, 8), ", ")
@@ -964,7 +964,7 @@ func BuildChronologyRows(ctx CaseContext, batch BatchParseResult) string {
 		}
 		tgtDisplay := tgtIP
 		if isSSHAlert {
-			p := firstNonEmpty(a.DstPort, strings.Join(batch.DstPorts, "/"), "22")
+			p := firstNonEmpty(a.DstPort, formatPortList(batch.DstPorts, 6, "22"))
 			tgtDisplay = fmt.Sprintf("%s:%s (sshd)", tgtIP, p)
 		} else if strings.TrimSpace(a.DstPort) != "" {
 			tgtDisplay = tgtIP + ":" + strings.TrimSpace(a.DstPort)
@@ -1251,7 +1251,7 @@ func BuildIOARows(ctx CaseContext, batch BatchParseResult, classification string
 	}
 
 	if ctx.IsSSHBruteForce {
-		ports := nonEmptyStr(strings.Join(batch.DstPorts, "/"), "22")
+		ports := formatPortList(batch.DstPorts, 15, "22")
 		users := nonEmptyStr(strings.Join(sliceCap(batch.SrcUsers, 8), ", "), "invalid/root")
 		return strings.Join([]string{
 			fmt.Sprintf("| Layanan Target | TCP %s (OpenSSH Daemon / sshd) | Layanan autentikasi remote SSH yang menjadi target percobaan akses |", escapeTableCellMD(ports)),
@@ -1283,80 +1283,294 @@ func BuildIOARows(ctx CaseContext, batch BatchParseResult, classification string
 	}, "\n")
 }
 
-// BuildIOCRows renders Section 4.2 ("Tipe IoC | Nilai | Negara (ASN) | AbuseIPDB | Keterangan") rows without table header.
-func BuildIOCRows(ips []string, intelMap map[string]enrich.IPIntel, hashes []string, hashIntel map[string]enrich.HashIntel, origin SourceOriginInfo, classification string) string {
+// BuildIOCRows renders Section 4.2 ("Tipe IoC | Nilai | Negara (ASN) | AbuseIPDB | Keterangan") rows
+// matching Alpha Reporter n8n while preserving IPv4/IPv6 distinction, sorting public malicious IPs first,
+// keeping internal/private IPs at the bottom, and always including a Hash row (even when empty).
+func BuildIOCRows(ips []string, ipCounts map[string]int, intelMap map[string]enrich.IPIntel, hashes []string, hashIntel map[string]enrich.HashIntel, origin SourceOriginInfo, classification string) string {
 	isFP := strings.EqualFold(classification, "False Positive")
-	var rows []string
 
+	type iocCandidate struct {
+		ipStr      string
+		ipType     string
+		isInternal bool
+		enriched   bool
+		score      int
+		hits       int
+		intel      enrich.IPIntel
+		meta       SourceOriginMeta
+	}
+
+	seenIPs := map[string]struct{}{}
+	candidates := make([]iocCandidate, 0, len(ips))
 	for _, rawIP := range ips {
-		addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+		trimmed := strings.TrimSpace(rawIP)
+		if trimmed == "" {
+			continue
+		}
+		addr, err := netip.ParseAddr(trimmed)
 		if err != nil {
 			continue
 		}
-		ipStr := addr.Unmap().String()
+		unmapped := addr.Unmap()
+		ipStr := unmapped.String()
+		if _, dup := seenIPs[ipStr]; dup {
+			continue
+		}
+		seenIPs[ipStr] = struct{}{}
+
 		ipType := "IPv4"
-		if addr.Is6() {
+		if unmapped.Is6() {
 			ipType = "IPv6"
 		}
+
 		intel, ok := intelMap[ipStr]
-		geo := "Unknown (N/A)"
-		scoreStr := "0%"
-		note := "Sumber aktivitas terdeteksi pada alert (diverifikasi True Positive oleh analisis SOC)"
-		if isFP {
-			note = "Sumber request teramati (bukan IoC aktif pada klasifikasi False Positive)"
+		if !ok && ipStr != trimmed {
+			intel, ok = intelMap[trimmed]
 		}
-		if ok {
-			geo = fmt.Sprintf("%s (%s)", nonEmptyStr(intel.Country, "Unknown"), nonEmptyStr(intel.ASN, "N/A"))
-			scoreStr = fmt.Sprintf("%d%%", intel.Score)
-			switch intel.ReputationSource {
-			case "private":
-				note = "Internal / RFC-1918"
-			case "cdn_edge":
-				note = "CDN Edge (Non-Origin)"
-			default:
-				if !isFP && intel.Score > 0 {
-					note = fmt.Sprintf("Malicious Score (%s) — %s", intel.ReputationSource, note)
-				} else if intel.ReputationSource == "virustotal" {
-					note = "Verified via VirusTotal — " + note
-				}
+		meta := origin.PerIP[ipStr]
+
+		isInternal := meta.IsInternal || unmapped.IsPrivate() || unmapped.IsLoopback() || unmapped.IsLinkLocalUnicast() || unmapped.IsUnspecified() || intel.ReputationSource == "private"
+		enriched := ok && (intel.ReputationSource != "" || intel.Country != "" || intel.ASN != "" || intel.ISP != "" || intel.Score > 0)
+		hits := 0
+		if ipCounts != nil {
+			hits = ipCounts[ipStr]
+			if hits == 0 && ipStr != trimmed {
+				hits = ipCounts[trimmed]
 			}
 		}
-		if meta, hasMeta := origin.PerIP[ipStr]; hasMeta && meta.IsInternal && meta.Note != "" {
-			note = meta.Note
-		}
-		rows = append(rows, fmt.Sprintf("| %s | %s | %s | %s | %s |", ipType, ipStr, escapeTableCellMD(geo), scoreStr, escapeTableCellMD(note)))
+
+		candidates = append(candidates, iocCandidate{
+			ipStr:      ipStr,
+			ipType:     ipType,
+			isInternal: isInternal,
+			enriched:   enriched,
+			score:      intel.Score,
+			hits:       hits,
+			intel:      intel,
+			meta:       meta,
+		})
 	}
 
+	// Sort: non-internal before internal; among public: score desc -> enriched -> hits desc -> IP asc;
+	// among internal: hits desc -> IP asc.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		a, b := candidates[i], candidates[j]
+		if a.isInternal != b.isInternal {
+			return !a.isInternal
+		}
+		if !a.isInternal {
+			if a.score != b.score {
+				return a.score > b.score
+			}
+			if a.enriched != b.enriched {
+				return a.enriched
+			}
+		}
+		if a.hits != b.hits {
+			return a.hits > b.hits
+		}
+		return a.ipStr < b.ipStr
+	})
+
+	var rows []string
+	ipRowCount := 0
+	for _, c := range candidates {
+		ipRowCount++
+		if c.isInternal {
+			geo := "Internal / Private Network"
+			note := "Internal / RFC-1918"
+			switch c.meta.Kind {
+			case "loopback":
+				geo = "Loopback / Local Host"
+				note = "Loopback / Local Host (request lokal atau reverse proxy)"
+			case "same_subnet":
+				geo = "Internal / Adjacent Network"
+				note = "IP dalam subnet /24 target; bukan sumber eksternal"
+			case "target_self":
+				geo = "Internal / Target Host"
+				note = "IP target sendiri (request lokal)"
+			default:
+				if strings.TrimSpace(c.meta.Note) != "" {
+					note = c.meta.Note
+				}
+			}
+			rows = append(rows, fmt.Sprintf("| %s | %s | %s | N/A | %s |", c.ipType, c.ipStr, escapeTableCellMD(geo), escapeTableCellMD(note)))
+			continue
+		}
+
+		if c.intel.ReputationSource == "cdn_edge" {
+			geo := formatGeoASN(c.intel)
+			cdnName := nonEmptyStr(c.intel.ISP, nonEmptyStr(c.intel.ASN, "CDN"))
+			note := fmt.Sprintf("CDN Edge (%s); sumber asli di header CF-Connecting-IP / X-Forwarded-For", cdnName)
+			rows = append(rows, fmt.Sprintf("| %s | %s | %s | N/A | %s |", c.ipType, c.ipStr, escapeTableCellMD(geo), escapeTableCellMD(note)))
+			continue
+		}
+
+		if c.enriched {
+			geo := formatGeoASN(c.intel)
+			srcLabel := "AbuseIPDB"
+			if strings.EqualFold(c.intel.ReputationSource, "virustotal") {
+				srcLabel = "VirusTotal"
+			}
+			threatLabel := classifyThreatScore(c.intel.Score, true)
+			abuseCell := fmt.Sprintf("%d%% [%s]", c.intel.Score, threatLabel)
+			if srcLabel == "VirusTotal" {
+				abuseCell = fmt.Sprintf("VirusTotal: %d%% [%s]", c.intel.Score, threatLabel)
+			}
+			note := fmt.Sprintf("Threat Intel %s: %s", srcLabel, threatLabel)
+			if isFP {
+				note = "Bukan IoC pada klasifikasi False Positive; tetap dicatat sebagai sumber request"
+			}
+			rows = append(rows, fmt.Sprintf("| %s | %s | %s | %s | %s |", c.ipType, c.ipStr, escapeTableCellMD(geo), abuseCell, escapeTableCellMD(note)))
+			continue
+		}
+
+		note := "External Source IP [Reputation Not Enriched]"
+		if isFP {
+			note = "Bukan IoC pada klasifikasi False Positive; " + note
+		}
+		rows = append(rows, fmt.Sprintf("| %s | %s | External Network | N/A | %s |", c.ipType, c.ipStr, escapeTableCellMD(note)))
+	}
+
+	if ipRowCount == 0 {
+		rows = append(rows, "| IP | Tidak ditemukan indicator terkait | N/A | N/A | N/A |")
+	}
+
+	seenHashes := map[string]struct{}{}
+	hashRowCount := 0
 	for _, rawHash := range hashes {
 		h := strings.ToLower(strings.TrimSpace(rawHash))
 		if h == "" {
 			continue
 		}
+		if _, dup := seenHashes[h]; dup {
+			continue
+		}
+		seenHashes[h] = struct{}{}
+		hashRowCount++
+
 		hi, ok := hashIntel[h]
-		hType := "File"
-		rep := "VirusTotal: 0/0"
-		note := "Observed File Hash"
+		note := "Hash Terdeteksi [VirusTotal Not Enriched]"
 		if ok {
-			if hi.HashType != "" {
-				hType = hi.HashType
-			}
 			if hi.TotalEngines > 0 {
-				rep = fmt.Sprintf("VT: %d/%d", hi.Malicious, hi.TotalEngines)
-			}
-			if hi.Malicious > 0 {
-				note = fmt.Sprintf("VirusTotal: %d malicious (%s)", hi.Malicious, nonEmptyStr(hi.MeaningfulName, "sample"))
+				note = fmt.Sprintf("VirusTotal Detections: %d/%d", hi.Malicious, hi.TotalEngines)
+				if hi.MeaningfulName != "" {
+					note += " (" + hi.MeaningfulName + ")"
+				}
 			} else if hi.MeaningfulName != "" {
-				note = fmt.Sprintf("File: %s (%s)", hi.MeaningfulName, hi.Source)
+				note = fmt.Sprintf("File: %s (%s)", hi.MeaningfulName, nonEmptyStr(hi.Source, "VirusTotal"))
 			}
 		}
-		rows = append(rows, fmt.Sprintf("| Hash (%s) | %s | - | %s | %s |", hType, h, rep, escapeTableCellMD(note)))
+		rows = append(rows, fmt.Sprintf("| Hash | %s | N/A | N/A | %s |", h, escapeTableCellMD(note)))
 	}
 
-	if len(rows) == 0 {
-		rows = append(rows, "| IP | Tidak ditemukan indicator terkait | N/A | N/A | Event internal/sistem tanpa sumber IP eksternal |")
+	if hashRowCount == 0 {
 		rows = append(rows, "| Hash | Tidak ditemukan indicator terkait | N/A | N/A | N/A |")
 	}
+
 	return strings.Join(rows, "\n")
+}
+
+func formatPortList(ports []string, maxShow int, fallback string) string {
+	if maxShow <= 0 {
+		maxShow = 15
+	}
+	seen := map[string]struct{}{}
+	clean := make([]string, 0, len(ports))
+	for _, raw := range ports {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			continue
+		}
+		if _, ok := seen[p]; ok {
+			continue
+		}
+		seen[p] = struct{}{}
+		clean = append(clean, p)
+	}
+	if len(clean) == 0 {
+		return fallback
+	}
+	if len(clean) <= maxShow {
+		return strings.Join(clean, ", ")
+	}
+	return fmt.Sprintf("%s (+%d lainnya)", strings.Join(clean[:maxShow], ", "), len(clean)-maxShow)
+}
+
+func classifyThreatScore(score int, enriched bool) string {
+	if !enriched {
+		return "Not Enriched"
+	}
+	if score >= 70 {
+		return "Malicious / High Risk"
+	}
+	if score >= 20 {
+		return "Suspicious / Moderate Risk"
+	}
+	if score == 0 {
+		return "Clean / 0% Abuse Confidence"
+	}
+	return "Low Reported Abuse Score"
+}
+
+var countryCodeMap = map[string]string{
+	"AD": "Andorra", "AE": "United Arab Emirates", "AF": "Afghanistan", "AL": "Albania", "AM": "Armenia",
+	"AO": "Angola", "AR": "Argentina", "AT": "Austria", "AU": "Australia", "AUS": "Australia", "AZ": "Azerbaijan",
+	"BA": "Bosnia and Herzegovina", "BD": "Bangladesh", "BE": "Belgium", "BG": "Bulgaria", "BH": "Bahrain",
+	"BO": "Bolivia", "BR": "Brazil", "BRA": "Brazil", "BY": "Belarus", "CA": "Canada", "CAN": "Canada",
+	"CH": "Switzerland", "CL": "Chile", "CN": "China", "CHN": "China", "CO": "Colombia", "CR": "Costa Rica",
+	"CY": "Cyprus", "CZ": "Czechia", "DE": "Germany", "DEU": "Germany", "DK": "Denmark", "DO": "Dominican Republic",
+	"DZ": "Algeria", "EC": "Ecuador", "EE": "Estonia", "EG": "Egypt", "ES": "Spain", "FI": "Finland",
+	"FR": "France", "FRA": "France", "GB": "United Kingdom", "GBR": "United Kingdom", "GE": "Georgia", "GR": "Greece",
+	"HK": "Hong Kong", "HR": "Croatia", "HU": "Hungary", "ID": "Indonesia", "IDN": "Indonesia", "IE": "Ireland",
+	"IL": "Israel", "IN": "India", "IND": "India", "IQ": "Iraq", "IR": "Iran", "IS": "Iceland", "IT": "Italy",
+	"JP": "Japan", "JPN": "Japan", "KE": "Kenya", "KH": "Cambodia", "KR": "South Korea", "KOR": "South Korea",
+	"KW": "Kuwait", "KZ": "Kazakhstan", "LA": "Laos", "LK": "Sri Lanka", "LT": "Lithuania", "LU": "Luxembourg",
+	"LV": "Latvia", "MA": "Morocco", "MD": "Moldova", "MK": "North Macedonia", "MM": "Myanmar", "MN": "Mongolia",
+	"MO": "Macau", "MX": "Mexico", "MY": "Malaysia", "MYS": "Malaysia", "NG": "Nigeria", "NL": "Netherlands",
+	"NLD": "Netherlands", "NO": "Norway", "NP": "Nepal", "NZ": "New Zealand", "OM": "Oman", "PA": "Panama",
+	"PE": "Peru", "PH": "Philippines", "PK": "Pakistan", "PL": "Poland", "PT": "Portugal", "QA": "Qatar",
+	"RO": "Romania", "RS": "Serbia", "RU": "Russia", "RUS": "Russia", "SA": "Saudi Arabia", "SE": "Sweden",
+	"SG": "Singapore", "SGP": "Singapore", "SI": "Slovenia", "SK": "Slovakia", "TH": "Thailand", "THA": "Thailand",
+	"TN": "Tunisia", "TR": "Turkey", "TUR": "Turkey", "TW": "Taiwan", "TWN": "Taiwan", "UA": "Ukraine",
+	"UK": "United Kingdom", "US": "United States", "USA": "United States", "UY": "Uruguay", "UZ": "Uzbekistan",
+	"VE": "Venezuela", "VN": "Vietnam", "VNM": "Vietnam", "ZA": "South Africa",
+}
+
+func fullCountryName(codeOrName string) string {
+	trimmed := strings.TrimSpace(codeOrName)
+	if trimmed == "" || strings.EqualFold(trimmed, "unknown") || strings.EqualFold(trimmed, "n/a") {
+		return "Unknown"
+	}
+	if full, ok := countryCodeMap[strings.ToUpper(trimmed)]; ok {
+		return full
+	}
+	return trimmed
+}
+
+func formatGeoASN(intel enrich.IPIntel) string {
+	country := fullCountryName(intel.Country)
+	asn := strings.TrimSpace(intel.ASN)
+	isp := strings.TrimSpace(intel.ISP)
+
+	var detail string
+	switch {
+	case asn != "" && isp != "":
+		if strings.Contains(strings.ToLower(asn), strings.ToLower(isp)) {
+			detail = asn
+		} else if strings.Contains(strings.ToLower(isp), strings.ToLower(asn)) {
+			detail = isp
+		} else {
+			detail = asn + " " + isp
+		}
+	case asn != "":
+		detail = asn
+	case isp != "":
+		detail = isp
+	default:
+		detail = "N/A"
+	}
+	return fmt.Sprintf("%s (%s)", country, detail)
 }
 
 // BuildCVEAppendix renders 100% unique CVEs table for Section 5 when CVE findings exist.

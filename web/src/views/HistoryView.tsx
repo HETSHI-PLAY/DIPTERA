@@ -58,10 +58,12 @@ export function HistoryView({
   const [pdfOpen, setPdfOpen] = useState(false);
   const [copyingLogId, setCopyingLogId] = useState<string | null>(null);
   const [drawerMoreOpen, setDrawerMoreOpen] = useState(false);
+  const [showAllDrawerIPs, setShowAllDrawerIPs] = useState(false);
   const drawerMoreRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     setDrawerMoreOpen(false);
+    setShowAllDrawerIPs(false);
   }, [drawerEntry?.id]);
 
   useEffect(() => {
@@ -547,9 +549,13 @@ export function HistoryView({
             </div>
 
             {drawerIPChips.length > 0 && (
-              <div className="flex flex-wrap items-center gap-1.5">
+              <div
+                className={`flex flex-wrap items-center gap-1.5 ${
+                  showAllDrawerIPs ? 'max-h-36 overflow-y-auto overscroll-contain pr-1' : ''
+                }`}
+              >
                 <span className="text-xs text-[var(--muted)] mr-1">Indikator IP:</span>
-                {drawerIPChips.map((chip) => {
+                {(showAllDrawerIPs ? drawerIPChips : drawerIPChips.slice(0, 5)).map((chip) => {
                   const metaBadge = [
                     typeof chip.abuseScore === 'number' && chip.abuseScore > 0 ? `${chip.abuseScore}%` : '',
                     typeof chip.hits === 'number' && chip.hits > 1 ? `${chip.hits}x` : '',
@@ -577,6 +583,15 @@ export function HistoryView({
                     </button>
                   );
                 })}
+                {drawerIPChips.length > 5 && (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllDrawerIPs((v) => !v)}
+                    className="inline-flex items-center font-mono-tabular text-xs px-2.5 py-0.5 rounded-full border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] hover:opacity-90 font-semibold transition-opacity"
+                  >
+                    {showAllDrawerIPs ? 'Ringkas (Top 5)' : `Tampilkan semua (+${drawerIPChips.length - 5})`}
+                  </button>
+                )}
               </div>
             )}
 

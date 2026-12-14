@@ -101,6 +101,7 @@ export function ApprovalView({
   const [cancelTargetId, setCancelTargetId] = useState<string | null>(null);
   const [purgeOpen, setPurgeOpen] = useState(false);
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
+  const [showAllIPs, setShowAllIPs] = useState(false);
   const moreMenuRef = useRef<HTMLDivElement>(null);
 
   const studioQ = useQuery({ queryKey: ['studio-overview'], queryFn: getStudioOverview });
@@ -166,6 +167,7 @@ export function ApprovalView({
 
   useEffect(() => {
     setMoreMenuOpen(false);
+    setShowAllIPs(false);
   }, [selectedId]);
 
   useEffect(() => {
@@ -428,7 +430,7 @@ export function ApprovalView({
             {detailQ.error instanceof Error ? detailQ.error.message : 'Gagal sinkron detail terbaru — menampilkan cache daftar.'}
           </div>
         )}
-        <div className="p-4 border-b border-[var(--line)] bg-[var(--surface-2)] space-y-2.5">
+        <div className="p-4 border-b border-[var(--line)] bg-[var(--surface-2)] space-y-2.5 shrink-0">
           {(() => {
             const irisHref = buildIrisCaseUrl(irisBaseUrl, detail.irisCaseId);
             const showCancelAction = detail.status !== 'approved' && detail.status !== 'cancelled';
@@ -673,9 +675,13 @@ export function ApprovalView({
         </div>
 
         {ipChips.length > 0 && (
-          <div className="px-4 py-2 border-b border-[var(--line)] flex flex-wrap items-center gap-1.5">
+          <div
+            className={`px-4 py-2 border-b border-[var(--line)] flex flex-wrap items-center gap-1.5 shrink-0 ${
+              showAllIPs ? 'max-h-36 overflow-y-auto overscroll-contain' : ''
+            }`}
+          >
             <span className="text-xs text-[var(--muted)] mr-1">Indikator IP:</span>
-            {ipChips.map((chip) => {
+            {(showAllIPs ? ipChips : ipChips.slice(0, 5)).map((chip) => {
               const metaBadge = [
                 typeof chip.abuseScore === 'number' && chip.abuseScore > 0 ? `${chip.abuseScore}%` : '',
                 typeof chip.hits === 'number' && chip.hits > 1 ? `${chip.hits}x` : '',
@@ -703,27 +709,38 @@ export function ApprovalView({
                 </button>
               );
             })}
+            {ipChips.length > 5 && (
+              <button
+                type="button"
+                onClick={() => setShowAllIPs((v) => !v)}
+                className="inline-flex items-center font-mono-tabular text-xs px-2.5 py-0.5 rounded-full border border-[var(--ws-accent-line)] bg-[var(--ws-accent-soft)] text-[var(--ws-accent-text)] hover:opacity-90 font-semibold transition-opacity"
+              >
+                {showAllIPs ? 'Ringkas (Top 5)' : `Tampilkan semua (+${ipChips.length - 5})`}
+              </button>
+            )}
           </div>
         )}
 
         {editing ? (
-          <div className="p-4 flex-1">
+          <div className={`p-4 ${enlarged ? 'flex-1 min-h-0 overflow-y-auto overscroll-contain flex flex-col' : ''}`}>
             <textarea
               rows={enlarged ? 24 : 16}
               value={draftMD}
               onChange={(e) => setDraftMD(e.target.value)}
-              className="w-full p-3 rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] font-mono-tabular text-xs"
+              className={`w-full p-3 rounded-lg border border-[var(--line-strong)] bg-[var(--bg)] font-mono-tabular text-xs ${
+                enlarged ? 'flex-1 min-h-[280px]' : ''
+              }`}
             />
           </div>
         ) : (
           <div
-            className={`p-5 overflow-y-auto ${enlarged ? 'flex-1' : 'max-h-[460px]'}`}
+            className={`p-5 overflow-y-auto overscroll-contain ${enlarged ? 'flex-1 min-h-0' : 'max-h-[460px]'}`}
             dangerouslySetInnerHTML={{ __html: renderSafeMarkdownHTML(mdText) }}
           />
         )}
 
         {isActionable && (
-          <div className="p-4 border-t border-[var(--line)] bg-[var(--surface-2)] space-y-2.5">
+          <div className="p-4 border-t border-[var(--line)] bg-[var(--surface-2)] space-y-2.5 shrink-0">
             {isExpiredStatus && (
               <div className="px-3 py-2 rounded-lg border border-[var(--amber-line)] bg-[var(--amber-bg)] text-xs text-[var(--amber)]">
                 Case ini melewati batas deadline (Kedaluwarsa). IRIS case tidak dihapus otomatis — Anda masih dapat menyetujui, menolak, merevisi, atau menghapusnya manual via Hapus Case (3FA).
@@ -1195,7 +1212,7 @@ export function ApprovalView({
             </div>
 
             {/* Detail Pane */}
-            <div className="lg:col-span-8 bg-[var(--surface)] flex flex-col">{renderDetailContent()}</div>
+            <div className="lg:col-span-8 bg-[var(--surface)] flex flex-col min-h-0">{renderDetailContent()}</div>
           </div>
         )}
       </SectionCard>
