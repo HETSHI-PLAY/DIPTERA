@@ -345,8 +345,11 @@ func handleQueueRetry(deps Dependencies) http.HandlerFunc {
 			return
 		}
 		if !ok {
-			writeError(w, &auth.APIError{Status: http.StatusNotFound, Message: "Job tidak ditemukan atau tidak berstatus failed/cancelled"})
+			writeError(w, &auth.APIError{Status: http.StatusNotFound, Message: "Job tidak ditemukan atau tidak berstatus failed/cancelled/queued"})
 			return
+		}
+		if deps.Worker != nil {
+			deps.Worker.Kick()
 		}
 		if deps.SSE != nil {
 			deps.SSE.Publish("queue.updated", map[string]any{"retriedRunId": id})

@@ -62,10 +62,15 @@ type Pipeline3StageInput struct {
 	Stage2Prompt        string
 	Stage2Builder       func(threatIntent string) string
 	Stage2Format        any
-	Stage3System        string
-	Stage3Builder       func(draftMarkdown string) string
-	Stage3Format        any
-	SandboxDraft        string
+	Stage3System         string
+	Stage3Builder        func(draftMarkdown string) string
+	Stage3Format         any
+	CachedStage1Output   string
+	CachedStage2Output   string
+	OverrideStage1Prompt string
+	OverrideStage2Prompt string
+	OverrideStage3Prompt string
+	SandboxDraft         string
 	SandboxStage2Output string
 	SandboxStage3Output string
 	OnStage             func(StageOutcome)
@@ -107,8 +112,14 @@ func Run3Stage(ctx context.Context, sched *GPUScheduler, client *OllamaClient, i
 		if in.OnStage != nil {
 			in.OnStage(st1)
 		}
+	} else if strings.TrimSpace(in.CachedStage1Output) != "" {
+		res.ThreatIntent = in.CachedStage1Output
 	} else {
-		st1, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_1", in.Stage1, in.Stage1System, in.Stage1Prompt, nil, in.SandboxMode, in.ForceLiveAI, `{"attacker_intent":{"actor_typology_and_tooling":{"profile_archetype":"Automated Web Vulnerability Scanner","probable_toolchain":"Unknown","sophistication":"automated_tool"},"operational_motive":{"primary_objective":"Probing layanan target","intended_impact":"Enumerasi kerentanan","targeting_strategy":"opportunistic"},"attack_methodology":{"technique_summary":"Automated scanning","payload_characteristics":["Probe request"],"behavioral_indicators":["Automated probe"]},"targeted_assets_and_paths":["/"],"tailored_recommendations":["Perketat WAF dan rate-limit pada gateway tenant."],"confidence_assessment":{"level":"medium","basis":"Observed in log telemetry"}}}`)
+		prompt1 := in.Stage1Prompt
+		if strings.TrimSpace(in.OverrideStage1Prompt) != "" {
+			prompt1 = in.OverrideStage1Prompt
+		}
+		st1, err := callStageWithOptionalFailover(ctx, client, in.PrimaryGPU, in.FallbackGPU, "ai_stage_1", in.Stage1, in.Stage1System, prompt1, nil, in.SandboxMode, in.ForceLiveAI, `{"attacker_intent":{"actor_typology_and_tooling":{"profile_archetype":"Automated Web Vulnerability Scanner","probable_toolchain":"Unknown","sophistication":"automated_tool"},"operational_motive":{"primary_objective":"Probing layanan target","intended_impact":"Enumerasi kerentanan","targeting_strategy":"opportunistic"},"attack_methodology":{"technique_summary":"Automated scanning","payload_characteristics":["Probe request"],"behavioral_indicators":["Automated probe"]},"targeted_assets_and_paths":["/"],"tailored_recommendations":["Perketat WAF dan rate-limit pada gateway tenant."],"confidence_assessment":{"level":"medium","basis":"Observed in log telemetry"}}}`)
 		res.Stages = append(res.Stages, st1)
 		if in.OnStage != nil {
 			in.OnStage(st1)
@@ -134,9 +145,14 @@ func Run3Stage(ctx context.Context, sched *GPUScheduler, client *OllamaClient, i
 			in.OnStage(st2)
 		}
 		draft = in.SandboxDraft
+	} else if strings.TrimSpace(in.CachedStage2Output) != "" {
+		draft = in.CachedStage2Output
+		res.Stage2Output = in.CachedStage2Output
 	} else {
 		var prompt2 string
-		if in.Stage2Builder != nil {
+		if strings.TrimSpace(in.OverrideStage2Prompt) != "" {
+			prompt2 = in.OverrideStage2Prompt
+		} else if in.Stage2Builder != nil {
 			prompt2 = in.Stage2Builder(res.ThreatIntent)
 		} else {
 			prompt2 = strings.ReplaceAll(in.Stage2Prompt, "{{red_sage_intent}}", nonEmptyOr(res.ThreatIntent, "Tidak ada profil intent tambahan."))
@@ -175,7 +191,12 @@ func Run3Stage(ctx context.Context, sched *GPUScheduler, client *OllamaClient, i
 		return res, nil
 	}
 
-	prompt3 := in.Stage3Builder(draft)
+	var prompt3 string
+	if strings.TrimSpace(in.OverrideStage3Prompt) != "" {
+		prompt3 = in.OverrideStage3Prompt
+	} else if in.Stage3Builder != nil {
+		prompt3 = in.Stage3Builder(draft)
+	}
 	sbStage3 := nonEmptyOr(in.SandboxStage3Output, draft)
 	var fmt3 any
 	if in.Stage3.JSONMode {

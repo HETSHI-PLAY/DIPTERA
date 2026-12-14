@@ -11,6 +11,7 @@ import (
 	"github.com/HETSHI-PLAY/diptera/internal/audit"
 	"github.com/HETSHI-PLAY/diptera/internal/auth"
 	"github.com/HETSHI-PLAY/diptera/internal/delivery"
+	"github.com/HETSHI-PLAY/diptera/internal/pipeline"
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
 )
@@ -23,37 +24,41 @@ func handleRunDetail(deps Dependencies) http.HandlerFunc {
 		runID := chi.URLParam(r, "id")
 
 		var detail struct {
-			ID             string         `json:"id"`
-			Workspace      string         `json:"workspace"`
-			Mode           string         `json:"mode"`
-			Tenant         string         `json:"tenant"`
-			TicketNumber   string         `json:"ticketNumber"`
-			IRISCaseID     string         `json:"irisCaseId"`
-			CaseName       string         `json:"caseName,omitempty"`
-			Classification string         `json:"classification,omitempty"`
-			Severity       string         `json:"severity,omitempty"`
-			GPUHostID      string         `json:"gpuHostId"`
-			Status         string         `json:"status"`
-			CurrentStep    string         `json:"currentStep"`
-			IsDryRun       bool           `json:"isDryRun"`
-			ErrorSummary   string         `json:"errorSummary,omitempty"`
-			ReportMarkdown string         `json:"reportMarkdown,omitempty"`
-			CreatedByName  string         `json:"createdByName,omitempty"`
-			CreatedAt      time.Time      `json:"createdAt"`
-			UpdatedAt      time.Time      `json:"updatedAt"`
-			ParsedContext  map[string]any `json:"parsedContext,omitempty"`
+			ID                  string         `json:"id"`
+			Workspace           string         `json:"workspace"`
+			Mode                string         `json:"mode"`
+			Tenant              string         `json:"tenant"`
+			TicketNumber        string         `json:"ticketNumber"`
+			IRISCaseID          string         `json:"irisCaseId"`
+			CaseName            string         `json:"caseName,omitempty"`
+			Classification      string         `json:"classification,omitempty"`
+			Severity            string         `json:"severity,omitempty"`
+			GPUHostID           string         `json:"gpuHostId"`
+			Status              string         `json:"status"`
+			CurrentStep         string         `json:"currentStep"`
+			IsDryRun            bool           `json:"isDryRun"`
+			ErrorSummary        string         `json:"errorSummary,omitempty"`
+			RawAlert            string         `json:"rawAlert,omitempty"`
+			ReportMarkdown      string         `json:"reportMarkdown,omitempty"`
+			StageModelsSnapshot map[string]any `json:"stageModelsSnapshot,omitempty"`
+			CreatedByName       string         `json:"createdByName,omitempty"`
+			CreatedAt           time.Time      `json:"createdAt"`
+			UpdatedAt           time.Time      `json:"updatedAt"`
+			ParsedContext       map[string]any `json:"parsedContext,omitempty"`
 		}
-		var ctxRaw []byte
+		var ctxRaw, snapRaw []byte
 		err := deps.Pool.QueryRow(r.Context(), `
 			SELECT id, workspace, mode, COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
 			       COALESCE(case_name,''), COALESCE(classification,''), COALESCE(severity,''), COALESCE(gpu_host_id,''),
 			       status, COALESCE(current_step,''), is_dry_run, COALESCE(error_summary,''),
-			       COALESCE(report_markdown,''), COALESCE(created_by_name,''), parsed_context_json, created_at, updated_at
+			       COALESCE(raw_alert,''), COALESCE(report_markdown,''), stage_models_snapshot,
+			       COALESCE(created_by_name,''), parsed_context_json, created_at, updated_at
 			FROM pipeline_runs WHERE id = $1`, runID).Scan(
 			&detail.ID, &detail.Workspace, &detail.Mode, &detail.Tenant, &detail.TicketNumber, &detail.IRISCaseID,
 			&detail.CaseName, &detail.Classification, &detail.Severity, &detail.GPUHostID,
 			&detail.Status, &detail.CurrentStep, &detail.IsDryRun, &detail.ErrorSummary,
-			&detail.ReportMarkdown, &detail.CreatedByName, &ctxRaw, &detail.CreatedAt, &detail.UpdatedAt,
+			&detail.RawAlert, &detail.ReportMarkdown, &snapRaw,
+			&detail.CreatedByName, &ctxRaw, &detail.CreatedAt, &detail.UpdatedAt,
 		)
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
@@ -65,6 +70,10 @@ func handleRunDetail(deps Dependencies) http.HandlerFunc {
 		}
 		if len(ctxRaw) > 0 {
 			_ = json.Unmarshal(ctxRaw, &detail.ParsedContext)
+		}
+		if len(snapRaw) > 0 {
+			_ = json.Unmarshal(snapRaw, &detail.StageModelsSnapshot)
+			delete(detail.StageModelsSnapshot, "_retry")
 		}
 
 		// Step logs
@@ -116,11 +125,17 @@ func handleRunDetail(deps Dependencies) http.HandlerFunc {
 			}
 		}
 
+		var failsafeState any
+		if deps.Worker != nil {
+			failsafeState = deps.Worker.GetFailsafeState(r.Context())
+		}
+
 		writeJSON(w, http.StatusOK, map[string]any{
 			"run":              detail,
 			"steps":            steps,
 			"deliveryChannels": channels,
 			"approval":         approvalObj,
+			"failsafe":         failsafeState,
 		})
 	}
 }
@@ -132,11 +147,20 @@ func handleRunRetryStep(deps Dependencies) http.HandlerFunc {
 		}
 		runID := chi.URLParam(r, "id")
 		var body struct {
-			StepKey string `json:"stepKey"`
+			StepKey             string                             `json:"stepKey"`
+			ResumeQueue         *bool                              `json:"resumeQueue"`
+			OverrideRawAlert    string                             `json:"overrideRawAlert"`
+			OverridePrompt      string                             `json:"overridePrompt"`
+			OverrideStageConfig *pipeline.RetryStageConfigOverride `json:"overrideStageConfig"`
 		}
 		_ = decodeJSON(w, r, &body, defaultMaxBodyBytes)
 
 		user := auth.UserFromContext(r.Context())
+		var actorID, actorName string
+		if user != nil {
+			actorID = user.ID
+			actorName = user.DisplayName
+		}
 		if strings.HasPrefix(body.StepKey, "delivery_") && deps.Delivery != nil {
 			channel := strings.TrimPrefix(body.StepKey, "delivery_")
 			res, err := deps.Delivery.RetryChannel(r.Context(), runID, channel)
@@ -150,7 +174,7 @@ func handleRunRetryStep(deps Dependencies) http.HandlerFunc {
 			}
 			if deps.Audit != nil {
 				_ = deps.Audit.Record(r.Context(), audit.Entry{
-					ActorID: user.ID, ActorName: user.DisplayName,
+					ActorID: actorID, ActorName: actorName,
 					Action: "run.step_retried", ResourceType: "pipeline_run", ResourceID: runID,
 					After: map[string]any{"stepKey": body.StepKey, "status": res.Status}, IPAddress: clientIP(r),
 				})
@@ -159,7 +183,14 @@ func handleRunRetryStep(deps Dependencies) http.HandlerFunc {
 			return
 		}
 
-		res, err := deps.Worker.RetryFromFailedStep(r.Context(), runID, body.StepKey)
+		res, err := deps.Worker.RetryFromFailedStep(r.Context(), runID, pipeline.RetryStepOptions{
+			StepKey:             body.StepKey,
+			ActorName:           actorName,
+			ResumeQueue:         body.ResumeQueue,
+			OverrideRawAlert:    body.OverrideRawAlert,
+			OverridePrompt:      body.OverridePrompt,
+			OverrideStageConfig: body.OverrideStageConfig,
+		})
 		if err != nil {
 			if errors.Is(err, pgx.ErrNoRows) {
 				writeError(w, &auth.APIError{Status: http.StatusNotFound, Message: "Pipeline run tidak ditemukan"})
@@ -170,14 +201,23 @@ func handleRunRetryStep(deps Dependencies) http.HandlerFunc {
 		}
 		if deps.Audit != nil {
 			_ = deps.Audit.Record(r.Context(), audit.Entry{
-				ActorID: user.ID, ActorName: user.DisplayName,
+				ActorID: actorID, ActorName: actorName,
 				Action: "run.step_retried", ResourceType: "pipeline_run", ResourceID: runID,
-				After: map[string]any{"retriedStep": res.RetriedStep, "resumedDirectly": res.ResumedDirectly, "status": res.Status},
+				After: map[string]any{
+					"retriedStep":     res.RetriedStep,
+					"resumedDirectly": res.ResumedDirectly,
+					"queueResumed":    res.QueueResumed,
+					"status":          res.Status,
+				},
 				IPAddress: clientIP(r),
 			})
 		}
 		if deps.Console != nil {
-			deps.Console.Log("info", "pipeline", "Retried pipeline run "+runID, map[string]any{"step": res.RetriedStep, "resumedDirectly": res.ResumedDirectly})
+			deps.Console.Log("info", "pipeline", "Retried pipeline run "+runID, map[string]any{
+				"step":            res.RetriedStep,
+				"resumedDirectly": res.ResumedDirectly,
+				"queueResumed":    res.QueueResumed,
+			})
 		}
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "result": res})
 	}

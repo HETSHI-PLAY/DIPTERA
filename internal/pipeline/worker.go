@@ -312,6 +312,18 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 
 	isAborted := func() bool { return ctx.Err() != nil }
 
+	var resumeFromStep, overridePrompt string
+	if retryRaw, ok := run.StageOverride["_retry"].(map[string]any); ok {
+		if s, ok := retryRaw["resumeFromStep"].(string); ok {
+			resumeFromStep = strings.TrimSpace(s)
+		}
+		if p, ok := retryRaw["overridePrompt"].(string); ok {
+			overridePrompt = strings.TrimSpace(p)
+		}
+		delete(run.StageOverride, "_retry")
+		_, _ = w.pool.Exec(ctx, `UPDATE pipeline_runs SET stage_models_snapshot = COALESCE(stage_models_snapshot, '{}'::jsonb) - '_retry' WHERE id = $1`, run.ID)
+	}
+
 	repeatOpts := ResolveRepeatOptions(run.Workspace, run.Mode, run.RepeatRaw)
 	runDry := run.IsDryRun || w.isSandbox()
 	stageEnabled := w.loadStageEnabledMap(ctx)
@@ -496,19 +508,44 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 	stage2System := "Kamu adalah Analis SOC Senior ACAD CSIRT. Analisis Evidence Dossier secara mendalam dan bebas menggunakan penalaranmu sendiri untuk menentukan verdict (True Positive / False Positive), severity WAJIB mengikuti locked_wazuh_severity dari alert Wazuh (dilarang diubah), penilaian CIA Triad (level, alasan, skenario dampak, prioritas remediasi), judul case, ringkasan 5W+1H, analisis teknis mendalam, rekomendasi operasional, serta kesimpulan dalam Bahasa Indonesia formal CSIRT. Output wajib JSON valid sesuai schema."
 	stage3System := "Kamu adalah Auditor & Editor Senior CSIRT independen untuk ACAD CSIRT. Audit draft laporan Fase 2 terhadap Evidence Dossier objektif, pastikan RAW IP tetap utuh tanpa defang, severity tetap terkunci sesuai alert Wazuh, rekomendasi khusus untuk sisi tenant, dan keluarkan JSON valid sesuai schema."
 
+	var cachedStage1, cachedStage2 string
+	switch resumeFromStep {
+	case "ai_stage_2":
+		cachedStage1 = w.loadLatestStepOutput(ctx, run.ID, "ai_stage_1")
+	case "ai_stage_3":
+		cachedStage1 = w.loadLatestStepOutput(ctx, run.ID, "ai_stage_1")
+		cachedStage2 = w.loadLatestStepOutput(ctx, run.ID, "ai_stage_2")
+	}
+	var ovPrompt1, ovPrompt2, ovPrompt3 string
+	if overridePrompt != "" {
+		switch resumeFromStep {
+		case "ai_stage_1":
+			ovPrompt1 = overridePrompt
+		case "ai_stage_2":
+			ovPrompt2 = overridePrompt
+		case "ai_stage_3":
+			ovPrompt3 = overridePrompt
+		}
+	}
+
 	forceLiveAI, _ := run.StageOverride["forceLiveAi"].(bool)
 	aiRes, aiErr := ai.Run3Stage(ctx, w.sched, w.ollama, ai.Pipeline3StageInput{
-		PrimaryGPU:   primaryGPU,
-		FallbackGPU:  fallbackGPU,
-		AlertType:    caseCtx.AlertType,
-		SandboxMode:  runDry,
-		ForceLiveAI:  forceLiveAI,
-		Stage1:       st1Cfg,
-		Stage2:       st2Cfg,
-		Stage3:       st3Cfg,
-		Stage1Prompt: prompt1,
-		Stage2System: stage2System,
-		Stage2Format: reportSchema,
+		PrimaryGPU:           primaryGPU,
+		FallbackGPU:          fallbackGPU,
+		AlertType:            caseCtx.AlertType,
+		SandboxMode:          runDry,
+		ForceLiveAI:          forceLiveAI,
+		Stage1:               st1Cfg,
+		Stage2:               st2Cfg,
+		Stage3:               st3Cfg,
+		Stage1Prompt:         prompt1,
+		Stage2System:         stage2System,
+		Stage2Format:         reportSchema,
+		CachedStage1Output:   cachedStage1,
+		CachedStage2Output:   cachedStage2,
+		OverrideStage1Prompt: ovPrompt1,
+		OverrideStage2Prompt: ovPrompt2,
+		OverrideStage3Prompt: ovPrompt3,
 		Stage2Builder: func(threatIntent string) string {
 			_, dossierStr = BuildCompactEvidenceDossier(orgName, caseCtx, batch, originInfo, ipIntelMap, hashIntelMap, cveMap, threatIntent)
 			return RenderTemplate(prompts["stage2_report_synthesis"], map[string]string{
@@ -919,10 +956,28 @@ func (w *Worker) recordStep(ctx context.Context, runID, stepKey, status string, 
 			run_id, step_key, attempt, status, duration_ms, gpu_used, model_used,
 			tokens_per_sec, input_redacted_json, prompt_sent, raw_output, error_message
 		)
-		VALUES ($1, $2, 1, $3, $4, NULLIF($5,''), NULLIF($6,''), $7, $8::jsonb, NULLIF($9,''), NULLIF($10,''), NULLIF($11,''))`,
+		VALUES (
+			$1, $2,
+			COALESCE((SELECT MAX(attempt) FROM pipeline_step_logs WHERE run_id = $1 AND step_key = $2), 0) + 1,
+			$3, $4, NULLIF($5,''), NULLIF($6,''), $7, $8::jsonb, NULLIF($9,''), NULLIF($10,''), NULLIF($11,'')
+		)`,
 		runID, stepKey, status, durMS, gpuUsed, modelUsed, tokPerSec,
 		inputJSON, crypto.RedactString(promptSent), crypto.RedactString(rawOut), crypto.RedactString(errMsg),
 	)
+}
+
+func (w *Worker) loadLatestStepOutput(ctx context.Context, runID, stepKey string) string {
+	if w == nil || w.pool == nil {
+		return ""
+	}
+	var out string
+	_ = w.pool.QueryRow(ctx, `
+		SELECT COALESCE(raw_output,'')
+		FROM pipeline_step_logs
+		WHERE run_id = $1 AND step_key = $2 AND status IN ('ok', 'sandbox_simulated')
+		ORDER BY id DESC
+		LIMIT 1`, runID, stepKey).Scan(&out)
+	return strings.TrimSpace(out)
 }
 
 func (w *Worker) loadGPUHosts(ctx context.Context, gpuID string) (ai.GPUHost, *ai.GPUHost) {
@@ -1171,38 +1226,72 @@ func (w *Worker) computeApprovalDeadline(ctx context.Context) time.Time {
 	return target
 }
 
+// RetryStageConfigOverride overrides one AI stage's runtime parameters (and optional GPU host) on retry.
+type RetryStageConfigOverride struct {
+	Model       string   `json:"model,omitempty"`
+	NumCtx      int      `json:"numCtx,omitempty"`
+	NumPredict  int      `json:"numPredict,omitempty"`
+	Temperature *float64 `json:"temperature,omitempty"`
+	GPUHostID   string   `json:"gpuHostId,omitempty"`
+}
+
+// RetryStepOptions configures a targeted step retry, including optional input/prompt/model overrides.
+type RetryStepOptions struct {
+	StepKey             string                    `json:"stepKey"`
+	ActorName           string                    `json:"-"`
+	ResumeQueue         *bool                     `json:"resumeQueue,omitempty"`
+	OverrideRawAlert    string                    `json:"overrideRawAlert,omitempty"`
+	OverridePrompt      string                    `json:"overridePrompt,omitempty"`
+	OverrideStageConfig *RetryStageConfigOverride `json:"overrideStageConfig,omitempty"`
+}
+
 // RetryStepResult describes how a failed run was resumed.
 type RetryStepResult struct {
 	RunID           string `json:"runId"`
 	RetriedStep     string `json:"retriedStep"`
 	Status          string `json:"status"`
 	ResumedDirectly bool   `json:"resumedDirectly"`
+	QueueResumed    bool   `json:"queueResumed"`
+}
+
+func stageSnapshotKeyForStep(stepKey string) string {
+	switch strings.TrimSpace(stepKey) {
+	case "ai_stage_1":
+		return "stage1"
+	case "ai_stage_2":
+		return "stage2"
+	case "ai_stage_3":
+		return "stage3"
+	default:
+		return ""
+	}
 }
 
 // RetryFromFailedStep resumes a failed pipeline run cleanly without duplicating DFIR-IRIS cases.
-func (w *Worker) RetryFromFailedStep(ctx context.Context, runID, requestedStep string) (RetryStepResult, error) {
+func (w *Worker) RetryFromFailedStep(ctx context.Context, runID string, opts RetryStepOptions) (RetryStepResult, error) {
 	if w == nil || w.pool == nil {
 		return RetryStepResult{}, errors.New("worker not initialized")
 	}
 
-	var ws, mode, tenant, ticket, irisID, status, md, cls, sev, caseName, curStep, createdByID, createdByName string
+	var ws, mode, tenant, ticket, irisID, status, md, cls, sev, caseName, curStep, gpuHostID, createdByID, createdByName string
 	var runDry bool
-	var repRaw, ctxRaw []byte
+	var repRaw, ctxRaw, snapRaw []byte
 	err := w.pool.QueryRow(ctx, `
 		SELECT workspace, mode, COALESCE(tenant,''), COALESCE(ticket_number,''), COALESCE(iris_case_id,''),
 		       status, COALESCE(report_markdown,''), COALESCE(classification,''), COALESCE(severity,''),
-		       COALESCE(case_name,''), COALESCE(current_step,''), is_dry_run, COALESCE(created_by_user_id,''), COALESCE(created_by_name,''),
-		       repeat_options_json, parsed_context_json
+		       COALESCE(case_name,''), COALESCE(current_step,''), COALESCE(gpu_host_id,'a30'), is_dry_run,
+		       COALESCE(created_by_user_id,''), COALESCE(created_by_name,''),
+		       repeat_options_json, parsed_context_json, stage_models_snapshot
 		FROM pipeline_runs WHERE id = $1`, runID).Scan(
-		&ws, &mode, &tenant, &ticket, &irisID, &status, &md, &cls, &sev, &caseName, &curStep,
-		&runDry, &createdByID, &createdByName, &repRaw, &ctxRaw,
+		&ws, &mode, &tenant, &ticket, &irisID, &status, &md, &cls, &sev, &caseName, &curStep, &gpuHostID,
+		&runDry, &createdByID, &createdByName, &repRaw, &ctxRaw, &snapRaw,
 	)
 	if err != nil {
 		return RetryStepResult{}, err
 	}
 	effectiveDry := runDry || w.isSandbox()
 
-	targetStep := strings.TrimSpace(requestedStep)
+	targetStep := strings.TrimSpace(opts.StepKey)
 	if targetStep == "" {
 		var failedStep string
 		_ = w.pool.QueryRow(ctx, `
@@ -1211,6 +1300,7 @@ func (w *Worker) RetryFromFailedStep(ctx context.Context, runID, requestedStep s
 			ORDER BY id DESC LIMIT 1`, runID).Scan(&failedStep)
 		targetStep = nonEmptyStr(failedStep, curStep)
 	}
+	shouldResume := opts.ResumeQueue == nil || *opts.ResumeQueue
 
 	if targetStep == "iris_update_summary" && strings.TrimSpace(md) != "" && strings.TrimSpace(irisID) != "" && w.iris != nil {
 		start := time.Now()
@@ -1285,25 +1375,123 @@ func (w *Worker) RetryFromFailedStep(ctx context.Context, runID, requestedStep s
 		if !repeatOpts.RequireApproval && w.delivery != nil {
 			_ = w.delivery.DeliverRun(ctx, runID)
 		}
+		queueResumed := false
+		if shouldResume && w.GetFailsafeState(ctx).Halted {
+			if _, rErr := w.ResumeQueue(ctx, nonEmptyStr(opts.ActorName, "operator")); rErr == nil {
+				queueResumed = true
+			}
+		}
 		if w.sseHub != nil {
 			w.sseHub.Publish("queue.updated", map[string]any{"runId": runID, "status": finalStatus, "irisCaseId": irisID})
 		}
-		return RetryStepResult{RunID: runID, RetriedStep: targetStep, Status: finalStatus, ResumedDirectly: true}, nil
+		return RetryStepResult{RunID: runID, RetriedStep: targetStep, Status: finalStatus, ResumedDirectly: true, QueueResumed: queueResumed}, nil
+	}
+
+	snap := map[string]any{}
+	if len(snapRaw) > 0 {
+		_ = json.Unmarshal(snapRaw, &snap)
+	}
+	if snap == nil {
+		snap = map[string]any{}
+	}
+
+	effectiveResumeStep := targetStep
+	trimmedRawAlert := strings.TrimSpace(opts.OverrideRawAlert)
+	hasRawAlertOverride := trimmedRawAlert != ""
+	if hasRawAlertOverride {
+		fp := db.ComputeAlertFingerprint(trimmedRawAlert)
+		if _, uErr := w.pool.Exec(ctx, `
+			UPDATE pipeline_runs
+			SET raw_alert = $1, alert_fingerprint = $2, updated_at = NOW()
+			WHERE id = $3`, trimmedRawAlert, fp, runID); uErr != nil {
+			return RetryStepResult{}, uErr
+		}
+		effectiveResumeStep = "parse_alert"
+	}
+
+	hasStageOverride := false
+	nextGPU := gpuHostID
+	if opts.OverrideStageConfig != nil {
+		if g := strings.ToLower(strings.TrimSpace(opts.OverrideStageConfig.GPUHostID)); g != "" {
+			nextGPU = g
+			hasStageOverride = true
+		}
+		if stageKey := stageSnapshotKeyForStep(effectiveResumeStep); stageKey != "" {
+			stMap := map[string]any{}
+			if existing, ok := snap[stageKey].(map[string]any); ok {
+				for k, v := range existing {
+					stMap[k] = v
+				}
+			}
+			if m := strings.TrimSpace(opts.OverrideStageConfig.Model); m != "" {
+				stMap["model"] = m
+				hasStageOverride = true
+			}
+			if opts.OverrideStageConfig.NumCtx > 0 {
+				stMap["numCtx"] = opts.OverrideStageConfig.NumCtx
+				hasStageOverride = true
+			}
+			if opts.OverrideStageConfig.NumPredict > 0 {
+				stMap["numPredict"] = opts.OverrideStageConfig.NumPredict
+				hasStageOverride = true
+			}
+			if opts.OverrideStageConfig.Temperature != nil {
+				stMap["temperature"] = *opts.OverrideStageConfig.Temperature
+				hasStageOverride = true
+			}
+			snap[stageKey] = stMap
+		}
+	}
+
+	trimmedPrompt := strings.TrimSpace(opts.OverridePrompt)
+	hasPromptOverride := trimmedPrompt != "" && stageSnapshotKeyForStep(effectiveResumeStep) != ""
+	retryMeta := map[string]any{"resumeFromStep": effectiveResumeStep}
+	if hasPromptOverride {
+		retryMeta["overridePrompt"] = trimmedPrompt
+	}
+	snap["_retry"] = retryMeta
+
+	snapBytes, err := json.Marshal(snap)
+	if err != nil {
+		return RetryStepResult{}, err
 	}
 
 	if _, err := w.pool.Exec(ctx, `
 		UPDATE pipeline_runs
-		SET status = 'queued', current_step = 'retry_queued', error_summary = NULL,
-		    locked_by = NULL, lease_expires_at = NULL, updated_at = NOW()
-		WHERE id = $1`, runID); err != nil {
+		SET gpu_host_id = $1,
+		    stage_models_snapshot = $2::jsonb,
+		    status = 'queued',
+		    current_step = 'retry_queued',
+		    error_summary = NULL,
+		    locked_by = NULL,
+		    lease_expires_at = NULL,
+		    finished_at = NULL,
+		    queue_dismissed_at = NULL,
+		    updated_at = NOW()
+		WHERE id = $3`, nonEmptyStr(nextGPU, "a30"), string(snapBytes), runID); err != nil {
 		return RetryStepResult{}, err
 	}
-	w.recordStep(ctx, runID, "retry_scheduled", "ok", 0, "", "", 0, map[string]any{"targetStep": targetStep, "previousStatus": status}, "", "requeued", "")
-	w.Kick()
+	w.recordStep(ctx, runID, "retry_scheduled", "ok", 0, nonEmptyStr(nextGPU, "a30"), "", 0, map[string]any{
+		"targetStep":          effectiveResumeStep,
+		"previousStatus":      status,
+		"hasPromptOverride":   hasPromptOverride,
+		"hasRawAlertOverride": hasRawAlertOverride,
+		"hasStageOverride":    hasStageOverride,
+	}, "", "requeued", "")
+
+	queueResumed := false
+	if shouldResume && w.GetFailsafeState(ctx).Halted {
+		if _, rErr := w.ResumeQueue(ctx, nonEmptyStr(opts.ActorName, "operator")); rErr == nil {
+			queueResumed = true
+		}
+	}
+	if !queueResumed {
+		w.Kick()
+	}
 	if w.sseHub != nil {
 		w.sseHub.Publish("queue.updated", map[string]any{"runId": runID, "status": "queued"})
 	}
-	return RetryStepResult{RunID: runID, RetriedStep: targetStep, Status: "queued", ResumedDirectly: false}, nil
+	return RetryStepResult{RunID: runID, RetriedStep: effectiveResumeStep, Status: "queued", ResumedDirectly: false, QueueResumed: queueResumed}, nil
 }
 
 func (w *Worker) resolveTenantCustomerID(ctx context.Context, workspace, tenant string, fallback int) int {

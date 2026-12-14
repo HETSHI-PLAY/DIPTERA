@@ -389,12 +389,13 @@ func CancelQueueRun(ctx context.Context, pool *pgxpool.Pool, runID string) (*Can
 	return &d, true, nil
 }
 
-// RetryQueueRun requeues a failed or cancelled job.
+// RetryQueueRun requeues a failed, cancelled, or already-queued job idempotently.
 func RetryQueueRun(ctx context.Context, pool *pgxpool.Pool, runID string) (bool, error) {
 	tag, err := pool.Exec(ctx, `
 		UPDATE pipeline_runs
-		SET status = 'queued', error_summary = NULL, finished_at = NULL, queue_dismissed_at = NULL, updated_at = NOW()
-		WHERE id = $1 AND status IN ('failed', 'cancelled')`, runID)
+		SET status = 'queued', error_summary = NULL, locked_by = NULL, lease_expires_at = NULL,
+		    finished_at = NULL, queue_dismissed_at = NULL, updated_at = NOW()
+		WHERE id = $1 AND status IN ('failed', 'cancelled', 'queued')`, runID)
 	return tag.RowsAffected() > 0, err
 }
 

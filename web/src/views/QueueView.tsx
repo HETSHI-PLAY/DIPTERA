@@ -483,6 +483,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
     mutationFn: retryRun,
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['queue'] });
+      void qc.invalidateQueries({ queryKey: ['run-detail'] });
       onToast('success', 'Job dimasukkan ulang ke antrean');
     },
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal retry job'),
@@ -492,6 +493,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
     mutationFn: resumeQueue,
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['queue'] });
+      void qc.invalidateQueries({ queryKey: ['run-detail'] });
       onToast('success', 'Antrean dilanjutkan kembali');
     },
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal melanjutkan antrean'),
@@ -504,6 +506,7 @@ export function QueueView({ workspace, isAdmin, sandboxMode, onInspectRun, onIns
     },
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ['queue'] });
+      void qc.invalidateQueries({ queryKey: ['run-detail'] });
       onToast('success', 'Job diulang & antrean dilanjutkan');
     },
     onError: (err) => onToast('error', err instanceof Error ? err.message : 'Gagal mengulang & melanjutkan antrean'),

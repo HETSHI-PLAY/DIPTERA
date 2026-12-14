@@ -338,10 +338,11 @@ export interface ApprovalListResult {
 }
 
 export interface RunDetailResponse {
-  run: PipelineRunSummary & { reportMarkdown?: string; parsedContext?: Record<string, unknown> };
+  run: PipelineRunSummary & { rawAlert?: string; reportMarkdown?: string; parsedContext?: Record<string, unknown> };
   steps: StepLogItem[];
   deliveryChannels: DeliveryChannelState[];
   approval?: ApprovalItem | null;
+  failsafe?: QueueFailsafeState;
 }
 
 export interface ActorSearchResponse {
@@ -747,10 +748,40 @@ export const purgeQueue = (workspace: string, confirmPhrase: string) =>
     body: JSON.stringify({ workspace, confirmPhrase }),
   });
 
+export interface RetryStepPayload {
+  stepKey?: string;
+  resumeQueue?: boolean;
+  overrideRawAlert?: string;
+  overridePrompt?: string;
+  overrideStageConfig?: {
+    model?: string;
+    numCtx?: number;
+    numPredict?: number;
+    temperature?: number;
+    gpuHostId?: string;
+  };
+}
+
+export interface RetryStepResponse {
+  ok: boolean;
+  result?: {
+    runId: string;
+    retriedStep: string;
+    status: string;
+    resumedDirectly: boolean;
+    queueResumed: boolean;
+  };
+}
+
 export const getRunDetail = (id: string) => request<RunDetailResponse>(`/api/runs/${id}`);
 export const getRunSteps = (id: string) => request<{ runId: string; items: StepLogItem[] }>(`/api/runs/${id}/steps`);
-export const retryRunStep = (id: string, stepKey = '') =>
-  request<{ ok: boolean }>(`/api/runs/${id}/retry-step`, { method: 'POST', body: JSON.stringify({ stepKey }) });
+export const retryRunStep = (id: string, payload: string | RetryStepPayload = '') => {
+  const body: RetryStepPayload = typeof payload === 'string' ? { stepKey: payload } : payload;
+  return request<RetryStepResponse>(`/api/runs/${id}/retry-step`, {
+    method: 'POST',
+    body: JSON.stringify(body),
+  });
+};
 export const getRunDelivery = (id: string) =>
   request<{ runId: string; items: DeliveryChannelState[] }>(`/api/runs/${id}/delivery`);
 export const retryDeliveryChannel = (runId: string, channel: string) =>
