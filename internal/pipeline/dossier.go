@@ -463,29 +463,92 @@ func BuildCompactEvidenceDossier(
 		gatewayResp = strings.Join(statusParts, ", ")
 	}
 
-	maliciousIPs := []map[string]any{}
-	cleanIPs := []map[string]any{}
+	type scoredIP struct {
+		score       int
+		hits        int
+		ip          string
+		isMalicious bool
+		entry       map[string]any
+	}
+	var allCandidates []scoredIP
+	maxAbuseScore := 0
 	for _, ip := range origin.All {
 		intel, ok := ipIntel[ip]
+		hits := batch.SourceIPCounts[ip]
 		entry := map[string]any{
-			"ip":      ip,
-			"origin":  origin.PerIP[ip].Kind,
-			"score":   0,
-			"country": "Unknown",
-			"asn":     "N/A",
+			"ip":     ip,
+			"origin": origin.PerIP[ip].Kind,
+			"score":  0,
 		}
+		if hits > 0 {
+			entry["hits"] = hits
+		}
+		isMalicious := false
 		if ok {
 			entry["score"] = intel.Score
-			entry["country"] = nonEmptyStr(intel.Country, "Unknown")
-			entry["asn"] = nonEmptyStr(intel.ASN, "N/A")
-			entry["isp"] = intel.ISP
-			entry["source"] = intel.ReputationSource
+			if intel.Score > maxAbuseScore {
+				maxAbuseScore = intel.Score
+			}
+			if c := strings.TrimSpace(intel.Country); c != "" {
+				entry["country"] = c
+			}
+			if a := strings.TrimSpace(intel.ASN); a != "" {
+				entry["asn"] = a
+			}
+			if isp := strings.TrimSpace(intel.ISP); isp != "" {
+				entry["isp"] = truncateStr(isp, 64)
+			}
+			if src := strings.TrimSpace(intel.ReputationSource); src != "" {
+				entry["source"] = src
+			}
+			isMalicious = intel.Score >= 50 || (intel.ReputationSource == "virustotal" && intel.Score > 0)
 		}
-		if ok && intel.Score > 0 {
-			maliciousIPs = append(maliciousIPs, entry)
-		} else {
-			cleanIPs = append(cleanIPs, entry)
+		allCandidates = append(allCandidates, scoredIP{
+			score:       intel.Score,
+			hits:        hits,
+			ip:          ip,
+			isMalicious: isMalicious,
+			entry:       entry,
+		})
+	}
+	sort.SliceStable(allCandidates, func(i, j int) bool {
+		if allCandidates[i].score != allCandidates[j].score {
+			return allCandidates[i].score > allCandidates[j].score
 		}
+		if allCandidates[i].hits != allCandidates[j].hits {
+			return allCandidates[i].hits > allCandidates[j].hits
+		}
+		return allCandidates[i].ip < allCandidates[j].ip
+	})
+
+	allIPEntries := make([]map[string]any, 0, len(allCandidates))
+	maliciousOnly := make([]map[string]any, 0, len(allCandidates))
+	for _, c := range allCandidates {
+		allIPEntries = append(allIPEntries, c.entry)
+		if c.isMalicious {
+			maliciousOnly = append(maliciousOnly, c.entry)
+		}
+	}
+
+	const maxPromptMaliciousIPs = 25
+	maliciousCapped := sliceCapMap(maliciousOnly, maxPromptMaliciousIPs)
+	ipIntelSummary := map[string]any{
+		"total_unique_ips":          len(origin.All),
+		"public_ip_count":           len(origin.External),
+		"internal_ip_count":         len(origin.Internal),
+		"malicious_ip_count_gte_50": len(maliciousOnly),
+		"max_abuse_score":           maxAbuseScore,
+		"malicious_ips":             maliciousCapped,
+		"note":                      "Seluruh 100% daftar IP beserta enrichment AbuseIPDB/VirusTotal/ASN sudah otomatis ditampilkan lengkap pada Tabel IoC (Section 4) oleh sistem.",
+	}
+	if len(maliciousOnly) > len(maliciousCapped) {
+		ipIntelSummary["additional_malicious_ips_in_ioc_table"] = len(maliciousOnly) - len(maliciousCapped)
+	}
+	if len(maliciousOnly) == 0 && len(allIPEntries) > 0 {
+		ipIntelSummary["top_non_malicious_ips"] = sliceCapMap(allIPEntries, 6)
+	}
+	if strings.TrimSpace(origin.Notes) != "" {
+		ipIntelSummary["origin_notes"] = truncateStr(origin.Notes, 400)
 	}
 
 	var samples []map[string]any
@@ -537,15 +600,11 @@ func BuildCompactEvidenceDossier(
 	}
 
 	dossier := map[string]any{
-		"incident_metadata": meta,
-		"ip_intelligence_summary": map[string]any{
-			"total_source_ips": len(origin.All),
-			"malicious_ips":    maliciousIPs,
-			"other_ips":        cleanIPs,
-			"origin_notes":     origin.Notes,
-		},
-		"priority_alert_samples": samples,
+		"incident_metadata":       meta,
+		"ip_intelligence_summary": ipIntelSummary,
+		"priority_alert_samples":  samples,
 	}
+	var httpPatterns map[string]any
 	if len(batch.HTTPMethods) > 0 || len(batch.Endpoints) > 0 || len(batch.UserAgents) > 0 {
 		shortUAs := make([]string, 0, len(batch.UserAgents))
 		for _, ua := range sliceCap(batch.UserAgents, 6) {
@@ -553,12 +612,13 @@ func BuildCompactEvidenceDossier(
 				shortUAs = append(shortUAs, s)
 			}
 		}
-		dossier["http_patterns"] = map[string]any{
+		httpPatterns = map[string]any{
 			"methods":             batch.HTTPMethods,
 			"endpoints_sample":    sliceCap(batch.Endpoints, 15),
 			"status_distribution": gatewayResp,
 			"user_agents":         shortUAs,
 		}
+		dossier["http_patterns"] = httpPatterns
 	}
 	if ctx.IsSSHBruteForce {
 		dossier["ssh_auth_patterns"] = map[string]any{
@@ -569,9 +629,9 @@ func BuildCompactEvidenceDossier(
 		}
 	}
 	if len(batch.CVEs) > 0 {
-		cveRows := make([]map[string]any, 0, len(batch.CVEs))
+		cveRows := make([]map[string]any, 0, min(10, len(batch.CVEs)))
 		for i, cve := range batch.CVEs {
-			if i >= 20 {
+			if i >= 10 {
 				break
 			}
 			ci := cveIntel[cve]
@@ -587,28 +647,88 @@ func BuildCompactEvidenceDossier(
 		}
 	}
 	if len(hashIntel) > 0 {
-		dossier["file_hashes"] = hashIntel
+		hashKeys := make([]string, 0, len(hashIntel))
+		for k := range hashIntel {
+			hashKeys = append(hashKeys, k)
+		}
+		sort.Strings(hashKeys)
+		if len(hashKeys) > 10 {
+			hashKeys = hashKeys[:10]
+		}
+		cappedHashes := make(map[string]enrich.HashIntel, len(hashKeys))
+		for _, k := range hashKeys {
+			cappedHashes[k] = hashIntel[k]
+		}
+		dossier["file_hashes"] = cappedHashes
+		if len(hashIntel) > len(cappedHashes) {
+			dossier["total_file_hashes"] = len(hashIntel)
+		}
 	}
 	if strings.TrimSpace(phase1Intent) != "" && ctx.AlertCategory == "attack" {
 		if parsedIntent, ok := parseSimpleJSONMap(phase1Intent); ok {
-			dossier["phase1_mapreduce_intent_analysis"] = parsedIntent
+			if pb, err := json.Marshal(parsedIntent); err == nil && len(pb) <= 2000 {
+				dossier["phase1_mapreduce_intent_analysis"] = parsedIntent
+			} else {
+				dossier["phase1_mapreduce_intent_analysis"] = truncateStr(phase1Intent, 1800)
+			}
 		} else {
-			dossier["phase1_mapreduce_intent_analysis"] = truncateStr(phase1Intent, 2000)
+			dossier["phase1_mapreduce_intent_analysis"] = truncateStr(phase1Intent, 1800)
 		}
 	}
 
+	const maxCompactDossierChars = 15000
 	b, _ := json.Marshal(dossier)
 	serialized := string(b)
-	if len(serialized) > 15000 {
+
+	// Pass 1: compact alert samples (matching n8n Build IRIS Markdown Prompt.js)
+	if len(serialized) > maxCompactDossierChars {
 		for i := range samples {
 			if fl, ok := samples[i]["full_log"].(string); ok {
 				samples[i]["full_log"] = truncateStr(fl, 220)
 			}
+			if ep, ok := samples[i]["endpoint"].(string); ok {
+				samples[i]["endpoint"] = truncateStr(ep, 160)
+			}
 		}
-		dossier["priority_alert_samples"] = sliceCapMap(samples, 5)
+		samples = sliceCapMap(samples, 5)
+		dossier["priority_alert_samples"] = samples
 		b, _ = json.Marshal(dossier)
 		serialized = string(b)
 	}
+
+	// Pass 2: shrink malicious_ips to 12 when payload still exceeds 15KB
+	if len(serialized) > maxCompactDossierChars && len(maliciousCapped) > 12 {
+		maliciousCapped = maliciousCapped[:12]
+		ipIntelSummary["malicious_ips"] = maliciousCapped
+		ipIntelSummary["additional_malicious_ips_in_ioc_table"] = len(maliciousOnly) - len(maliciousCapped)
+		b, _ = json.Marshal(dossier)
+		serialized = string(b)
+	}
+
+	// Pass 3: aggressive compaction if payload still exceeds 15KB
+	if len(serialized) > maxCompactDossierChars {
+		for i := range samples {
+			if fl, ok := samples[i]["full_log"].(string); ok {
+				samples[i]["full_log"] = truncateStr(fl, 140)
+			}
+		}
+		samples = sliceCapMap(samples, 3)
+		dossier["priority_alert_samples"] = samples
+		if len(maliciousCapped) > 8 {
+			maliciousCapped = maliciousCapped[:8]
+			ipIntelSummary["malicious_ips"] = maliciousCapped
+			ipIntelSummary["additional_malicious_ips_in_ioc_table"] = len(maliciousOnly) - len(maliciousCapped)
+		}
+		if httpPatterns != nil {
+			httpPatterns["endpoints_sample"] = sliceCap(batch.Endpoints, 8)
+		}
+		if _, hasPhase1 := dossier["phase1_mapreduce_intent_analysis"]; hasPhase1 {
+			dossier["phase1_mapreduce_intent_analysis"] = truncateStr(phase1Intent, 1000)
+		}
+		b, _ = json.Marshal(dossier)
+		serialized = string(b)
+	}
+
 	return dossier, serialized
 }
 

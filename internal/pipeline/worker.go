@@ -547,11 +547,16 @@ func (w *Worker) executeRun(parentCtx context.Context, run claimedRun) {
 		OverrideStage2Prompt: ovPrompt2,
 		OverrideStage3Prompt: ovPrompt3,
 		Stage2Builder: func(threatIntent string) string {
-			_, dossierStr = BuildCompactEvidenceDossier(orgName, caseCtx, batch, originInfo, ipIntelMap, hashIntelMap, cveMap, threatIntent)
-			return RenderTemplate(prompts["stage2_report_synthesis"], map[string]string{
+			stage2Tpl := prompts["stage2_report_synthesis"]
+			dossierIntent := threatIntent
+			if strings.Contains(stage2Tpl, "{{red_sage_intent}}") {
+				dossierIntent = ""
+			}
+			_, dossierStr = BuildCompactEvidenceDossier(orgName, caseCtx, batch, originInfo, ipIntelMap, hashIntelMap, cveMap, dossierIntent)
+			return RenderTemplate(stage2Tpl, map[string]string{
 				"report_structure_rules": reportRules,
 				"module_hint":            moduleHint,
-				"red_sage_intent":        nonEmptyStr(threatIntent, "Tidak ada profil intent tambahan."),
+				"red_sage_intent":        truncateStr(nonEmptyStr(threatIntent, "Tidak ada profil intent tambahan."), 2200),
 				"evidence_dossier":       dossierStr,
 				"locked_severity":        lockedSevUpper,
 				"locked_classification":  caseCtx.Classification,
