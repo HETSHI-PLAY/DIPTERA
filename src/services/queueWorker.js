@@ -8,6 +8,16 @@
 
 const crypto = require('node:crypto');
 
+function normQueueWs(w) {
+  const s = String(w || '').trim().toLowerCase();
+  if (s === 'soc' || s === 'poc' || s === 'asoc') return s;
+  return 'asoc';
+}
+
+function isMecopteraJob(j) {
+  return Boolean(j && (j.readonly || j.sourceEngine === 'mecoptera' || String(j.id || '').startsWith('run_')));
+}
+
 function joinUrl(base, path) {
   const b = String(base || '').replace(/\/+$/, '');
   const p = String(path || '').replace(/^\/+/, '');
@@ -130,10 +140,10 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
   }
 
   function resolveRoutingConfig(job, effSettings) {
-    const ws = job.workspace === 'soc' ? 'soc' : 'asoc';
+    const ws = normQueueWs(job.workspace);
     const gpuProfile = job.gpuProfile === 'gtx' ? 'gtx' : 'a30';
     const templateProfile = job.templateProfile === 'soc' || ws === 'soc' ? 'soc' : 'asoc';
-    const wsSet = effSettings.workspaces[ws] || {};
+    const wsSet = effSettings.workspaces[ws] || effSettings.workspaces.asoc || {};
     const asocSet = effSettings.workspaces.asoc || {};
     const gpuUrls = effSettings.gpuUrls || {};
     const defaultGpuUrl = gpuProfile === 'gtx'
@@ -146,7 +156,7 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
     // Gunakan endpoint Alpha Reporter terpadu bila tersedia agar mix & match (ASOC/SOC x A30/GTX) berfungsi penuh,
     // kecuali SOC secara eksplisit diarahkan ke form non-Job-Creator kustom.
     const isLegacyCharlieForm = ws === 'soc' && String(wsSet.formPath || '').trim() === 'Job-Creator';
-    const useAlphaUnified = !job.payload?.forceLegacyCharlie && (ws === 'asoc' || isLegacyCharlieForm || !wsSet.formPath || String(wsSet.formPath).trim() === String(asocSet.formPath || 'alpha-form').trim());
+    const useAlphaUnified = !job.payload?.forceLegacyCharlie && (ws === 'asoc' || ws === 'poc' || isLegacyCharlieForm || !wsSet.formPath || String(wsSet.formPath).trim() === String(asocSet.formPath || 'alpha-form').trim());
 
     const baseUrl = useAlphaUnified
       ? (asocSet.baseUrl || wsSet.baseUrl || 'http://10.20.100.134:5678')
@@ -252,7 +262,7 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
 
   async function finalizeJobSuccess(job, parsed) {
     const nowIso = new Date().toISOString();
-    const ws = job.workspace === 'soc' ? 'soc' : 'asoc';
+    const ws = normQueueWs(job.workspace);
     const curJob = store.getQueueJobById(job.id);
     if (!curJob || curJob.status === 'cancelled') return;
 
@@ -446,7 +456,7 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
   }
 
   async function executeJob(job, { resumeExisting = false } = {}) {
-    const ws = job.workspace === 'soc' ? 'soc' : 'asoc';
+    const ws = normQueueWs(job.workspace);
     const ctrl = new AbortController();
     activeRunners.set(job.id, { abort: ctrl, workspace: ws });
 
@@ -593,8 +603,9 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
     if (store.ready) await store.ready;
     const allJobs = store.getRawQueueJobs ? store.getRawQueueJobs() : [];
 
-    // Recovery untuk job yang statusnya sudah 'running' saat container restart
+    // Recovery untuk job yang statusnya sudah 'running' saat container restart (skip job Mecoptera)
     for (const j of allJobs) {
+      if (isMecopteraJob(j)) continue;
       if (j.status === 'running' && !activeRunners.has(j.id)) {
         if (j.waitingUrl || j.historyId) {
           executeJob(j, { resumeExisting: true });
@@ -605,17 +616,17 @@ function createQueueWorker({ store, extract, onUpdate } = {}) {
       }
     }
 
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ['asoc', 'soc', 'poc']) {
       const runningInWs = [];
       for (const r of activeRunners.values()) {
         if (r.workspace === ws) runningInWs.push(r);
       }
       const queuedInWs = allJobs
-        .filter((j) => j.workspace === ws && j.status === 'queued' && !activeRunners.has(j.id))
+        .filter((j) => !isMecopteraJob(j) && j.workspace === ws && j.status === 'queued' && !activeRunners.has(j.id))
         .sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
 
       for (const nextJob of queuedInWs) {
-        const anyRunningSequential = allJobs.some((j) => j.workspace === ws && j.status === 'running' && j.submitMode !== 'parallel');
+        const anyRunningSequential = allJobs.some((j) => !isMecopteraJob(j) && j.workspace === ws && j.status === 'running' && j.submitMode !== 'parallel');
         const maxConcurrency = (nextJob.submitMode === 'parallel' && !anyRunningSequential) ? 3 : 1;
         if (runningInWs.length >= maxConcurrency) break;
         runningInWs.push({ workspace: ws });

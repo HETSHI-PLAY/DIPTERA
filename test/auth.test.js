@@ -58,7 +58,7 @@ function createMockPgPool() {
     async query(sql, params = []) {
       const s = String(sql).replace(/\s+/g, ' ').trim();
       if (s === 'SELECT 1') return { rows: [{ '?column?': 1 }] };
-      if (/^(?:CREATE (?:TABLE|UNIQUE INDEX|INDEX) IF NOT EXISTS|ALTER TABLE users ADD COLUMN IF NOT EXISTS)/i.test(s)) return { rows: [] };
+      if (/^(?:CREATE (?:TABLE|UNIQUE INDEX|INDEX) IF NOT EXISTS|ALTER TABLE (?:users|history_entries|approvals|rejections) ADD COLUMN IF NOT EXISTS)/i.test(s)) return { rows: [] };
 
       if (s.startsWith('SELECT COUNT(*)::int AS cnt FROM users WHERE role')) {
         let cnt = 0;
@@ -196,12 +196,12 @@ function createMockPgPool() {
         });
         return { rows: [] };
       }
-      if (s.startsWith('SELECT data FROM history_entries')) {
-        return { rows: Array.from(tables.history_entries.values()).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).map((r) => ({ data: r.data })) };
+      if (s.includes('FROM history_entries')) {
+        return { rows: Array.from(tables.history_entries.values()).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))) };
       }
       if (s.startsWith('INSERT INTO history_entries')) {
-        const [id, workspace, mode, tenant, ticket_number, iris_case_id, case_name, severity, status, created_by_user_id, created_by_name, reviewed_by_user_id, reviewed_by_name, reviewed_at, approval_id, approval_status, data, created_at, updated_at] = params;
-        tables.history_entries.set(id, { id, workspace, mode, tenant, ticket_number, iris_case_id, case_name, severity, status, created_by_user_id, created_by_name, reviewed_by_user_id, reviewed_by_name, reviewed_at, approval_id, approval_status, data: JSON.parse(data), created_at, updated_at });
+        const [id, workspace, mode, tenant, ticket_number, iris_case_id, case_name, severity, status, created_by_user_id, created_by_name, reviewed_by_user_id, reviewed_by_name, reviewed_at, approval_id, approval_status, source_engine, data, created_at, updated_at] = params;
+        tables.history_entries.set(id, { id, workspace, mode, tenant, ticket_number, iris_case_id, case_name, severity, status, created_by_user_id, created_by_name, reviewed_by_user_id, reviewed_by_name, reviewed_at, approval_id, approval_status, source_engine, data: JSON.parse(data), created_at, updated_at });
         return { rows: [] };
       }
       if (s.startsWith('DELETE FROM history_entries')) {
@@ -241,24 +241,24 @@ function createMockPgPool() {
         tables.history_raw_logs.delete(params[0]);
         return { rows: [] };
       }
-      if (s.startsWith('SELECT data FROM approvals')) {
-        return { rows: Array.from(tables.approvals.values()).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).map((r) => ({ data: r.data })) };
+      if (s.includes('FROM approvals')) {
+        return { rows: Array.from(tables.approvals.values()).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))) };
       }
       if (s.startsWith('INSERT INTO approvals')) {
-        const [id, workspace, status, job_id, exec_id, iris_case_id, case_name, tenant, severity, resume_url, created_by_user_id, created_by_name, decided_by_user_id, decided_by, decided_at, decision, reason, data, created_at, updated_at] = params;
-        tables.approvals.set(id, { id, workspace, status, job_id, exec_id, iris_case_id, case_name, tenant, severity, resume_url, created_by_user_id, created_by_name, decided_by_user_id, decided_by, decided_at, decision, reason, data: JSON.parse(data), created_at, updated_at });
+        const [id, workspace, status, job_id, exec_id, iris_case_id, case_name, tenant, severity, resume_url, created_by_user_id, created_by_name, decided_by_user_id, decided_by, decided_at, decision, reason, source_engine, data, created_at, updated_at] = params;
+        tables.approvals.set(id, { id, workspace, status, job_id, exec_id, iris_case_id, case_name, tenant, severity, resume_url, created_by_user_id, created_by_name, decided_by_user_id, decided_by, decided_at, decision, reason, source_engine, data: JSON.parse(data), created_at, updated_at });
         return { rows: [] };
       }
       if (s.startsWith('DELETE FROM approvals')) {
         tables.approvals.delete(params[0]);
         return { rows: [] };
       }
-      if (s.startsWith('SELECT data FROM rejections')) {
-        return { rows: Array.from(tables.rejections.values()).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))).map((r) => ({ data: r.data })) };
+      if (s.includes('FROM rejections')) {
+        return { rows: Array.from(tables.rejections.values()).sort((a, b) => String(b.created_at).localeCompare(String(a.created_at))) };
       }
       if (s.startsWith('INSERT INTO rejections')) {
-        const [id, workspace, status, approval_id, job_id, exec_id, iris_case_id, case_name, tenant, decided_by_user_id, decided_by, completed_by_user_id, completed_by, data, created_at, updated_at] = params;
-        tables.rejections.set(id, { id, workspace, status, approval_id, job_id, exec_id, iris_case_id, case_name, tenant, decided_by_user_id, decided_by, completed_by_user_id, completed_by, data: JSON.parse(data), created_at, updated_at });
+        const [id, workspace, status, approval_id, job_id, exec_id, iris_case_id, case_name, tenant, decided_by_user_id, decided_by, completed_by_user_id, completed_by, source_engine, data, created_at, updated_at] = params;
+        tables.rejections.set(id, { id, workspace, status, approval_id, job_id, exec_id, iris_case_id, case_name, tenant, decided_by_user_id, decided_by, completed_by_user_id, completed_by, source_engine, data: JSON.parse(data), created_at, updated_at });
         return { rows: [] };
       }
       if (s.startsWith('DELETE FROM rejections')) {

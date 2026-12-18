@@ -1,12 +1,26 @@
-/* Diptera PostgreSQL Backend — Schema initialization & persistent domain storage.
+/* Diptera PostgreSQL Backend — Split Core + Workspace DBs (asoc/soc/poc) & LISTEN/NOTIFY sync.
  *
  * Activated automatically when DATABASE_URL or PGHOST is configured.
- * Handles idempotent DDL setup, retryable startup connection, and JSONB-backed
- * persistence for users, sessions, workspace_counters, history_entries, approvals, and rejections.
+ * Supports:
+ *   - Split mode (when PGDATABASE_ASOC/SOC/POC is set):
+ *       * corePool: users, sessions, user_streak_stats
+ *       * wsPools[asoc|soc|poc]: workspace_counters, history_entries, approvals, rejections,
+ *         history_raw_logs, case_queue_jobs, user_activity_days (+ read-only pipeline_runs)
+ *   - Single-DB fallback (when split env vars are unset or options.pool is passed in tests).
  */
 'use strict';
 
-const SCHEMA_STATEMENTS = [
+const WORKSPACES = ['asoc', 'soc', 'poc'];
+
+function normWs(val, fallback = 'asoc') {
+  const s = String(val || '').trim().toLowerCase();
+  if (s === 'soc' || s === 'charlie') return 'soc';
+  if (s === 'poc') return 'poc';
+  if (s === 'asoc' || s === 'alpha') return 'asoc';
+  return fallback;
+}
+
+const CORE_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS users (
     id TEXT PRIMARY KEY,
     username TEXT NOT NULL,
@@ -18,6 +32,9 @@ const SCHEMA_STATEMENTS = [
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
   `CREATE UNIQUE INDEX IF NOT EXISTS idx_users_username_lower ON users (LOWER(username))`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_data BYTEA`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_mime TEXT`,
+  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMPTZ`,
   `CREATE TABLE IF NOT EXISTS sessions (
     token_hash TEXT PRIMARY KEY,
     user_id TEXT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -28,6 +45,16 @@ const SCHEMA_STATEMENTS = [
   )`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions (user_id)`,
   `CREATE INDEX IF NOT EXISTS idx_sessions_expires_at ON sessions (expires_at)`,
+  `CREATE TABLE IF NOT EXISTS user_streak_stats (
+    user_id TEXT PRIMARY KEY,
+    best_streak INTEGER NOT NULL DEFAULT 0,
+    best_streak_start TEXT,
+    best_streak_end TEXT,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+  )`,
+];
+
+const WORKSPACE_SCHEMA_STATEMENTS = [
   `CREATE TABLE IF NOT EXISTS workspace_counters (
     workspace TEXT PRIMARY KEY,
     last_iris_case_id TEXT,
@@ -53,10 +80,12 @@ const SCHEMA_STATEMENTS = [
     reviewed_at TIMESTAMPTZ,
     approval_id TEXT,
     approval_status TEXT,
+    source_engine TEXT DEFAULT 'diptera',
     data JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE history_entries ADD COLUMN IF NOT EXISTS source_engine TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_history_ws_created ON history_entries (workspace, created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS approvals (
     id TEXT PRIMARY KEY,
@@ -76,10 +105,12 @@ const SCHEMA_STATEMENTS = [
     decided_at TIMESTAMPTZ,
     decision TEXT,
     reason TEXT,
+    source_engine TEXT DEFAULT 'diptera',
     data JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE approvals ADD COLUMN IF NOT EXISTS source_engine TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_approvals_status_created ON approvals (status, created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS rejections (
     id TEXT PRIMARY KEY,
@@ -95,10 +126,12 @@ const SCHEMA_STATEMENTS = [
     decided_by TEXT,
     completed_by_user_id TEXT,
     completed_by TEXT,
+    source_engine TEXT DEFAULT 'diptera',
     data JSONB NOT NULL,
     created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
   )`,
+  `ALTER TABLE rejections ADD COLUMN IF NOT EXISTS source_engine TEXT`,
   `CREATE INDEX IF NOT EXISTS idx_rejections_status_created ON rejections (status, created_at DESC)`,
   `CREATE TABLE IF NOT EXISTS history_raw_logs (
     history_id TEXT PRIMARY KEY REFERENCES history_entries(id) ON DELETE CASCADE,
@@ -109,9 +142,6 @@ const SCHEMA_STATEMENTS = [
     expires_at TIMESTAMPTZ NOT NULL
   )`,
   `CREATE INDEX IF NOT EXISTS idx_history_raw_logs_expires ON history_raw_logs (expires_at)`,
-  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_data BYTEA`,
-  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_mime TEXT`,
-  `ALTER TABLE users ADD COLUMN IF NOT EXISTS avatar_updated_at TIMESTAMPTZ`,
   `CREATE TABLE IF NOT EXISTS case_queue_jobs (
     id TEXT PRIMARY KEY,
     workspace TEXT NOT NULL DEFAULT 'asoc',
@@ -151,14 +181,9 @@ const SCHEMA_STATEMENTS = [
     PRIMARY KEY (user_id, activity_date, workspace)
   )`,
   `CREATE INDEX IF NOT EXISTS idx_user_activity_date ON user_activity_days (activity_date DESC)`,
-  `CREATE TABLE IF NOT EXISTS user_streak_stats (
-    user_id TEXT PRIMARY KEY,
-    best_streak INTEGER NOT NULL DEFAULT 0,
-    best_streak_start TEXT,
-    best_streak_end TEXT,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-  )`,
 ];
+
+const SCHEMA_STATEMENTS = [...CORE_SCHEMA_STATEMENTS, ...WORKSPACE_SCHEMA_STATEMENTS];
 
 function hasPostgresConfig(env = process.env) {
   return Boolean(
@@ -167,17 +192,38 @@ function hasPostgresConfig(env = process.env) {
   );
 }
 
-function buildPoolConfig(env = process.env) {
+function hasSplitWorkspaceDbs(env = process.env) {
+  return Boolean(
+    String(env.PGDATABASE_ASOC || '').trim() ||
+    String(env.PGDATABASE_SOC || '').trim() ||
+    String(env.PGDATABASE_POC || '').trim()
+  );
+}
+
+function buildPoolConfig(env = process.env, overrideDb = null) {
   const connStr = String(env.DATABASE_URL || '').trim();
-  const cfg = connStr
-    ? { connectionString: connStr }
-    : {
-        host: String(env.PGHOST || '127.0.0.1').trim(),
-        port: Number(env.PGPORT) || 5432,
-        database: String(env.PGDATABASE || env.POSTGRES_DB || 'diptera').trim(),
-        user: String(env.PGUSER || env.POSTGRES_USER || 'diptera').trim(),
-        password: String(env.PGPASSWORD || env.POSTGRES_PASSWORD || ''),
-      };
+  let cfg;
+  if (connStr) {
+    if (overrideDb) {
+      try {
+        const u = new URL(connStr);
+        u.pathname = '/' + encodeURIComponent(String(overrideDb));
+        cfg = { connectionString: u.toString() };
+      } catch {
+        cfg = { connectionString: connStr };
+      }
+    } else {
+      cfg = { connectionString: connStr };
+    }
+  } else {
+    cfg = {
+      host: String(env.PGHOST || '127.0.0.1').trim(),
+      port: Number(env.PGPORT) || 5432,
+      database: String(overrideDb || env.PGDATABASE_CORE || env.PGDATABASE || env.POSTGRES_DB || 'diptera').trim(),
+      user: String(env.PGUSER || env.POSTGRES_USER || 'diptera').trim(),
+      password: String(env.PGPASSWORD || env.POSTGRES_PASSWORD || ''),
+    };
+  }
 
   const sslRaw = String(env.PGSSL || '').trim().toLowerCase();
   if (sslRaw === 'true' || sslRaw === '1' || sslRaw === 'yes') {
@@ -211,29 +257,195 @@ function parseJsonValue(val, fallback) {
   }
 }
 
+function mapMecoApprovalStatus(status) {
+  const s = String(status || '').trim().toLowerCase();
+  if (s === 'rejected') return 'denied';
+  return s || 'pending';
+}
+
+function mergeHistoryRow(row, fallbackWs = 'asoc') {
+  const data = parseJsonValue(row.data, null);
+  const base = data && typeof data === 'object' ? { ...data } : {};
+  const id = String(row.id || base.id || '');
+  const sourceEngine = row.source_engine
+    || base.sourceEngine
+    || (id.startsWith('run_') ? 'mecoptera' : 'diptera');
+  return {
+    ...base,
+    id: id || base.id,
+    workspace: normWs(row.workspace || base.workspace || fallbackWs),
+    mode: row.mode || base.mode || 'reporting',
+    tenant: row.tenant !== undefined && row.tenant !== null ? row.tenant : (base.tenant || null),
+    ticketNumber: row.ticket_number !== undefined && row.ticket_number !== null ? row.ticket_number : (base.ticketNumber || null),
+    irisCaseId: row.iris_case_id !== undefined && row.iris_case_id !== null ? row.iris_case_id : (base.irisCaseId || null),
+    caseName: row.case_name !== undefined && row.case_name !== null ? row.case_name : (base.caseName || null),
+    severity: row.severity !== undefined && row.severity !== null ? row.severity : (base.severity || null),
+    status: row.status || base.status || 'done',
+    createdByUserId: row.created_by_user_id || base.createdByUserId || null,
+    createdByName: row.created_by_name || base.createdByName || null,
+    reviewedByUserId: row.reviewed_by_user_id || base.reviewedByUserId || null,
+    reviewedByName: row.reviewed_by_name || base.reviewedByName || null,
+    reviewedAt: row.reviewed_at ? asIso(row.reviewed_at) : (base.reviewedAt || null),
+    approvalId: row.approval_id || base.approvalId || null,
+    approvalStatus: row.approval_status ? mapMecoApprovalStatus(row.approval_status) : (base.approvalStatus ? mapMecoApprovalStatus(base.approvalStatus) : null),
+    sourceEngine,
+    createdAt: row.created_at ? asIso(row.created_at) : (base.createdAt || null),
+    updatedAt: row.updated_at ? asIso(row.updated_at) : (base.updatedAt || null),
+  };
+}
+
+function mergeApprovalRow(row, fallbackWs = 'asoc') {
+  const data = parseJsonValue(row.data, null);
+  const base = data && typeof data === 'object' ? { ...data } : {};
+  const id = String(row.id || base.id || '');
+  const jobId = row.job_id || base.jobId || null;
+  const resumeUrl = row.resume_url || base.resumeUrl || null;
+  const sourceEngine = row.source_engine
+    || base.sourceEngine
+    || (String(jobId || '').startsWith('run_') || (!resumeUrl && id.startsWith('apr_20')) ? 'mecoptera' : 'diptera');
+  const status = mapMecoApprovalStatus(row.status || base.status || 'pending');
+  return {
+    ...base,
+    id: id || base.id,
+    workspace: normWs(row.workspace || base.workspace || fallbackWs),
+    status,
+    jobId,
+    execId: row.exec_id || base.execId || null,
+    irisCaseId: row.iris_case_id || base.irisCaseId || null,
+    caseName: row.case_name || base.caseName || null,
+    tenant: row.tenant || base.tenant || null,
+    severity: row.severity || base.severity || null,
+    resumeUrl,
+    createdByUserId: row.created_by_user_id || base.createdByUserId || null,
+    createdByName: row.created_by_name || base.createdByName || null,
+    decidedByUserId: row.decided_by_user_id || base.decidedByUserId || null,
+    decidedBy: row.decided_by || base.decidedBy || null,
+    decidedAt: row.decided_at ? asIso(row.decided_at) : (base.decidedAt || null),
+    decision: row.decision || base.decision || null,
+    reason: row.reason !== undefined && row.reason !== null ? row.reason : (base.reason || null),
+    sourceEngine,
+    createdAt: row.created_at ? asIso(row.created_at) : (base.createdAt || null),
+    updatedAt: row.updated_at ? asIso(row.updated_at) : (base.updatedAt || null),
+  };
+}
+
+function mergeRejectionRow(row, fallbackWs = 'asoc') {
+  const data = parseJsonValue(row.data, null);
+  const base = data && typeof data === 'object' ? { ...data } : {};
+  const jobId = row.job_id || base.jobId || null;
+  const sourceEngine = row.source_engine
+    || base.sourceEngine
+    || (String(jobId || '').startsWith('run_') ? 'mecoptera' : 'diptera');
+  return {
+    ...base,
+    id: String(row.id || base.id || ''),
+    workspace: normWs(row.workspace || base.workspace || fallbackWs),
+    status: row.status || base.status || 'open',
+    approvalId: row.approval_id || base.approvalId || null,
+    jobId,
+    execId: row.exec_id || base.execId || null,
+    irisCaseId: row.iris_case_id || base.irisCaseId || null,
+    caseName: row.case_name || base.caseName || null,
+    tenant: row.tenant || base.tenant || null,
+    decidedByUserId: row.decided_by_user_id || base.decidedByUserId || null,
+    decidedBy: row.decided_by || base.decidedBy || null,
+    completedByUserId: row.completed_by_user_id || base.completedByUserId || null,
+    completedBy: row.completed_by || base.completedBy || null,
+    sourceEngine,
+    createdAt: row.created_at ? asIso(row.created_at) : (base.createdAt || null),
+    updatedAt: row.updated_at ? asIso(row.updated_at) : (base.updatedAt || null),
+  };
+}
+
+function mapMecoRunStatus(status) {
+  const s = String(status || '').trim().toLowerCase();
+  if (s === 'queued') return 'queued';
+  if (s === 'running' || s === 'awaiting_approval') return 'running';
+  if (s === 'completed' || s === 'done') return 'done';
+  if (s === 'failed' || s === 'error') return 'error';
+  if (s === 'cancelled') return 'cancelled';
+  return 'running';
+}
+
 function createPostgresBackend(options = {}) {
   const env = options.env || process.env;
-  let pool = options.pool || null;
-  const ownsPool = !pool;
+  let corePool = options.pool || null;
+  const ownsPools = !options.pool;
+  const splitMode = !options.pool && hasSplitWorkspaceDbs(env);
+  const wsPools = {};
+  const wsDbNames = {};
+  const syncClients = [];
   let closed = false;
 
-  function getPool() {
-    if (!pool) {
+  function ensurePools() {
+    if (!corePool) {
       const { Pool } = require('pg');
-      pool = new Pool(buildPoolConfig(env));
+      const coreDbName = String(env.PGDATABASE_CORE || env.PGDATABASE || env.POSTGRES_DB || 'diptera').trim();
+      corePool = new Pool(buildPoolConfig(env, coreDbName));
+      wsDbNames.core = coreDbName;
     }
-    return pool;
+    if (splitMode) {
+      const { Pool } = require('pg');
+      const mapping = {
+        asoc: String(env.PGDATABASE_ASOC || 'diptera_asoc').trim(),
+        soc: String(env.PGDATABASE_SOC || 'diptera_soc').trim(),
+        poc: String(env.PGDATABASE_POC || 'diptera_poc').trim(),
+      };
+      for (const ws of WORKSPACES) {
+        if (!wsPools[ws]) {
+          wsPools[ws] = new Pool(buildPoolConfig(env, mapping[ws]));
+          wsDbNames[ws] = mapping[ws];
+        }
+      }
+    } else {
+      for (const ws of WORKSPACES) {
+        wsPools[ws] = corePool;
+      }
+    }
+  }
+
+  function getCorePool() {
+    ensurePools();
+    return corePool;
+  }
+
+  function getWorkspacePool(ws) {
+    ensurePools();
+    return wsPools[normWs(ws)] || corePool;
+  }
+
+  function getUniqueWorkspaceEntries() {
+    ensurePools();
+    if (!splitMode) {
+      return [{ ws: 'all', pool: corePool, dbName: wsDbNames.core || null }];
+    }
+    const entries = [];
+    const seen = new Set();
+    for (const ws of WORKSPACES) {
+      const p = wsPools[ws];
+      if (!p || seen.has(p)) continue;
+      seen.add(p);
+      entries.push({ ws, pool: p, dbName: wsDbNames[ws] || null });
+    }
+    return entries;
   }
 
   async function query(sql, params = []) {
-    return getPool().query(sql, params);
+    return getCorePool().query(sql, params);
   }
 
   async function connectWithRetry(maxAttempts = 15, delayMs = 1000) {
+    ensurePools();
+    const poolsToPing = [corePool];
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      if (!poolsToPing.includes(p)) poolsToPing.push(p);
+    }
     let lastErr = null;
     for (let attempt = 1; attempt <= maxAttempts; attempt++) {
       try {
-        await query('SELECT 1');
+        for (const p of poolsToPing) {
+          await p.query('SELECT 1');
+        }
         return true;
       } catch (err) {
         lastErr = err;
@@ -244,24 +456,186 @@ function createPostgresBackend(options = {}) {
   }
 
   async function initSchema() {
-    for (const stmt of SCHEMA_STATEMENTS) {
-      await query(stmt);
+    ensurePools();
+    if (!splitMode) {
+      for (const stmt of SCHEMA_STATEMENTS) {
+        await corePool.query(stmt);
+      }
+      return;
+    }
+    for (const stmt of CORE_SCHEMA_STATEMENTS) {
+      await corePool.query(stmt);
+    }
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      for (const stmt of WORKSPACE_SCHEMA_STATEMENTS) {
+        await p.query(stmt);
+      }
     }
   }
 
-  async function loadAllDomainData() {
-    const [wsRes, histRes, apprRes, rejRes] = await Promise.all([
-      query('SELECT workspace, last_iris_case_id, tickets_by_tenant, tenants, updated_at, updated_by FROM workspace_counters'),
-      query('SELECT data FROM history_entries ORDER BY created_at DESC LIMIT 1000'),
-      query('SELECT data FROM approvals ORDER BY created_at DESC LIMIT 1000'),
-      query('SELECT data FROM rejections ORDER BY created_at DESC LIMIT 500'),
+  function mapQueueJobRow(row, fallbackWs = 'asoc') {
+    if (!row) return null;
+    return {
+      id: String(row.id),
+      workspace: normWs(row.workspace || fallbackWs),
+      mode: String(row.mode || 'reporting'),
+      gpuProfile: String(row.gpu_profile || 'a30'),
+      templateProfile: String(row.template_profile || row.workspace || fallbackWs),
+      status: String(row.status || 'queued'),
+      submitMode: String(row.submit_mode || 'sequential'),
+      entersApproval: Boolean(row.enters_approval),
+      dismissedFromQueue: Boolean(row.dismissed_from_queue),
+      tenant: row.tenant || null,
+      ticketNumber: row.ticket_number || null,
+      irisCaseId: row.iris_case_id || null,
+      historyId: row.history_id || null,
+      execId: row.exec_id || null,
+      waitingUrl: row.waiting_url || null,
+      payload: parseJsonValue(row.payload, {}),
+      result: row.result ? parseJsonValue(row.result, null) : null,
+      errorInfo: row.error_info ? parseJsonValue(row.error_info, null) : null,
+      createdByUserId: row.created_by_user_id || null,
+      createdByName: row.created_by_name || null,
+      sourceEngine: 'diptera',
+      readonly: false,
+      createdAt: asIso(row.created_at),
+      startedAt: row.started_at ? asIso(row.started_at) : null,
+      finishedAt: row.finished_at ? asIso(row.finished_at) : null,
+      updatedAt: asIso(row.updated_at),
+    };
+  }
+
+  function mapPipelineRunAsQueueJob(row, fallbackWs = 'asoc') {
+    if (!row) return null;
+    const ws = normWs(row.workspace || fallbackWs);
+    const errMsg = String(row.error_summary || '').trim();
+    return {
+      id: String(row.id),
+      workspace: ws,
+      mode: String(row.mode || 'reporting'),
+      gpuProfile: String(row.gpu_host_id || 'a30').toLowerCase() === 'gtx' ? 'gtx' : 'a30',
+      templateProfile: ws === 'soc' ? 'soc' : 'asoc',
+      status: mapMecoRunStatus(row.status),
+      submitMode: 'sequential',
+      entersApproval: ws !== 'soc',
+      dismissedFromQueue: Boolean(row.queue_dismissed_at),
+      tenant: row.tenant || null,
+      ticketNumber: row.ticket_number || null,
+      irisCaseId: row.iris_case_id || null,
+      historyId: String(row.id),
+      execId: null,
+      waitingUrl: null,
+      payload: { values: {} },
+      result: row.case_name || row.severity ? {
+        caseName: row.case_name || null,
+        severity: row.severity || null,
+        classification: row.classification || null,
+        caseId: row.iris_case_id || null,
+      } : null,
+      errorInfo: errMsg ? { message: errMsg } : null,
+      createdByUserId: row.created_by_user_id || null,
+      createdByName: row.created_by_name || null,
+      sourceEngine: 'mecoptera',
+      currentStep: row.current_step || null,
+      readonly: true,
+      createdAt: asIso(row.created_at),
+      startedAt: row.started_at ? asIso(row.started_at) : null,
+      finishedAt: row.finished_at ? asIso(row.finished_at) : null,
+      updatedAt: asIso(row.updated_at),
+    };
+  }
+
+  async function queryQueueJobsOnPool(pool, wsFilter = null) {
+    const fallbackWs = wsFilter && wsFilter !== 'all' ? normWs(wsFilter) : 'asoc';
+    const hasFilter = wsFilter && wsFilter !== 'all' && !splitMode;
+    const dipRes = await pool.query(
+      `SELECT id, workspace, mode, gpu_profile, template_profile, status, submit_mode,
+              enters_approval, dismissed_from_queue, tenant, ticket_number, iris_case_id,
+              history_id, exec_id, waiting_url, payload, result, error_info,
+              created_by_user_id, created_by_name, created_at, started_at, finished_at, updated_at
+       FROM case_queue_jobs
+       ${hasFilter ? 'WHERE workspace = $1' : ''}
+       ORDER BY created_at ASC
+       LIMIT 1000`,
+      hasFilter ? [fallbackWs] : [],
+    );
+    const out = (dipRes.rows || []).map((r) => mapQueueJobRow(r, fallbackWs)).filter(Boolean);
+
+    try {
+      const mecoRes = await pool.query(
+        `SELECT id, workspace, mode, tenant, ticket_number, iris_case_id, case_name,
+                classification, severity, gpu_host_id, status, current_step, error_summary,
+                created_by_user_id, created_by_name, queue_dismissed_at,
+                created_at, started_at, finished_at, updated_at
+         FROM pipeline_runs
+         WHERE queue_dismissed_at IS NULL
+           ${hasFilter ? 'AND workspace = $1' : ''}
+           AND (status IN ('queued', 'running', 'awaiting_approval') OR created_at > NOW() - INTERVAL '7 days')
+         ORDER BY created_at DESC
+         LIMIT 200`,
+        hasFilter ? [fallbackWs] : [],
+      );
+      for (const r of (mecoRes.rows || [])) {
+        const mapped = mapPipelineRunAsQueueJob(r, fallbackWs);
+        if (mapped) out.push(mapped);
+      }
+    } catch {
+      // pipeline_runs is optional in isolated single-DB / mock unit tests
+    }
+    return out;
+  }
+
+  async function loadWorkspaceDomainData(wsInput) {
+    const ws = normWs(wsInput);
+    const pool = getWorkspacePool(ws);
+    const filterSql = splitMode ? '' : 'WHERE workspace = $1';
+    const filterParams = splitMode ? [] : [ws];
+
+    const [wsRes, histRes, apprRes, rejRes, actRes, rawMetaRes, qJobs] = await Promise.all([
+      pool.query(`SELECT workspace, last_iris_case_id, tickets_by_tenant, tenants, updated_at, updated_by FROM workspace_counters ${filterSql}`, filterParams),
+      pool.query(
+        `SELECT id, workspace, mode, tenant, ticket_number, iris_case_id, case_name, severity, status,
+                created_by_user_id, created_by_name, reviewed_by_user_id, reviewed_by_name, reviewed_at,
+                approval_id, approval_status, source_engine, data, created_at, updated_at
+         FROM history_entries ${filterSql}
+         ORDER BY created_at DESC LIMIT 1000`,
+        filterParams,
+      ),
+      pool.query(
+        `SELECT id, workspace, status, job_id, exec_id, iris_case_id, case_name, tenant, severity, resume_url,
+                created_by_user_id, created_by_name, decided_by_user_id, decided_by, decided_at, decision, reason,
+                source_engine, data, created_at, updated_at
+         FROM approvals ${filterSql}
+         ORDER BY created_at DESC LIMIT 1000`,
+        filterParams,
+      ),
+      pool.query(
+        `SELECT id, workspace, status, approval_id, job_id, exec_id, iris_case_id, case_name, tenant,
+                decided_by_user_id, decided_by, completed_by_user_id, completed_by, source_engine, data,
+                created_at, updated_at
+         FROM rejections ${filterSql}
+         ORDER BY created_at DESC LIMIT 500`,
+        filterParams,
+      ),
+      pool.query(
+        `SELECT user_id, activity_date, workspace, alerts_submitted, cases_created,
+                reviews_completed, review_duration_ms_total, updated_at
+         FROM user_activity_days ${filterSql}`,
+        filterParams,
+      ),
+      pool.query(
+        `SELECT history_id, workspace, size_bytes, created_at, expires_at
+         FROM history_raw_logs
+         WHERE expires_at > NOW() ${splitMode ? '' : 'AND workspace = $1'}`,
+        filterParams,
+      ),
+      queryQueueJobsOnPool(pool, ws),
     ]);
 
     const countersByWs = {};
     for (const row of wsRes.rows || []) {
-      const ws = String(row.workspace || '').trim().toLowerCase();
-      if (!ws) continue;
-      countersByWs[ws] = {
+      const w = normWs(row.workspace || ws);
+      countersByWs[w] = {
         lastIrisCaseId: row.last_iris_case_id || null,
         ticketsByTenant: parseJsonValue(row.tickets_by_tenant, {}),
         tenants: Array.isArray(parseJsonValue(row.tenants, [])) ? parseJsonValue(row.tenants, []) : [],
@@ -270,23 +644,97 @@ function createPostgresBackend(options = {}) {
       };
     }
 
-    const history = (histRes.rows || [])
-      .map((r) => parseJsonValue(r.data, null))
-      .filter((x) => x && typeof x === 'object');
+    return {
+      workspace: ws,
+      countersByWs,
+      history: (histRes.rows || []).map((r) => mergeHistoryRow(r, ws)),
+      approvals: (apprRes.rows || []).map((r) => mergeApprovalRow(r, ws)),
+      rejections: (rejRes.rows || []).map((r) => mergeRejectionRow(r, ws)),
+      queueJobs: qJobs,
+      activityDays: (actRes.rows || []).map((r) => ({
+        userId: String(r.user_id),
+        activityDate: String(r.activity_date),
+        workspace: normWs(r.workspace || ws),
+        alertsSubmitted: Number(r.alerts_submitted) || 0,
+        casesCreated: Number(r.cases_created) || 0,
+        reviewsCompleted: Number(r.reviews_completed) || 0,
+        reviewDurationMsTotal: Number(r.review_duration_ms_total) || 0,
+        updatedAt: asIso(r.updated_at),
+      })),
+      rawLogMeta: (rawMetaRes.rows || []).map((r) => ({
+        historyId: String(r.history_id),
+        workspace: normWs(r.workspace || ws),
+        sizeBytes: Number(r.size_bytes) || 0,
+        createdAt: asIso(r.created_at),
+        expiresAt: asIso(r.expires_at),
+      })),
+    };
+  }
 
-    const approvals = (apprRes.rows || [])
-      .map((r) => parseJsonValue(r.data, null))
-      .filter((x) => x && typeof x === 'object');
+  async function loadAllDomainData() {
+    if (!splitMode) {
+      const pool = getCorePool();
+      const [wsRes, histRes, apprRes, rejRes] = await Promise.all([
+        pool.query('SELECT workspace, last_iris_case_id, tickets_by_tenant, tenants, updated_at, updated_by FROM workspace_counters'),
+        pool.query(
+          `SELECT id, workspace, mode, tenant, ticket_number, iris_case_id, case_name, severity, status,
+                  created_by_user_id, created_by_name, reviewed_by_user_id, reviewed_by_name, reviewed_at,
+                  approval_id, approval_status, source_engine, data, created_at, updated_at
+           FROM history_entries ORDER BY created_at DESC LIMIT 1000`,
+        ),
+        pool.query(
+          `SELECT id, workspace, status, job_id, exec_id, iris_case_id, case_name, tenant, severity, resume_url,
+                  created_by_user_id, created_by_name, decided_by_user_id, decided_by, decided_at, decision, reason,
+                  source_engine, data, created_at, updated_at
+           FROM approvals ORDER BY created_at DESC LIMIT 1000`,
+        ),
+        pool.query(
+          `SELECT id, workspace, status, approval_id, job_id, exec_id, iris_case_id, case_name, tenant,
+                  decided_by_user_id, decided_by, completed_by_user_id, completed_by, source_engine, data,
+                  created_at, updated_at
+           FROM rejections ORDER BY created_at DESC LIMIT 500`,
+        ),
+      ]);
+      const countersByWs = {};
+      for (const row of wsRes.rows || []) {
+        const ws = String(row.workspace || '').trim().toLowerCase();
+        if (!ws) continue;
+        countersByWs[ws] = {
+          lastIrisCaseId: row.last_iris_case_id || null,
+          ticketsByTenant: parseJsonValue(row.tickets_by_tenant, {}),
+          tenants: Array.isArray(parseJsonValue(row.tenants, [])) ? parseJsonValue(row.tenants, []) : [],
+          updatedAt: asIso(row.updated_at),
+          updatedBy: row.updated_by || 'postgres',
+        };
+      }
+      return {
+        countersByWs,
+        history: (histRes.rows || []).map((r) => mergeHistoryRow(r, r.workspace || 'asoc')),
+        approvals: (apprRes.rows || []).map((r) => mergeApprovalRow(r, r.workspace || 'asoc')),
+        rejections: (rejRes.rows || []).map((r) => mergeRejectionRow(r, r.workspace || 'asoc')),
+      };
+    }
 
-    const rejections = (rejRes.rows || [])
-      .map((r) => parseJsonValue(r.data, null))
-      .filter((x) => x && typeof x === 'object');
-
+    const slices = await Promise.all(WORKSPACES.map((ws) => loadWorkspaceDomainData(ws)));
+    const countersByWs = {};
+    const history = [];
+    const approvals = [];
+    const rejections = [];
+    for (const s of slices) {
+      Object.assign(countersByWs, s.countersByWs);
+      history.push(...s.history);
+      approvals.push(...s.approvals);
+      rejections.push(...s.rejections);
+    }
+    history.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    approvals.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
+    rejections.sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || '')));
     return { countersByWs, history, approvals, rejections };
   }
 
   async function upsertWorkspaceCounter(ws, bucket) {
-    await query(
+    const norm = normWs(ws);
+    await getWorkspacePool(norm).query(
       `INSERT INTO workspace_counters (workspace, last_iris_case_id, tickets_by_tenant, tenants, updated_at, updated_by)
        VALUES ($1, $2, $3::jsonb, $4::jsonb, $5::timestamptz, $6)
        ON CONFLICT (workspace) DO UPDATE SET
@@ -296,7 +744,7 @@ function createPostgresBackend(options = {}) {
          updated_at = EXCLUDED.updated_at,
          updated_by = EXCLUDED.updated_by`,
       [
-        String(ws),
+        norm,
         bucket.lastIrisCaseId || null,
         JSON.stringify(bucket.ticketsByTenant || {}),
         JSON.stringify(Array.isArray(bucket.tenants) ? bucket.tenants : []),
@@ -308,13 +756,15 @@ function createPostgresBackend(options = {}) {
 
   async function upsertHistory(entry) {
     const now = new Date().toISOString();
-    await query(
+    const ws = normWs(entry.workspace || 'asoc');
+    const sourceEngine = entry.sourceEngine || (String(entry.id || '').startsWith('run_') ? 'mecoptera' : 'diptera');
+    await getWorkspacePool(ws).query(
       `INSERT INTO history_entries (
          id, workspace, mode, tenant, ticket_number, iris_case_id, case_name, severity, status,
          created_by_user_id, created_by_name, reviewed_by_user_id, reviewed_by_name, reviewed_at,
-         approval_id, approval_status, data, created_at, updated_at
+         approval_id, approval_status, source_engine, data, created_at, updated_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::timestamptz, $15, $16, $17::jsonb, $18::timestamptz, $19::timestamptz)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::timestamptz, $15, $16, $17, $18::jsonb, $19::timestamptz, $20::timestamptz)
        ON CONFLICT (id) DO UPDATE SET
          workspace = EXCLUDED.workspace,
          mode = EXCLUDED.mode,
@@ -331,11 +781,12 @@ function createPostgresBackend(options = {}) {
          reviewed_at = EXCLUDED.reviewed_at,
          approval_id = EXCLUDED.approval_id,
          approval_status = EXCLUDED.approval_status,
+         source_engine = COALESCE(NULLIF(history_entries.source_engine, ''), EXCLUDED.source_engine),
          data = EXCLUDED.data,
          updated_at = EXCLUDED.updated_at`,
       [
         entry.id,
-        entry.workspace || 'asoc',
+        ws,
         entry.mode || 'reporting',
         entry.tenant || null,
         entry.ticketNumber || null,
@@ -350,26 +801,35 @@ function createPostgresBackend(options = {}) {
         entry.reviewedAt || null,
         entry.approvalId || null,
         entry.approvalStatus || null,
-        JSON.stringify(entry),
+        sourceEngine,
+        JSON.stringify({ ...entry, workspace: ws, sourceEngine }),
         asIso(entry.createdAt, now),
         asIso(entry.updatedAt, now),
       ],
     );
   }
 
-  async function deleteHistory(id) {
-    await query('DELETE FROM history_entries WHERE id = $1', [id]);
+  async function deleteHistory(id, ws = null) {
+    if (ws) {
+      await getWorkspacePool(ws).query('DELETE FROM history_entries WHERE id = $1', [id]);
+      return;
+    }
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      await p.query('DELETE FROM history_entries WHERE id = $1', [id]);
+    }
   }
 
   async function upsertApproval(entry) {
     const now = new Date().toISOString();
-    await query(
+    const ws = normWs(entry.workspace || 'asoc');
+    const sourceEngine = entry.sourceEngine || (String(entry.jobId || '').startsWith('run_') ? 'mecoptera' : 'diptera');
+    await getWorkspacePool(ws).query(
       `INSERT INTO approvals (
          id, workspace, status, job_id, exec_id, iris_case_id, case_name, tenant, severity, resume_url,
          created_by_user_id, created_by_name, decided_by_user_id, decided_by, decided_at, decision, reason,
-         data, created_at, updated_at
+         source_engine, data, created_at, updated_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::timestamptz, $16, $17, $18::jsonb, $19::timestamptz, $20::timestamptz)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::timestamptz, $16, $17, $18, $19::jsonb, $20::timestamptz, $21::timestamptz)
        ON CONFLICT (id) DO UPDATE SET
          workspace = EXCLUDED.workspace,
          status = EXCLUDED.status,
@@ -387,11 +847,12 @@ function createPostgresBackend(options = {}) {
          decided_at = EXCLUDED.decided_at,
          decision = EXCLUDED.decision,
          reason = EXCLUDED.reason,
+         source_engine = COALESCE(NULLIF(approvals.source_engine, ''), EXCLUDED.source_engine),
          data = EXCLUDED.data,
          updated_at = EXCLUDED.updated_at`,
       [
         entry.id,
-        entry.workspace || 'asoc',
+        ws,
         entry.status || 'pending',
         entry.jobId || null,
         entry.execId || null,
@@ -407,25 +868,34 @@ function createPostgresBackend(options = {}) {
         entry.decidedAt || null,
         entry.decision || null,
         entry.reason || null,
-        JSON.stringify(entry),
+        sourceEngine,
+        JSON.stringify({ ...entry, workspace: ws, sourceEngine }),
         asIso(entry.createdAt, now),
         asIso(entry.updatedAt, now),
       ],
     );
   }
 
-  async function deleteApproval(id) {
-    await query('DELETE FROM approvals WHERE id = $1', [id]);
+  async function deleteApproval(id, ws = null) {
+    if (ws) {
+      await getWorkspacePool(ws).query('DELETE FROM approvals WHERE id = $1', [id]);
+      return;
+    }
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      await p.query('DELETE FROM approvals WHERE id = $1', [id]);
+    }
   }
 
   async function upsertRejection(entry) {
     const now = new Date().toISOString();
-    await query(
+    const ws = normWs(entry.workspace || 'asoc');
+    const sourceEngine = entry.sourceEngine || (String(entry.jobId || '').startsWith('run_') ? 'mecoptera' : 'diptera');
+    await getWorkspacePool(ws).query(
       `INSERT INTO rejections (
          id, workspace, status, approval_id, job_id, exec_id, iris_case_id, case_name, tenant,
-         decided_by_user_id, decided_by, completed_by_user_id, completed_by, data, created_at, updated_at
+         decided_by_user_id, decided_by, completed_by_user_id, completed_by, source_engine, data, created_at, updated_at
        )
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14::jsonb, $15::timestamptz, $16::timestamptz)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15::jsonb, $16::timestamptz, $17::timestamptz)
        ON CONFLICT (id) DO UPDATE SET
          workspace = EXCLUDED.workspace,
          status = EXCLUDED.status,
@@ -439,11 +909,12 @@ function createPostgresBackend(options = {}) {
          decided_by = EXCLUDED.decided_by,
          completed_by_user_id = EXCLUDED.completed_by_user_id,
          completed_by = EXCLUDED.completed_by,
+         source_engine = COALESCE(NULLIF(rejections.source_engine, ''), EXCLUDED.source_engine),
          data = EXCLUDED.data,
          updated_at = EXCLUDED.updated_at`,
       [
         entry.id,
-        entry.workspace || 'asoc',
+        ws,
         entry.status || 'open',
         entry.approvalId || null,
         entry.jobId || null,
@@ -455,20 +926,28 @@ function createPostgresBackend(options = {}) {
         entry.decidedBy || null,
         entry.completedByUserId || null,
         entry.completedBy || null,
-        JSON.stringify(entry),
+        sourceEngine,
+        JSON.stringify({ ...entry, workspace: ws, sourceEngine }),
         asIso(entry.createdAt, now),
         asIso(entry.updatedAt, now),
       ],
     );
   }
 
-  async function deleteRejection(id) {
-    await query('DELETE FROM rejections WHERE id = $1', [id]);
+  async function deleteRejection(id, ws = null) {
+    if (ws) {
+      await getWorkspacePool(ws).query('DELETE FROM rejections WHERE id = $1', [id]);
+      return;
+    }
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      await p.query('DELETE FROM rejections WHERE id = $1', [id]);
+    }
   }
 
   async function upsertHistoryRawLog({ historyId, workspace = 'asoc', rawLog, sizeBytes = 0, createdAt, expiresAt }) {
     const now = new Date().toISOString();
-    await query(
+    const ws = normWs(workspace || 'asoc');
+    await getWorkspacePool(ws).query(
       `INSERT INTO history_raw_logs (history_id, workspace, raw_log, size_bytes, created_at, expires_at)
        VALUES ($1, $2, $3, $4, $5::timestamptz, $6::timestamptz)
        ON CONFLICT (history_id) DO UPDATE SET
@@ -478,7 +957,7 @@ function createPostgresBackend(options = {}) {
          expires_at = EXCLUDED.expires_at`,
       [
         String(historyId),
-        String(workspace || 'asoc'),
+        ws,
         String(rawLog),
         Number(sizeBytes) || Buffer.byteLength(String(rawLog), 'utf8'),
         asIso(createdAt, now),
@@ -488,89 +967,77 @@ function createPostgresBackend(options = {}) {
   }
 
   async function getHistoryRawLog(historyId) {
-    const res = await query(
-      `SELECT history_id, workspace, raw_log, size_bytes, created_at, expires_at
-       FROM history_raw_logs
-       WHERE history_id = $1 AND expires_at > NOW()`,
-      [String(historyId)],
-    );
-    return res.rows?.[0] || null;
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      const res = await p.query(
+        `SELECT history_id, workspace, raw_log, size_bytes, created_at, expires_at
+         FROM history_raw_logs
+         WHERE history_id = $1 AND expires_at > NOW()`,
+        [String(historyId)],
+      );
+      if (res.rows?.[0]) return res.rows[0];
+    }
+    return null;
   }
 
   async function loadRawLogMeta() {
-    const res = await query(
-      `SELECT history_id, workspace, size_bytes, created_at, expires_at
-       FROM history_raw_logs
-       WHERE expires_at > NOW()`,
-    );
-    return (res.rows || []).map((row) => ({
-      historyId: String(row.history_id),
-      workspace: String(row.workspace || 'asoc'),
-      sizeBytes: Number(row.size_bytes) || 0,
-      createdAt: asIso(row.created_at),
-      expiresAt: asIso(row.expires_at),
-    }));
+    const out = [];
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      const res = await p.query(
+        `SELECT history_id, workspace, size_bytes, created_at, expires_at
+         FROM history_raw_logs
+         WHERE expires_at > NOW()`,
+      );
+      for (const row of res.rows || []) {
+        out.push({
+          historyId: String(row.history_id),
+          workspace: normWs(row.workspace || 'asoc'),
+          sizeBytes: Number(row.size_bytes) || 0,
+          createdAt: asIso(row.created_at),
+          expiresAt: asIso(row.expires_at),
+        });
+      }
+    }
+    return out;
   }
 
   async function deleteHistoryRawLog(historyId) {
-    await query('DELETE FROM history_raw_logs WHERE history_id = $1', [String(historyId)]);
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      await p.query('DELETE FROM history_raw_logs WHERE history_id = $1', [String(historyId)]);
+    }
   }
 
   async function pruneExpiredRawLogs() {
-    const res = await query(
-      `DELETE FROM history_raw_logs
-       WHERE expires_at <= NOW()
-       RETURNING history_id`,
-    );
-    return (res.rows || []).map((r) => String(r.history_id));
-  }
-
-  function mapQueueJobRow(row) {
-    if (!row) return null;
-    return {
-      id: String(row.id),
-      workspace: String(row.workspace || 'asoc'),
-      mode: String(row.mode || 'reporting'),
-      gpuProfile: String(row.gpu_profile || 'a30'),
-      templateProfile: String(row.template_profile || row.workspace || 'asoc'),
-      status: String(row.status || 'queued'),
-      submitMode: String(row.submit_mode || 'sequential'),
-      entersApproval: Boolean(row.enters_approval),
-      dismissedFromQueue: Boolean(row.dismissed_from_queue),
-      tenant: row.tenant || null,
-      ticketNumber: row.ticket_number || null,
-      irisCaseId: row.iris_case_id || null,
-      historyId: row.history_id || null,
-      execId: row.exec_id || null,
-      waitingUrl: row.waiting_url || null,
-      payload: parseJsonValue(row.payload, {}),
-      result: row.result ? parseJsonValue(row.result, null) : null,
-      errorInfo: row.error_info ? parseJsonValue(row.error_info, null) : null,
-      createdByUserId: row.created_by_user_id || null,
-      createdByName: row.created_by_name || null,
-      createdAt: asIso(row.created_at),
-      startedAt: row.started_at ? asIso(row.started_at) : null,
-      finishedAt: row.finished_at ? asIso(row.finished_at) : null,
-      updatedAt: asIso(row.updated_at),
-    };
+    const pruned = [];
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      const res = await p.query(
+        `DELETE FROM history_raw_logs
+         WHERE expires_at <= NOW()
+         RETURNING history_id`,
+      );
+      for (const r of res.rows || []) {
+        pruned.push(String(r.history_id));
+      }
+    }
+    return pruned;
   }
 
   async function loadQueueJobs() {
-    const res = await query(
-      `SELECT id, workspace, mode, gpu_profile, template_profile, status, submit_mode,
-              enters_approval, dismissed_from_queue, tenant, ticket_number, iris_case_id,
-              history_id, exec_id, waiting_url, payload, result, error_info,
-              created_by_user_id, created_by_name, created_at, started_at, finished_at, updated_at
-       FROM case_queue_jobs
-       ORDER BY created_at ASC
-       LIMIT 1000`,
-    );
-    return (res.rows || []).map(mapQueueJobRow).filter(Boolean);
+    const all = [];
+    for (const { ws, pool: p } of getUniqueWorkspaceEntries()) {
+      const rows = await queryQueueJobsOnPool(p, splitMode ? ws : null);
+      all.push(...rows);
+    }
+    all.sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || '')));
+    return all;
   }
 
   async function upsertQueueJob(job) {
+    if (!job || job.readonly || job.sourceEngine === 'mecoptera' || String(job.id || '').startsWith('run_')) {
+      return;
+    }
     const now = new Date().toISOString();
-    await query(
+    const ws = normWs(job.workspace || 'asoc');
+    await getWorkspacePool(ws).query(
       `INSERT INTO case_queue_jobs (
          id, workspace, mode, gpu_profile, template_profile, status, submit_mode,
          enters_approval, dismissed_from_queue, tenant, ticket_number, iris_case_id,
@@ -603,13 +1070,13 @@ function createPostgresBackend(options = {}) {
          updated_at = EXCLUDED.updated_at`,
       [
         String(job.id),
-        String(job.workspace || 'asoc'),
+        ws,
         String(job.mode || 'reporting'),
         String(job.gpuProfile || 'a30'),
-        String(job.templateProfile || job.workspace || 'asoc'),
+        String(job.templateProfile || ws),
         String(job.status || 'queued'),
         String(job.submitMode || 'sequential'),
-        job.entersApproval !== false,
+        Boolean(job.entersApproval),
         Boolean(job.dismissedFromQueue),
         job.tenant || null,
         job.ticketNumber || null,
@@ -630,40 +1097,56 @@ function createPostgresBackend(options = {}) {
     );
   }
 
-  async function deleteQueueJob(id) {
-    await query('DELETE FROM case_queue_jobs WHERE id = $1', [String(id)]);
+  async function deleteQueueJob(id, ws = null) {
+    if (ws) {
+      await getWorkspacePool(ws).query('DELETE FROM case_queue_jobs WHERE id = $1', [String(id)]);
+      return;
+    }
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      await p.query('DELETE FROM case_queue_jobs WHERE id = $1', [String(id)]);
+    }
   }
 
   async function clearQueueJobs(workspace = 'all') {
-    const ws = String(workspace || 'all').trim().toLowerCase();
-    if (ws === 'all') {
-      await query('DELETE FROM case_queue_jobs');
+    const wsRaw = String(workspace || 'all').trim().toLowerCase();
+    if (wsRaw === 'all') {
+      for (const { pool: p } of getUniqueWorkspaceEntries()) {
+        await p.query('DELETE FROM case_queue_jobs');
+      }
     } else {
-      await query('DELETE FROM case_queue_jobs WHERE workspace = $1', [ws]);
+      const ws = normWs(wsRaw);
+      await getWorkspacePool(ws).query('DELETE FROM case_queue_jobs WHERE workspace = $1', [ws]);
     }
   }
 
   async function loadActivityDays() {
-    const res = await query(
-      `SELECT user_id, activity_date, workspace, alerts_submitted, cases_created,
-              reviews_completed, review_duration_ms_total, updated_at
-       FROM user_activity_days`,
-    );
-    return (res.rows || []).map((r) => ({
-      userId: String(r.user_id),
-      activityDate: String(r.activity_date),
-      workspace: String(r.workspace || 'asoc'),
-      alertsSubmitted: Number(r.alerts_submitted) || 0,
-      casesCreated: Number(r.cases_created) || 0,
-      reviewsCompleted: Number(r.reviews_completed) || 0,
-      reviewDurationMsTotal: Number(r.review_duration_ms_total) || 0,
-      updatedAt: asIso(r.updated_at),
-    }));
+    const out = [];
+    for (const { pool: p } of getUniqueWorkspaceEntries()) {
+      const res = await p.query(
+        `SELECT user_id, activity_date, workspace, alerts_submitted, cases_created,
+                reviews_completed, review_duration_ms_total, updated_at
+         FROM user_activity_days`,
+      );
+      for (const r of res.rows || []) {
+        out.push({
+          userId: String(r.user_id),
+          activityDate: String(r.activity_date),
+          workspace: normWs(r.workspace || 'asoc'),
+          alertsSubmitted: Number(r.alerts_submitted) || 0,
+          casesCreated: Number(r.cases_created) || 0,
+          reviewsCompleted: Number(r.reviews_completed) || 0,
+          reviewDurationMsTotal: Number(r.review_duration_ms_total) || 0,
+          updatedAt: asIso(r.updated_at),
+        });
+      }
+    }
+    return out;
   }
 
   async function upsertActivityDay(row) {
     const now = new Date().toISOString();
-    await query(
+    const ws = normWs(row.workspace || 'asoc');
+    await getWorkspacePool(ws).query(
       `INSERT INTO user_activity_days (
          user_id, activity_date, workspace, alerts_submitted, cases_created,
          reviews_completed, review_duration_ms_total, updated_at
@@ -678,7 +1161,7 @@ function createPostgresBackend(options = {}) {
       [
         String(row.userId),
         String(row.activityDate),
-        String(row.workspace || 'asoc'),
+        ws,
         Math.max(0, Number(row.alertsSubmitted) || 0),
         Math.max(0, Number(row.casesCreated) || 0),
         Math.max(0, Number(row.reviewsCompleted) || 0),
@@ -689,7 +1172,7 @@ function createPostgresBackend(options = {}) {
   }
 
   async function loadStreakStats() {
-    const res = await query(
+    const res = await getCorePool().query(
       `SELECT user_id, best_streak, best_streak_start, best_streak_end, updated_at
        FROM user_streak_stats`,
     );
@@ -704,7 +1187,7 @@ function createPostgresBackend(options = {}) {
 
   async function upsertStreakStat(row) {
     const now = new Date().toISOString();
-    await query(
+    await getCorePool().query(
       `INSERT INTO user_streak_stats (user_id, best_streak, best_streak_start, best_streak_end, updated_at)
        VALUES ($1, $2, $3, $4, $5::timestamptz)
        ON CONFLICT (user_id) DO UPDATE SET
@@ -722,11 +1205,111 @@ function createPostgresBackend(options = {}) {
     );
   }
 
+  function startSyncListener(onWorkspaceChange) {
+    if (!ownsPools || typeof onWorkspaceChange !== 'function') return () => {};
+    ensurePools();
+    const { Client } = require('pg');
+    const debounceTimers = new Map();
+
+    function scheduleReload(ws, payload) {
+      const targetWs = normWs(ws, 'asoc');
+      const existing = debounceTimers.get(targetWs);
+      if (existing) clearTimeout(existing);
+      const timer = setTimeout(() => {
+        debounceTimers.delete(targetWs);
+        Promise.resolve(onWorkspaceChange(targetWs, payload)).catch(() => {});
+      }, 250);
+      if (timer.unref) timer.unref();
+      debounceTimers.set(targetWs, timer);
+    }
+
+    function attachWorkspaceListener(wsLabel, dbName) {
+      let currentClient = null;
+      let retryTimer = null;
+      let backoffMs = 1000;
+
+      const handle = {
+        stop: async () => {
+          if (retryTimer) clearTimeout(retryTimer);
+          retryTimer = null;
+          if (currentClient) {
+            const c = currentClient;
+            currentClient = null;
+            try { await c.end(); } catch {}
+          }
+        },
+      };
+      syncClients.push(handle);
+
+      async function connectLoop() {
+        if (closed) return;
+        const cfg = buildPoolConfig(env, dbName);
+        delete cfg.max;
+        delete cfg.idleTimeoutMillis;
+        const client = new Client(cfg);
+        currentClient = client;
+
+        client.on('notification', (msg) => {
+          if (msg.channel !== 'soc_sync') return;
+          const payload = parseJsonValue(msg.payload, {});
+          const targetWs = wsLabel !== 'all'
+            ? wsLabel
+            : normWs(payload?.workspace || 'asoc', 'asoc');
+          scheduleReload(targetWs, payload);
+        });
+
+        const scheduleReconnect = () => {
+          if (closed) return;
+          if (currentClient === client) currentClient = null;
+          try { client.end().catch(() => {}); } catch {}
+          if (retryTimer) return;
+          const wait = backoffMs;
+          backoffMs = Math.min(backoffMs * 2, 15000);
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            connectLoop().catch(() => {});
+          }, wait);
+          if (retryTimer.unref) retryTimer.unref();
+        };
+
+        client.on('error', scheduleReconnect);
+        client.on('end', scheduleReconnect);
+
+        try {
+          await client.connect();
+          await client.query('LISTEN soc_sync');
+          backoffMs = 1000;
+        } catch {
+          scheduleReconnect();
+        }
+      }
+
+      connectLoop().catch(() => {});
+    }
+
+    for (const entry of getUniqueWorkspaceEntries()) {
+      attachWorkspaceListener(entry.ws, entry.dbName);
+    }
+
+    return () => {
+      for (const t of debounceTimers.values()) clearTimeout(t);
+      debounceTimers.clear();
+    };
+  }
+
   async function close() {
     if (closed) return;
     closed = true;
-    if (ownsPool && pool && typeof pool.end === 'function') {
-      await pool.end();
+    for (const handle of syncClients.splice(0, syncClients.length)) {
+      await handle.stop().catch(() => {});
+    }
+    if (!ownsPools) return;
+    const ended = new Set();
+    for (const p of [corePool, ...Object.values(wsPools)]) {
+      if (p && !ended.has(p) && typeof p.end === 'function') {
+        ended.add(p);
+        await p.end().catch(() => {});
+      }
     }
   }
 
@@ -734,6 +1317,7 @@ function createPostgresBackend(options = {}) {
     query,
     connectWithRetry,
     initSchema,
+    loadWorkspaceDomainData,
     loadAllDomainData,
     upsertWorkspaceCounter,
     upsertHistory,
@@ -755,14 +1339,17 @@ function createPostgresBackend(options = {}) {
     upsertActivityDay,
     loadStreakStats,
     upsertStreakStat,
+    startSyncListener,
     close,
   };
 }
 
 module.exports = {
   SCHEMA_STATEMENTS,
+  CORE_SCHEMA_STATEMENTS,
+  WORKSPACE_SCHEMA_STATEMENTS,
   hasPostgresConfig,
+  hasSplitWorkspaceDbs,
   buildPoolConfig,
   createPostgresBackend,
 };
-

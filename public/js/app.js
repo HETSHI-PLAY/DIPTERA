@@ -43,7 +43,35 @@
       hasRepeating: false,
       hasIrisAuto: false,
     },
+    poc: {
+      code: 'POC',
+      subtitle: 'Proof of Concept',
+      defaultBaseUrl: 'http://10.20.100.65:5678',
+      defaultFormPath: 'alpha-form',
+      defaultIrisBaseUrl: 'https://10.20.100.66',
+      defaultCaseIdMode: 'auto_iris',
+      defaultTenants: ['prasetiyamulya', 'harkatnegeri'],
+      hasRepeating: true,
+      hasIrisAuto: true,
+    },
   };
+
+  const ALL_WORKSPACES = ['asoc', 'soc', 'poc'];
+
+  function normWs(val, fallback = 'asoc') {
+    const raw = String(val || '').trim().toLowerCase();
+    if (raw === 'soc' || raw === 'charlie') return 'soc';
+    if (raw === 'poc') return 'poc';
+    if (raw === 'asoc' || raw === 'alpha') return 'asoc';
+    return fallback;
+  }
+
+  function renderEnginePill(sourceEngine, id) {
+    const isMeco = sourceEngine === 'mecoptera' || String(id || '').startsWith('run_');
+    return isMeco
+      ? '<span class="engine-pill engine-pill-mecoptera" title="Case ini diproses oleh engine Mecoptera (:8788)">Diproses dari Mecoptera</span>'
+      : '<span class="engine-pill engine-pill-diptera" title="Case ini diproses oleh engine Diptera (:8787)">Diproses dari Diptera</span>';
+  }
 
   const REPEAT_PRESETS = {
     md_only: {
@@ -455,7 +483,7 @@
 
   /* ---------------- State ---------------- */
 
-  const defaultWs = CONFIG.defaultWorkspace === 'soc' ? 'soc' : 'asoc';
+  const defaultWs = normWs(CONFIG.defaultWorkspace, 'asoc');
   let state = {
     activeWorkspace: defaultWs,
     settingsWorkspace: defaultWs,
@@ -465,6 +493,7 @@
     workspaces: {
       asoc: buildInitialWorkspaceState('asoc'),
       soc: buildInitialWorkspaceState('soc'),
+      poc: buildInitialWorkspaceState('poc'),
     },
     globalSettings: {
       publicUrl: (typeof CONFIG.publicUrl === 'string' ? CONFIG.publicUrl.trim().replace(/\/+$/, '') : ''),
@@ -489,7 +518,7 @@
     },
     lastAppliedServerSettingsAt: CONFIG.settingsUpdatedAt || null,
     history: [],
-    historyCounts: { asoc: 0, soc: 0 },
+    historyCounts: { asoc: 0, soc: 0, poc: 0 },
     historyDatePreset: 'all',
     historyCreatorFilter: '',
     historyCreators: [],
@@ -527,7 +556,7 @@
       denied: 0,
       expired: 0,
       total: 0,
-      byWorkspace: { asoc: { pending: 0, total: 0 }, soc: { pending: 0, total: 0 } },
+      byWorkspace: { asoc: { pending: 0, total: 0 }, soc: { pending: 0, total: 0 }, poc: { pending: 0, total: 0 } },
     },
     approvalStatusFilter: 'pending',
     approvalWorkspaceFilter: defaultWs,
@@ -563,7 +592,7 @@
   let ticketPropagateTimer = null;
   const refs = new Map();
 
-  const wsState = (ws = state.activeWorkspace) => state.workspaces[ws === 'soc' ? 'soc' : 'asoc'];
+  const wsState = (ws = state.activeWorkspace) => state.workspaces[normWs(ws, 'asoc')];
 
   let idbPromise = null;
   function openStateDb() {
@@ -667,7 +696,7 @@
 
   function pruneExpiredCardLogs() {
     const now = Date.now();
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ['asoc', 'soc', 'poc']) {
       const w = state.workspaces[ws];
       const alertKey = (w.settings?.fields || []).find((f) => f.role === 'alert')?.key || 'field-3';
       for (const c of w.cards) {
@@ -683,12 +712,12 @@
   function mergeDeferredCardValues(primarySnap, secondarySnap) {
     if (!primarySnap || !secondarySnap) return primarySnap || secondarySnap;
     const secondaryCards = new Map();
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ['asoc', 'soc', 'poc']) {
       for (const c of secondarySnap.workspaces?.[ws]?.cards || []) {
         if (c?.id) secondaryCards.set(c.id, c);
       }
     }
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ['asoc', 'soc', 'poc']) {
       for (const c of primarySnap.workspaces?.[ws]?.cards || []) {
         if (!Array.isArray(c.__idbDeferredFields) || !c.__idbDeferredFields.length) continue;
         const backup = secondaryCards.get(c.id);
@@ -728,7 +757,7 @@
     if (!saved) return;
 
     try {
-      if (saved.activeWorkspace === 'soc' || saved.activeWorkspace === 'asoc') {
+      if (ALL_WORKSPACES.includes(saved.activeWorkspace)) {
         state.activeWorkspace = saved.activeWorkspace;
         state.settingsWorkspace = saved.activeWorkspace;
         state.historyWorkspace = saved.activeWorkspace;
@@ -746,7 +775,7 @@
       if (['', 'tp', 'fp'].includes(saved.approvalClassificationFilter)) {
         state.approvalClassificationFilter = saved.approvalClassificationFilter;
       }
-      for (const ws of ['asoc', 'soc']) {
+      for (const ws of ['asoc', 'soc', 'poc']) {
         const sWs = saved.workspaces?.[ws];
         if (!sWs) continue;
         const target = state.workspaces[ws];
@@ -1471,7 +1500,7 @@
       updatedAt: nextUpdatedAt,
       updatedBy: settingsPayload.updatedBy || null,
     };
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ['asoc', 'soc', 'poc']) {
       const srvWs = settingsPayload.workspaces?.[ws];
       if (!srvWs || typeof srvWs !== 'object') continue;
       const target = state.workspaces[ws].settings;
@@ -1530,7 +1559,7 @@
     const hasUpdate = Boolean(serverUpdatedAt && serverUpdatedAt !== state.lastAppliedServerSettingsAt);
     let changed = false;
 
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ['asoc', 'soc', 'poc']) {
       const srvWs = data?.workspaces?.[ws]?.settings;
       if (!srvWs || typeof srvWs !== 'object') continue;
       const target = state.workspaces[ws].settings;
@@ -1579,7 +1608,7 @@
       const data = await apiFetch('/api/state');
       state.serverOnline = true;
       applyServerSettings(data, { force: !silent });
-      for (const ws of ['asoc', 'soc']) {
+      for (const ws of ['asoc', 'soc', 'poc']) {
         const wsData = data?.workspaces?.[ws];
         if (wsData?.counters) {
           state.workspaces[ws].counters = wsData.counters;
@@ -1654,6 +1683,8 @@
     if (histTabCount) histTabCount.textContent = String(state.historyCounts[activeWs] ?? 0);
     $('#hist-count-asoc').textContent = String(state.historyCounts.asoc ?? 0);
     $('#hist-count-soc').textContent = String(state.historyCounts.soc ?? 0);
+    const hPoc = $('#hist-count-poc');
+    if (hPoc) hPoc.textContent = String(state.historyCounts.poc ?? 0);
   }
 
   function updateApprovalTabCounts() {
@@ -1690,8 +1721,8 @@
 
     if ($('#shared-ws-badge')) $('#shared-ws-badge').textContent = meta.code;
     if (caseLabelEl) {
-      caseLabelEl.textContent = ws === 'asoc' ? 'IRIS' : 'Case';
-      caseLabelEl.title = ws === 'asoc' ? 'Last IRIS Case' : 'Last Case ID';
+      caseLabelEl.textContent = ws !== 'soc' ? 'IRIS' : 'Case';
+      caseLabelEl.title = ws !== 'soc' ? 'Last IRIS Case' : 'Last Case ID';
     }
 
     const lastCase = w.counters.lastIrisCaseId;
@@ -1794,7 +1825,7 @@
     const creator = state.historyCreatorFilter || '';
     if (q) params.set('q', q);
     if (tenant) params.set('tenant', tenant);
-    if (mode && ws === 'asoc') params.set('mode', mode);
+    if (mode && ws !== 'soc') params.set('mode', mode);
     if (datePreset && datePreset !== 'all') params.set('datePreset', datePreset);
     if (creator) params.set('creator', creator);
 
@@ -1845,7 +1876,7 @@
   function effectiveRunOptions(card) {
     const ws = card.workspace || state.activeWorkspace;
     const w = wsState(ws);
-    if (ws === 'asoc' && card.mode === 'repeating') {
+    if (ws !== 'soc' && card.mode === 'repeating') {
       const r = card.repeatOptions || w.repeatOptions;
       return {
         caseIdMode: r.createIrisCase ? w.settings.caseIdMode : 'manual',
@@ -2024,8 +2055,9 @@
     document.documentElement.dataset.workspace = ws;
     $('#brand-subtitle').textContent = meta.subtitle;
 
-    for (const id of ['asoc', 'soc']) {
+    for (const id of ALL_WORKSPACES) {
       const btn = $('#ws-' + id);
+      if (!btn) continue;
       const active = id === ws;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
@@ -2034,13 +2066,13 @@
     const wsBadge = $('#view-ws-badge');
     if (wsBadge) {
       wsBadge.textContent = meta.code;
-      wsBadge.className = 'view-ws-badge ' + (ws === 'soc' ? 'ws-badge-soc' : 'ws-badge-asoc');
+      wsBadge.className = 'view-ws-badge ws-badge-' + ws;
     }
 
     $('#asoc-mode-switch').hidden = !meta.hasRepeating;
     $('#repeat-panel').hidden = !(meta.hasRepeating && wsState(ws).activeMode === 'repeating');
 
-    $('#empty-state-desc').textContent = ws === 'asoc'
+    $('#empty-state-desc').textContent = ws !== 'soc'
       ? 'Tambahkan form baru, atau ulangi laporan dari Riwayat.'
       : 'Tambahkan form baru, atau duplikat laporan dari Riwayat SOC.';
 
@@ -2050,7 +2082,7 @@
   }
 
   function updateWorkspaceBadges() {
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ['asoc', 'soc', 'poc']) {
       const w = wsState(ws);
       const localRunning = w.cards.filter((c) => c.status === 'running' || c.status === 'queued').length;
       const srvRunning = (w.serverJobs || []).filter((j) => j.status === 'running' || j.status === 'queued').length;
@@ -2061,7 +2093,7 @@
         badge.textContent = String(running);
       }
     }
-    const totalRunning = ['asoc', 'soc'].reduce((sum, ws) => {
+    const totalRunning = ['asoc', 'soc', 'poc'].reduce((sum, ws) => {
       const w = wsState(ws);
       return sum
         + w.cards.filter((c) => c.status === 'running' || c.status === 'queued').length
@@ -2078,7 +2110,7 @@
   }
 
   function switchWorkspace(nextWs) {
-    const ws = nextWs === 'soc' ? 'soc' : 'asoc';
+    const ws = normWs(nextWs, 'asoc');
     if (state.activeWorkspace === ws) return;
     state.activeWorkspace = ws;
     state.settingsWorkspace = ws;
@@ -2489,7 +2521,7 @@
     const resolvedCid = card.irisCaseId || card.result?.caseId;
     if (resolvedCid) {
       r.caseChip.hidden = false;
-      r.caseChip.textContent = (ws === 'asoc' ? 'IRIS ' : 'Case ') + formatCaseIdBadge(resolvedCid);
+      r.caseChip.textContent = (ws !== 'soc' ? 'IRIS ' : 'Case ') + formatCaseIdBadge(resolvedCid);
     } else {
       r.caseChip.hidden = true;
     }
@@ -2562,7 +2594,7 @@
       const irisHref = irisCaseLink(cid, ws);
       const execHref = card.execId ? joinUrl(wsState(ws).settings.baseUrl, '/executions/' + encodeURIComponent(card.execId)) : null;
       const canCopyLog = hasActiveCardLog(card, ws);
-      const approvalNote = (ws === 'asoc' && card.result.awaitingApproval)
+      const approvalNote = (ws !== 'soc' && card.result.awaitingApproval)
         ? '<button class="chip status-queued act-open-approvals" type="button" title="Buka menu Approval di Diptera">Menunggu approval di Diptera ↗</button>'
         : '';
 
@@ -2572,7 +2604,7 @@
           <div class="result-badges">
             ${cid ? (irisHref
               ? `<a class="chip mode-reporting" href="${esc(irisHref)}" target="_blank" rel="noopener">IRIS ${esc(formatCaseIdBadge(cid))} ↗</a>`
-              : `<span class="chip mode-reporting">${ws === 'asoc' ? 'IRIS ' : 'Case '}${esc(formatCaseIdBadge(cid))}</span>`) : ''}
+              : `<span class="chip mode-reporting">${ws !== 'soc' ? 'IRIS ' : 'Case '}${esc(formatCaseIdBadge(cid))}</span>`) : ''}
             ${card.result.severity ? `<span class="chip sev-${esc(card.result.severity)}">${esc(card.result.severity)}</span>` : ''}
             ${card.result.classification ? `<span class="chip">${esc(card.result.classification)}</span>` : ''}
             ${approvalNote}
@@ -2582,7 +2614,7 @@
           ${card.result.markdown ? '<button class="btn primary btn-sm act-copy-md" type="button">Salin Markdown</button>' : ''}
           ${canCopyLog ? '<button class="btn ghost btn-sm act-copy-log" type="button" title="Salin raw alert log ke clipboard (tersedia 24 jam)">Salin Log</button>' : ''}
           ${card.result.caseName ? '<button class="btn ghost btn-sm act-copy-title" type="button">Salin Case Name</button>' : ''}
-          ${ws === 'asoc' ? '<button class="btn ghost btn-sm act-repeat-card" type="button">Ulangi (Repeat)</button>' : ''}
+          ${ws !== 'soc' ? '<button class="btn ghost btn-sm act-repeat-card" type="button">Ulangi (Repeat)</button>' : ''}
           ${execHref ? `<a class="btn ghost btn-sm" href="${esc(execHref)}" target="_blank" rel="noopener">Eksekusi n8n ↗</a>` : ''}
         </div>
         ${card.result.markdown
@@ -2786,10 +2818,10 @@
   }
 
   function createRepeatFromMeta(meta) {
-    const targetWs = meta.workspace === 'soc' ? 'soc' : 'asoc';
+    const targetWs = normWs(meta.workspace, 'asoc');
     if (state.activeWorkspace !== targetWs) switchWorkspace(targetWs);
     switchView('queue');
-    if (targetWs === 'asoc') setActiveMode('repeating');
+    if (targetWs !== 'soc') setActiveMode('repeating');
 
     const values = {};
     const tk = roleKey('ticket', targetWs);
@@ -2808,8 +2840,8 @@
     }
 
     const card = newCard({
-      mode: targetWs === 'asoc' ? 'repeating' : 'reporting',
-      repeatOptions: targetWs === 'asoc' ? clone(w.repeatOptions) : null,
+      mode: targetWs !== 'soc' ? 'repeating' : 'reporting',
+      repeatOptions: targetWs !== 'soc' ? clone(w.repeatOptions) : null,
       forceManualCaseId: Boolean(meta.irisCaseId),
       values,
     }, targetWs);
@@ -2824,7 +2856,7 @@
     }
     toast({
       type: 'info',
-      title: targetWs === 'asoc' ? 'Kartu Repeating siap' : 'Kartu SOC siap',
+      title: targetWs !== 'soc' ? 'Kartu Repeating siap' : 'Kartu SOC siap',
       body: 'Tempel Raw Alert JSON lalu kirim.',
     });
     persist();
@@ -2899,7 +2931,7 @@
       templateProfile: ws,
       submitMode: w.settings.submitMode === 'parallel' ? 'parallel' : 'sequential',
       values: { ...(card.values || {}) },
-      repeatOptions: ws === 'asoc' && card.mode === 'repeating' ? opts : null,
+      repeatOptions: ws !== 'soc' && card.mode === 'repeating' ? opts : null,
       forceManualCaseId: Boolean(card.forceManualCaseId),
       callbackUrl: effectiveCallbackUrl(ws),
       autoNumber: w.settings.autoNumber !== false,
@@ -2977,8 +3009,9 @@
       }
       state.knownServerJobStates = nextKnown;
 
-      state.workspaces.asoc.serverJobs = items.filter((j) => j.workspace === 'asoc');
-      state.workspaces.soc.serverJobs = items.filter((j) => j.workspace !== 'asoc');
+      state.workspaces.asoc.serverJobs = items.filter((j) => normWs(j.workspace, 'asoc') === 'asoc');
+      state.workspaces.soc.serverJobs = items.filter((j) => normWs(j.workspace, 'asoc') === 'soc');
+      state.workspaces.poc.serverJobs = items.filter((j) => normWs(j.workspace, 'asoc') === 'poc');
 
       renderServerQueueCards();
       updateStats();
@@ -3015,13 +3048,13 @@
     const wrap = $('#server-queue-cards');
     const banner = $('#queue-server-banner');
     const bannerText = $('#queue-server-banner-text');
-    const anyActiveGlobal = ['asoc', 'soc'].some((w) =>
+    const anyActiveGlobal = ['asoc', 'soc', 'poc'].some((w) =>
       (wsState(w).serverJobs || []).some((j) => j.status === 'queued' || j.status === 'running'),
     );
     if (banner) {
       banner.hidden = !anyActiveGlobal;
       if (bannerText) {
-        const activeCount = ['asoc', 'soc'].reduce(
+        const activeCount = ['asoc', 'soc', 'poc'].reduce(
           (sum, w) => sum + (wsState(w).serverJobs || []).filter((j) => j.status === 'queued' || j.status === 'running').length,
           0,
         );
@@ -3051,11 +3084,14 @@
       const sev = job.result?.severity;
       const md = job.result?.markdown;
       const isActive = job.status === 'queued' || job.status === 'running';
+      const isReadonlyMeco = Boolean(job.readonly || job.sourceEngine === 'mecoptera' || String(job.id || '').startsWith('run_'));
+      const enginePillHtml = renderEnginePill(job.sourceEngine, job.id);
 
       cardEl.innerHTML = `
         <div class="card-head">
           <div class="card-head-toggle" role="presentation">
             <span class="card-title">Antrian Server</span>
+            ${enginePillHtml}
             <span class="chip mode-chip ${job.mode === 'repeating' ? 'mode-repeating' : 'mode-reporting'}">${esc(job.mode === 'repeating' ? 'Repeating' : 'Reporting')}</span>
             <span class="chip gpu-badge">${esc(tplLabel)} → ${esc(gpuLabel)}</span>
             <span class="card-summary">${esc(summaryParts.join(' · ') || job.id)}</span>
@@ -3064,15 +3100,15 @@
             ${cidText ? `<span class="chip case-chip">${esc(formatCaseIdBadge(cidText))}</span>` : ''}
             ${sev ? `<span class="chip sev-chip sev-${esc(sev)}">${esc(sev)}</span>` : ''}
             <span class="chip status-chip status-${esc(cssStatus)}">${esc(SERVER_JOB_STATUS_LABEL[job.status] || job.status)}</span>
-            ${isActive
+            ${isReadonlyMeco ? '' : (isActive
               ? '<button class="btn danger btn-xs act-srv-cancel" type="button" title="Batalkan proses server">Batalkan</button>'
-              : `<button class="btn ghost btn-xs act-srv-retry" type="button" title="Kirim ulang ke antrean server">Ulangi</button>`}
-            <button class="chip-del act-srv-del" type="button" title="Hapus dari antrean server">
+              : `<button class="btn ghost btn-xs act-srv-retry" type="button" title="Kirim ulang ke antrean server">Ulangi</button>`)}
+            ${isReadonlyMeco ? '' : `<button class="chip-del act-srv-del" type="button" title="Hapus dari antrean server">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                 <path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6" />
               </svg>
               <span class="sr-only">Hapus</span>
-            </button>
+            </button>`}
           </div>
         </div>
         ${(job.errorInfo?.message || md || job.waitingUrl) ? `
@@ -3333,7 +3369,7 @@
             id: card.historyId,
             workspace: ws,
             mode: card.mode,
-            repeatOptions: ws === 'asoc' && card.mode === 'repeating' ? opts : null,
+            repeatOptions: ws !== 'soc' && card.mode === 'repeating' ? opts : null,
             tenant: tenant || null,
             ticketNumber: ticketNumber || null,
             irisCaseId: manualCid || null,
@@ -3384,20 +3420,20 @@
       const formUrl = joinUrl(w.settings.baseUrl, '/form/' + encodeURIComponent(w.settings.formPath));
       const fd = new FormData();
       for (const field of w.settings.fields) {
-        if (ws === 'asoc' && field.role === 'caseId' && !caseIdControlSpec(card).showInput) {
+        if (ws !== 'soc' && field.role === 'caseId' && !caseIdControlSpec(card).showInput) {
           fd.append(field.key, '');
         } else {
           fd.append(field.key, card.values[field.key] ?? '');
         }
       }
-      // Hanya ASOC (Alpha Reporter v2) yang menerima field-4..field-6; SOC (Charlie Reporter) murni 4-field!
-      if (ws === 'asoc') {
+      // Hanya ASOC & POC (Alpha Reporter v2) yang menerima field-4..field-6; SOC (Charlie Reporter) murni 4-field!
+      if (ws !== 'soc') {
         fd.append('field-4', card.mode);
         fd.append('field-5', JSON.stringify(opts));
         fd.append('field-6', JSON.stringify({
           jobId: card.historyId,
-          workspace: 'asoc',
-          callbackUrl: effectiveCallbackUrl('asoc'),
+          workspace: ws,
+          callbackUrl: effectiveCallbackUrl(ws),
           createdBy: state.currentUser ? (state.currentUser.displayName || state.currentUser.username) : null,
           createdByUsername: state.currentUser?.username || null,
           createdByUserId: state.currentUser?.id || null,
@@ -3438,7 +3474,7 @@
         const parsed = X.parse ? X.parse(text) : { found: false };
         if (parsed.found) {
           await finishCardDone(card, parsed, ws);
-        } else if (ws === 'asoc' && json && (json.status === 200 || json.status === '200')) {
+        } else if (ws !== 'soc' && json && (json.status === 200 || json.status === '200')) {
           const cbResult = await pollServerCallbackOnly(card, ctrl.signal, opts, ws);
           await finishCardDone(card, cbResult, ws);
         } else if (X.looksLikeError && X.looksLikeError(text)) {
@@ -3542,7 +3578,7 @@
         };
       }
 
-      if (ws === 'asoc') {
+      if (ws !== 'soc') {
         const cbResult = await checkHistoryCallback(card, opts);
         if (cbResult) return cbResult;
       }
@@ -3568,7 +3604,7 @@
                 return parsed;
               }
               if (stText === 'success') {
-                if (ws === 'asoc') {
+                if (ws !== 'soc') {
                   const finalCb = await checkHistoryCallback(card, opts);
                   if (finalCb) return finalCb;
                 }
@@ -3692,16 +3728,17 @@
   /* ---------------- Shared History View ---------------- */
 
   function syncHistoryWorkspaceTabs() {
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ALL_WORKSPACES) {
       const btn = $('#hist-ws-' + ws);
+      if (!btn) continue;
       const active = state.historyWorkspace === ws;
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     }
     const modeFilter = $('#hist-filter-mode');
     if (modeFilter) {
-      modeFilter.hidden = state.historyWorkspace !== 'asoc';
-      if (state.historyWorkspace !== 'asoc') modeFilter.value = '';
+      modeFilter.hidden = state.historyWorkspace === 'soc';
+      if (state.historyWorkspace === 'soc') modeFilter.value = '';
     }
     populateHistoryTenantFilter();
   }
@@ -3741,7 +3778,7 @@
 
     for (const item of state.history) {
       const tr = document.createElement('tr');
-      const itemWs = item.workspace === 'soc' ? 'soc' : 'asoc';
+      const itemWs = normWs(item.workspace, 'asoc');
       const cidHref = irisCaseLink(item.irisCaseId, itemWs);
       const cidHtml = item.irisCaseId
         ? (cidHref
@@ -3784,6 +3821,7 @@
         <td class="hist-case-cell">
           <span class="hist-case-title" title="${esc(item.caseName || '')}">${esc(item.caseName || '(Menunggu hasil AI)')}</span>
           <span class="hist-case-sub">
+            ${renderEnginePill(item.sourceEngine, item.id)}
             ${item.severity ? `<span class="chip sev-${esc(item.severity)}">${esc(item.severity)}</span>` : ''}
             ${item.classification ? `<span class="field-hint">${esc(item.classification)}</span>` : ''}
           </span>
@@ -3795,7 +3833,7 @@
             ${item.markdown ? `<button class="btn ghost btn-xs act-toggle-md" type="button">${state.expandedHistoryId === item.id ? 'Tutup MD' : 'Lihat MD'}</button>` : ''}
             ${item.markdown ? '<button class="btn ghost btn-xs act-copy-md" type="button">Salin MD</button>' : ''}
             ${histHasLog ? '<button class="btn ghost btn-xs act-copy-log" type="button" title="Salin raw alert log ke clipboard (tersedia 24 jam)">Salin Log</button>' : ''}
-            <button class="btn ghost btn-xs act-repeat" type="button">${ws === 'asoc' ? 'Ulangi' : 'Duplikat'}</button>
+            <button class="btn ghost btn-xs act-repeat" type="button">${ws !== 'soc' ? 'Ulangi' : 'Duplikat'}</button>
           </div>
         </td>
       `;
@@ -4318,7 +4356,7 @@
       cardEl.className = `approval-card appr-${item.status || 'pending'}`;
       cardEl.dataset.apprId = item.id;
 
-      const itemWs = item.workspace === 'soc' ? 'soc' : 'asoc';
+      const itemWs = normWs(item.workspace, 'asoc');
       const wsMeta = WORKSPACE_META[itemWs];
       const caseHref = safeExternalHref(item.caseUrl) || irisCaseLink(item.irisCaseId, itemWs);
       const execHref = item.execId && wsState(itemWs).settings.baseUrl
@@ -4407,6 +4445,7 @@
         <div class="approval-card-head">
           <div class="approval-card-badges">
             <span class="shared-ws-pill">${esc(wsMeta.code)}</span>
+            ${renderEnginePill(item.sourceEngine, item.jobId || item.id)}
             <span class="chip appr-${esc(item.status)}">${esc(APPROVAL_STATUS_LABEL[item.status] || item.status)}</span>
             ${creatorBadgeHtml}
             ${isExpiredItem && item.status === 'pending' ? '<span class="chip appr-denied">Kedaluwarsa (&gt;18:00)</span>' : ''}
@@ -4496,7 +4535,7 @@
             </div>
             <div class="hist-actions">
               ${item.status === 'denied' ? '<button class="btn accent btn-xs act-appr-complete-rej" type="button" title="Perbaikan selesai — langsung minta approval ulang & hapus dari daftar Ditolak">Tandai Selesai</button>' : ''}
-              ${item.status === 'denied' && itemWs === 'asoc' ? '<button class="btn ghost btn-xs act-appr-repeat" type="button">Ulangi (Repeat)</button>' : ''}
+              ${item.status === 'denied' && itemWs !== 'soc' ? '<button class="btn ghost btn-xs act-appr-repeat" type="button">Ulangi (Repeat)</button>' : ''}
               <button class="btn ghost btn-xs act-appr-delete" type="button">Hapus</button>
             </div>
           </div>
@@ -4739,7 +4778,7 @@
     const frag = document.createDocumentFragment();
 
     for (const item of visibleItems) {
-      const itemWs = item.workspace === 'soc' ? 'soc' : 'asoc';
+      const itemWs = normWs(item.workspace, 'asoc');
       const caseHref = safeExternalHref(item.caseUrl) || irisCaseLink(item.irisCaseId, itemWs);
       const retryText = fmtRetryCountdown(item.nextRetryAt);
 
@@ -4771,7 +4810,7 @@
         </div>
         <div class="rejection-item-actions">
           ${caseHref ? `<a class="btn ghost btn-xs" href="${esc(caseHref)}" target="_blank" rel="noopener">Buka IRIS ↗</a>` : ''}
-          ${itemWs === 'asoc' ? '<button class="btn ghost btn-xs act-rej-repeat" type="button">Ulangi (Repeat)</button>' : ''}
+          ${itemWs !== 'soc' ? '<button class="btn ghost btn-xs act-rej-repeat" type="button">Ulangi (Repeat)</button>' : ''}
           <button class="btn accent btn-xs act-rej-complete" type="button" title="Perbaikan selesai — langsung minta approval ulang">Tandai Selesai</button>
         </div>
       `;
@@ -4998,14 +5037,16 @@
   }
 
   function fillSettingsForm(ws = state.settingsWorkspace) {
-    state.settingsWorkspace = ws === 'soc' ? 'soc' : 'asoc';
+    state.settingsWorkspace = normWs(ws, 'asoc');
     const w = wsState(state.settingsWorkspace);
     const meta = WORKSPACE_META[state.settingsWorkspace];
 
-    $('#set-ws-asoc').classList.toggle('active', state.settingsWorkspace === 'asoc');
-    $('#set-ws-asoc').setAttribute('aria-pressed', String(state.settingsWorkspace === 'asoc'));
-    $('#set-ws-soc').classList.toggle('active', state.settingsWorkspace === 'soc');
-    $('#set-ws-soc').setAttribute('aria-pressed', String(state.settingsWorkspace === 'soc'));
+    for (const id of ALL_WORKSPACES) {
+      const btn = $('#set-ws-' + id);
+      if (!btn) continue;
+      btn.classList.toggle('active', state.settingsWorkspace === id);
+      btn.setAttribute('aria-pressed', String(state.settingsWorkspace === id));
+    }
     document.querySelectorAll('[data-mirror-ws]').forEach((btn) => {
       const active = btn.dataset.mirrorWs === state.settingsWorkspace;
       btn.classList.toggle('active', active);
@@ -5022,7 +5063,7 @@
     $('#set-form-path-label').textContent = `Form path ${meta.subtitle}`;
     $('#set-iris-url-wrap').hidden = !meta.hasIrisAuto;
     $('#set-case-id-mode-wrap').hidden = !meta.hasIrisAuto;
-    $('#set-last-case-label').textContent = state.settingsWorkspace === 'asoc'
+    $('#set-last-case-label').textContent = state.settingsWorkspace !== 'soc'
       ? 'IRIS Case ID Terakhir (Acuan Server)'
       : 'Case ID Terakhir SOC (Acuan Server)';
 
@@ -5495,7 +5536,7 @@
     const statsSlot = $('#queue-header-stats-slot');
     if (wsBadge) {
       wsBadge.textContent = WORKSPACE_META[ws].code;
-      wsBadge.className = 'view-ws-badge ' + (ws === 'soc' ? 'ws-badge-soc' : 'ws-badge-asoc');
+      wsBadge.className = 'view-ws-badge ws-badge-' + ws;
       wsBadge.hidden = state.view === 'history';
     }
     if (statsSlot) statsSlot.hidden = state.view !== 'queue';
@@ -5505,7 +5546,7 @@
     else if (state.view === 'stats') heading.textContent = 'Statistik';
     else if (state.view === 'wazuh') heading.textContent = 'Wazuh Hit';
     else if (state.view === 'settings') heading.textContent = 'Pengaturan';
-    else heading.textContent = (ws === 'asoc' && w.activeMode === 'repeating') ? 'Antrian (Repeating)' : 'Antrian';
+    else heading.textContent = (ws !== 'soc' && w.activeMode === 'repeating') ? 'Antrian (Repeating)' : 'Antrian';
   }
 
   function syncSidebarItemState(el, isActive) {
@@ -6302,8 +6343,8 @@
     const anyBusy = w.cards.some((c) => c.busy);
     const anyServerBusy = (w.serverJobs || []).some((j) => j.status === 'queued' || j.status === 'running');
     $('#btn-submit-all').disabled = w.submitAllRunning || anyBusy || !eligible.length;
-    $('#btn-submit-all').className = 'btn ' + (ws === 'asoc' && w.activeMode === 'repeating' ? 'amber' : 'accent');
-    $('#btn-submit-all-label').textContent = (ws === 'asoc' && w.activeMode === 'repeating')
+    $('#btn-submit-all').className = 'btn ' + (ws !== 'soc' && w.activeMode === 'repeating' ? 'amber' : 'accent');
+    $('#btn-submit-all-label').textContent = (ws !== 'soc' && w.activeMode === 'repeating')
       ? `Jalankan Repeat (${eligible.length})`
       : `Kirim Semua (${eligible.length})`;
     const hasRunning = w.submitAllRunning || anyBusy || anyServerBusy;
@@ -6348,6 +6389,7 @@
   function bindEvents() {
     $('#ws-asoc').addEventListener('click', () => switchWorkspace('asoc'));
     $('#ws-soc').addEventListener('click', () => switchWorkspace('soc'));
+    $('#ws-poc')?.addEventListener('click', () => switchWorkspace('poc'));
 
     $('#tab-queue').addEventListener('click', () => switchView('queue'));
     $('#tab-history').addEventListener('click', () => switchView('history'));
@@ -6605,6 +6647,7 @@
     $('#btn-settings')?.addEventListener('click', () => switchView('settings'));
     $('#set-ws-asoc').addEventListener('click', () => fillSettingsForm('asoc'));
     $('#set-ws-soc').addEventListener('click', () => fillSettingsForm('soc'));
+    $('#set-ws-poc')?.addEventListener('click', () => fillSettingsForm('poc'));
 
     $('#btn-base-from-page').addEventListener('click', () => { $('#set-base-url').value = guessBaseUrl(); });
     $('#set-public-url')?.addEventListener('input', (e) => {
@@ -6740,6 +6783,11 @@
     });
     $('#hist-ws-soc').addEventListener('click', () => {
       state.historyWorkspace = 'soc';
+      syncHistoryWorkspaceTabs();
+      fetchHistory();
+    });
+    $('#hist-ws-poc')?.addEventListener('click', () => {
+      state.historyWorkspace = 'poc';
       syncHistoryWorkspaceTabs();
       fetchHistory();
     });
@@ -7192,6 +7240,9 @@
       } else if (e.altKey && e.key === '2') {
         e.preventDefault();
         switchWorkspace('soc');
+      } else if (e.altKey && e.key === '3') {
+        e.preventDefault();
+        switchWorkspace('poc');
       }
     });
 
@@ -7326,7 +7377,7 @@
       if (state.view === 'approvals') fetchApprovals(true, { notifyNew: true });
     }, 5000);
     queuePollTimer = setInterval(() => {
-      const hasActiveServerJobs = ['asoc', 'soc'].some((w) =>
+      const hasActiveServerJobs = ['asoc', 'soc', 'poc'].some((w) =>
         (wsState(w).serverJobs || []).some((j) => j.status === 'queued' || j.status === 'running'),
       );
       if (hasActiveServerJobs || state.view === 'queue') {
@@ -7334,7 +7385,7 @@
       }
     }, 3500);
 
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ['asoc', 'soc', 'poc']) {
       const runningPromises = [];
       for (const card of state.workspaces[ws].cards) {
         if (card.status === 'running' && (card.waitingUrl || card.historyId)) {
@@ -7349,10 +7400,10 @@
   }
 
   function importHandoffAlertsToForm({ tenant, chunks, workspace } = {}) {
-    const targetWs = workspace === 'asoc' ? 'asoc' : (workspace === 'soc' ? 'soc' : state.activeWorkspace);
+    const targetWs = ALL_WORKSPACES.includes(workspace) ? workspace : state.activeWorkspace;
     if (state.activeWorkspace !== targetWs) switchWorkspace(targetWs);
     switchView('queue');
-    if (targetWs === 'asoc') setActiveMode('reporting');
+    if (targetWs !== 'soc') setActiveMode('reporting');
 
     const w = wsState(targetWs);
     for (const c of w.cards) {
@@ -7477,7 +7528,7 @@
     bindEvents();
     syncRepeatPanelInputs();
 
-    for (const ws of ['asoc', 'soc']) {
+    for (const ws of ['asoc', 'soc', 'poc']) {
       if (!state.workspaces[ws].cards.length) {
         state.workspaces[ws].cards.push(newCard({}, ws));
       }

@@ -2,6 +2,7 @@ services:
   postgres:
     image: postgres:16-alpine
     container_name: diptera-postgres
+    profiles: ["legacy"]
     environment:
       POSTGRES_DB: "${POSTGRES_DB:-diptera}"
       POSTGRES_USER: "${POSTGRES_USER:-diptera}"
@@ -19,11 +20,11 @@ services:
     build: .
     image: diptera:unified
     container_name: diptera
-    depends_on:
-      postgres:
-        condition: service_healthy
     ports:
       - "${APP_PORT:-8787}:8787"
+    networks:
+      default: {}
+      diptera-shared-net: {}
     environment:
       DEFAULT_WORKSPACE: "${DEFAULT_WORKSPACE:-asoc}"
       ASOC_N8N_BASE_URL: "${ASOC_N8N_BASE_URL:-http://10.20.100.65:5678}"
@@ -36,15 +37,27 @@ services:
       SOC_FORM_PATH: "${SOC_FORM_PATH:-Job-Creator}"
       SOC_IRIS_BASE_URL: "${SOC_IRIS_BASE_URL:-}"
       SOC_TENANT_OPTIONS: '${SOC_TENANT_OPTIONS:-["petra","praditauniversity","wicida","instikibali","ikmicirebon","sgu"]}'
+      POC_N8N_BASE_URL: "${POC_N8N_BASE_URL:-http://10.20.100.65:5678}"
+      POC_FORM_PATH: "${POC_FORM_PATH:-alpha-form}"
+      POC_IRIS_BASE_URL: "${POC_IRIS_BASE_URL:-https://10.20.100.66}"
+      POC_CALLBACK_URL: "${POC_CALLBACK_URL:-http://10.20.100.117:8787/api/n8n-callback}"
+      POC_CASE_ID_MODE: "${POC_CASE_ID_MODE:-auto_iris}"
+      POC_TENANT_OPTIONS: '${POC_TENANT_OPTIONS:-["prasetiyamulya","harkatnegeri"]}'
       APPROVAL_API_SECRET: "${APPROVAL_API_SECRET:-}"
       APPROVAL_API_SECRET_HASH: "${APPROVAL_API_SECRET_HASH:-}"
       APPROVAL_ALLOWED_HOSTS: "${APPROVAL_ALLOWED_HOSTS:-}"
       APPROVAL_REWRITE_RESUME_HOST: "${APPROVAL_REWRITE_RESUME_HOST:-auto}"
-      PGHOST: "${PGHOST:-postgres}"
+      PGHOST: "${PGHOST:-diptera-shared-postgres}"
       PGPORT: "${PGPORT:-5432}"
-      PGDATABASE: "${POSTGRES_DB:-diptera}"
-      PGUSER: "${POSTGRES_USER:-diptera}"
-      PGPASSWORD: "${POSTGRES_PASSWORD:-diptera_secret_change_me}"
+      PGDATABASE: "${POSTGRES_DB:-diptera_core}"
+      PGDATABASE_CORE: "${PGDATABASE_CORE:-diptera_core}"
+      PGDATABASE_ASOC: "${PGDATABASE_ASOC:-diptera_asoc}"
+      PGDATABASE_SOC: "${PGDATABASE_SOC:-diptera_soc}"
+      PGDATABASE_POC: "${PGDATABASE_POC:-diptera_poc}"
+      PGUSER: "${PGUSER:-${POSTGRES_USER:-diptera}}"
+      PGPASSWORD: "${PGPASSWORD:-${POSTGRES_PASSWORD:-diptera_secret_change_me}}"
+      MECOPTERA_PEER_URL: "${MECOPTERA_PEER_URL:-http://mecoptera:8788}"
+      PEER_INTERNAL_SECRET: "${PEER_INTERNAL_SECRET:-}"
       DATABASE_URL: "${DATABASE_URL:-}"
       AUTH_ENABLED: "${AUTH_ENABLED:-true}"
       ADMIN_USERNAME: "${ADMIN_USERNAME:-admin}"
@@ -65,3 +78,7 @@ services:
 
 volumes:
   diptera_pgdata:
+
+networks:
+  diptera-shared-net:
+    external: true

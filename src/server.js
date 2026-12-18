@@ -66,7 +66,7 @@ const MAX_RAW_LOG_CHARS = 8 * 1024 * 1024;
 const DEFAULT_RAW_LOG_TTL_MS = 24 * 60 * 60 * 1000;
 const RAW_LOG_PRUNE_INTERVAL_MS = 15 * 60 * 1000;
 const DEFAULT_APPROVAL_RESUME_TIMEOUT_MS = 45000;
-const WORKSPACES = ['asoc', 'soc'];
+const WORKSPACES = ['asoc', 'soc', 'poc'];
 
 const APP_FILES = {
   '/': 'public/index.html',
@@ -94,6 +94,7 @@ const MIME = {
 function normalizeWorkspace(val, fallback = 'asoc') {
   const s = String(val || '').trim().toLowerCase();
   if (s === 'soc' || s === 'charlie') return 'soc';
+  if (s === 'poc') return 'poc';
   if (s === 'asoc' || s === 'alpha') return 'asoc';
   return fallback;
 }
@@ -327,6 +328,7 @@ function parseEnvConfig(env = process.env) {
 
   const asocTenantsDefault = ['wicida', 'instikibali', 'petra', 'praditauniversity', 'sgu', 'ikmicirebon'];
   const socTenantsDefault = ['petra', 'praditauniversity', 'wicida', 'instikibali', 'ikmicirebon', 'sgu'];
+  const pocTenantsDefault = ['prasetiyamulya', 'harkatnegeri'];
 
   const asocTenants = parseJsonArray(env.ASOC_TENANT_OPTIONS || env.TENANT_OPTIONS, asocTenantsDefault);
   const asocTickets = parseJsonObject(env.ASOC_INITIAL_TICKETS || env.INITIAL_TICKETS, {});
@@ -358,6 +360,22 @@ function parseEnvConfig(env = process.env) {
     initialCaseId: String(env.SOC_INITIAL_CASE_ID || '').trim() || null,
     tenantOptions: socInitMap ? Object.keys(socInitMap).map((t) => String(t).trim()).filter(Boolean) : socTenants,
     initialTickets: socInitMap || socTickets,
+  };
+
+  const pocTenants = parseJsonArray(env.POC_TENANT_OPTIONS, pocTenantsDefault);
+  const pocTickets = parseJsonObject(env.POC_INITIAL_TICKETS, {});
+  const pocInitMap = parseJsonObject(env.POC_INITIAL_TENANTS, null);
+
+  const poc = {
+    baseUrl: String(env.POC_N8N_BASE_URL || env.ASOC_N8N_BASE_URL || env.N8N_BASE_URL || 'http://10.20.100.65:5678').trim().replace(/\/+$/, ''),
+    webhookBaseUrl: String(env.POC_WEBHOOK_BASE_URL || env.ASOC_WEBHOOK_BASE_URL || env.N8N_WEBHOOK_BASE_URL || '').trim().replace(/\/+$/, ''),
+    formPath: String(env.POC_FORM_PATH || env.ASOC_FORM_PATH || 'alpha-form').trim(),
+    irisBaseUrl: String(env.POC_IRIS_BASE_URL || env.ASOC_IRIS_BASE_URL || env.IRIS_BASE_URL || 'https://10.20.100.66').trim().replace(/\/+$/, ''),
+    callbackUrl: String(env.POC_CALLBACK_URL || env.ASOC_CALLBACK_URL || env.DIPTERA_CALLBACK_URL || '').trim(),
+    caseIdMode: String(env.POC_CASE_ID_MODE || env.ASOC_CASE_ID_MODE || 'auto_iris').trim() === 'manual' ? 'manual' : 'auto_iris',
+    initialCaseId: String(env.POC_INITIAL_CASE_ID || '').trim() || null,
+    tenantOptions: pocInitMap ? Object.keys(pocInitMap).map((t) => String(t).trim()).filter(Boolean) : pocTenants,
+    initialTickets: pocInitMap || pocTickets,
   };
 
   const approvalAllowedHosts = String(env.APPROVAL_ALLOWED_HOSTS || '')
@@ -397,7 +415,9 @@ function parseEnvConfig(env = process.env) {
       indexPattern: String(env.WAZUH_INDEX_PATTERN || 'wazuh-alerts-*').trim() || 'wazuh-alerts-*',
       verifyTls: parseBoolEnv(env.WAZUH_VERIFY_TLS),
     },
-    workspaces: { asoc, soc },
+    mecopteraPeerUrl: String(env.MECOPTERA_PEER_URL || '').trim().replace(/\/+$/, ''),
+    peerInternalSecret: String(env.PEER_INTERNAL_SECRET || '').trim(),
+    workspaces: { asoc, soc, poc },
   };
 }
 
@@ -800,17 +820,19 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     try {
       const raw = fs.readFileSync(countersPath, 'utf8');
       const parsed = JSON.parse(raw);
-      if (parsed && parsed.version === 2 && (parsed.asoc || parsed.soc)) {
+      if (parsed && parsed.version === 2 && (parsed.asoc || parsed.soc || parsed.poc)) {
         return {
           version: 2,
           asoc: mergeWorkspaceCounters('asoc', parsed.asoc),
           soc: mergeWorkspaceCounters('soc', parsed.soc),
+          poc: mergeWorkspaceCounters('poc', parsed.poc),
         };
       }
       const migrated = {
         version: 2,
         asoc: mergeWorkspaceCounters('asoc', parsed),
         soc: defaultWorkspaceCounters('soc'),
+        poc: defaultWorkspaceCounters('poc'),
       };
       migrated.asoc.updatedBy = 'migrated-v1';
       return migrated;
@@ -831,6 +853,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       version: 2,
       asoc: defaultWorkspaceCounters('asoc'),
       soc: defaultWorkspaceCounters('soc'),
+      poc: defaultWorkspaceCounters('poc'),
     };
     if (!pgBackend) atomicWriteJson(countersPath, seeded);
     return seeded;
@@ -841,6 +864,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     return list.map((item) => ({
       ...item,
       workspace: normalizeWorkspace(item.workspace, 'asoc'),
+      sourceEngine: item.sourceEngine || (String(item.id || '').startsWith('run_') ? 'mecoptera' : 'diptera'),
     }));
   }
 
@@ -848,11 +872,14 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     if (!Array.isArray(list)) return [];
     const allowedStatus = new Set(['pending', 'approved', 'denied', 'revised', 'expired', 'deleted', 'cancelled']);
     return list.map((item) => {
-      const status = allowedStatus.has(item.status) ? item.status : 'pending';
+      const rawStatus = item.status === 'rejected' ? 'denied' : item.status;
+      const status = allowedStatus.has(rawStatus) ? rawStatus : 'pending';
+      const sourceEngine = item.sourceEngine || ((String(item.jobId || '').startsWith('run_') || (!item.resumeUrl && String(item.id || '').startsWith('apr_20'))) ? 'mecoptera' : 'diptera');
       return {
         ...item,
         workspace: normalizeWorkspace(item.workspace, 'asoc'),
         status,
+        sourceEngine,
         isExpired: Boolean(item.isExpired || status === 'expired'),
       };
     });
@@ -865,6 +892,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       ...item,
       workspace: normalizeWorkspace(item.workspace, 'asoc'),
       status: allowedStatus.has(item.status) ? item.status : 'open',
+      sourceEngine: item.sourceEngine || (String(item.jobId || '').startsWith('run_') ? 'mecoptera' : 'diptera'),
     }));
   }
 
@@ -921,6 +949,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       errorInfo: item.errorInfo && typeof item.errorInfo === 'object' ? item.errorInfo : null,
       createdByUserId: item.createdByUserId || null,
       createdByName: item.createdByName || null,
+      sourceEngine: item.sourceEngine || (String(item.id || '').startsWith('run_') ? 'mecoptera' : 'diptera'),
+      currentStep: item.currentStep || null,
+      readonly: Boolean(item.readonly || item.sourceEngine === 'mecoptera' || String(item.id || '').startsWith('run_')),
       createdAt: item.createdAt || new Date().toISOString(),
       startedAt: item.startedAt || null,
       finishedAt: item.finishedAt || null,
@@ -949,7 +980,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       gpuUrls: {},
       irisClassificationWebhookUrl: undefined,
       wazuh: {},
-      workspaces: { asoc: {}, soc: {} },
+      workspaces: { asoc: {}, soc: {}, poc: {} },
       updatedAt: null,
       updatedBy: null,
     };
@@ -966,6 +997,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         workspaces: {
           asoc: parsed.workspaces?.asoc && typeof parsed.workspaces.asoc === 'object' ? { ...parsed.workspaces.asoc } : {},
           soc: parsed.workspaces?.soc && typeof parsed.workspaces.soc === 'object' ? { ...parsed.workspaces.soc } : {},
+          poc: parsed.workspaces?.poc && typeof parsed.workspaces.poc === 'object' ? { ...parsed.workspaces.poc } : {},
         },
         updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : null,
         updatedBy: typeof parsed.updatedBy === 'string' ? parsed.updatedBy : null,
@@ -1000,7 +1032,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         formPath: ov.formPath !== undefined ? ov.formPath : base.formPath,
         irisBaseUrl: ov.irisBaseUrl !== undefined ? ov.irisBaseUrl : base.irisBaseUrl,
         callbackUrl: ov.callbackUrl !== undefined ? ov.callbackUrl : base.callbackUrl,
-        caseIdMode: ws === 'asoc'
+        caseIdMode: (ws === 'asoc' || ws === 'poc')
           ? ((ov.caseIdMode !== undefined ? ov.caseIdMode : base.caseIdMode) === 'manual' ? 'manual' : 'auto_iris')
           : 'manual',
       };
@@ -1042,6 +1074,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       workspaces: {
         asoc: buildWs('asoc'),
         soc: buildWs('soc'),
+        poc: buildWs('poc'),
       },
     };
   }
@@ -1079,13 +1112,15 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       eff.workspaces.asoc?.baseUrl,
       eff.workspaces.soc?.webhookBaseUrl,
       eff.workspaces.soc?.baseUrl,
+      eff.workspaces.poc?.webhookBaseUrl,
+      eff.workspaces.poc?.baseUrl,
       payload?.n8nBaseUrl,
     ].filter(Boolean);
     return resolveResumeUrl(record.resumeUrl, wsBase, effectiveMode, allWsBases);
   }
 
   let counters = pgBackend
-    ? { version: 2, asoc: defaultWorkspaceCounters('asoc'), soc: defaultWorkspaceCounters('soc') }
+    ? { version: 2, asoc: defaultWorkspaceCounters('asoc'), soc: defaultWorkspaceCounters('soc'), poc: defaultWorkspaceCounters('poc') }
     : loadCounters();
   let history = pgBackend ? [] : loadHistory();
   let approvals = pgBackend ? [] : loadApprovals();
@@ -1533,6 +1568,8 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     }
   }
 
+  let stopSyncListener = null;
+
   const ready = (async () => {
     if (!pgBackend) return;
     await pgBackend.connectWithRetry();
@@ -1545,17 +1582,21 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         version: 2,
         asoc: defaultWorkspaceCounters('asoc'),
         soc: defaultWorkspaceCounters('soc'),
+        poc: defaultWorkspaceCounters('poc'),
       };
       await pgBackend.upsertWorkspaceCounter('asoc', counters.asoc);
       await pgBackend.upsertWorkspaceCounter('soc', counters.soc);
+      await pgBackend.upsertWorkspaceCounter('poc', counters.poc);
     } else {
       counters = {
         version: 2,
         asoc: mergeWorkspaceCounters('asoc', dbData.countersByWs.asoc),
         soc: mergeWorkspaceCounters('soc', dbData.countersByWs.soc),
+        poc: mergeWorkspaceCounters('poc', dbData.countersByWs.poc),
       };
       if (!dbData.countersByWs.asoc) await pgBackend.upsertWorkspaceCounter('asoc', counters.asoc);
       if (!dbData.countersByWs.soc) await pgBackend.upsertWorkspaceCounter('soc', counters.soc);
+      if (!dbData.countersByWs.poc) await pgBackend.upsertWorkspaceCounter('poc', counters.poc);
     }
 
     if (dbData.history.length === 0) {
@@ -1623,7 +1664,60 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     }
 
     await syncActivityBackfillInternal();
+    if (pgBackend && typeof pgBackend.startSyncListener === 'function') {
+      stopSyncListener = pgBackend.startSyncListener((ws) => {
+        reloadWorkspaceFromDb(ws).catch(() => {});
+      });
+    }
   })();
+
+  async function reloadWorkspaceFromDb(wsInput) {
+    if (!pgBackend || typeof pgBackend.loadWorkspaceDomainData !== 'function') return false;
+    const ws = normalizeWorkspace(wsInput, 'asoc');
+    const slice = await pgBackend.loadWorkspaceDomainData(ws);
+    return withLock(() => {
+      if (slice.countersByWs && slice.countersByWs[ws]) {
+        counters[ws] = mergeWorkspaceCounters(ws, slice.countersByWs[ws]);
+      }
+      history = normalizeHistoryItems([
+        ...history.filter((x) => normalizeWorkspace(x.workspace, 'asoc') !== ws),
+        ...(slice.history || []),
+      ]).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).slice(0, MAX_HISTORY);
+
+      approvals = normalizeApprovalItems([
+        ...approvals.filter((x) => normalizeWorkspace(x.workspace, 'asoc') !== ws),
+        ...(slice.approvals || []),
+      ]).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).slice(0, MAX_APPROVALS);
+
+      rejections = normalizeRejectionItems([
+        ...rejections.filter((x) => normalizeWorkspace(x.workspace, 'asoc') !== ws),
+        ...(slice.rejections || []),
+      ]).sort((a, b) => String(b.createdAt || '').localeCompare(String(a.createdAt || ''))).slice(0, MAX_REJECTIONS);
+
+      queueJobs = normalizeQueueJobs([
+        ...queueJobs.filter((x) => normalizeWorkspace(x.workspace, 'asoc') !== ws),
+        ...(slice.queueJobs || []),
+      ]).sort((a, b) => String(a.createdAt || '').localeCompare(String(b.createdAt || ''))).slice(-MAX_QUEUE_JOBS);
+
+      if (Array.isArray(slice.activityDays)) {
+        for (const key of Array.from(activityDaysMap.keys())) {
+          if (key.endsWith(`|${ws}`)) activityDaysMap.delete(key);
+        }
+        for (const r of slice.activityDays) {
+          activityDaysMap.set(activityMapKey(r.userId, r.activityDate, r.workspace), r);
+        }
+      }
+      if (Array.isArray(slice.rawLogMeta)) {
+        for (const [k, meta] of Array.from(rawLogMeta.entries())) {
+          if (normalizeWorkspace(meta.workspace, 'asoc') === ws) rawLogMeta.delete(k);
+        }
+        for (const r of slice.rawLogMeta) {
+          if (isRawLogActive(r)) rawLogMeta.set(r.historyId, r);
+        }
+      }
+      return true;
+    });
+  }
 
   const rawLogPruneTimer = setInterval(() => {
     pruneExpiredRawLogs().catch(() => {});
@@ -1849,10 +1943,11 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
     const counts = {
       asoc: { queued: 0, running: 0, done: 0, error: 0, active: 0 },
       soc: { queued: 0, running: 0, done: 0, error: 0, active: 0 },
+      poc: { queued: 0, running: 0, done: 0, error: 0, active: 0 },
     };
     for (const j of queueJobs) {
       if (j.dismissedFromQueue) continue;
-      const ws = j.workspace === 'soc' ? 'soc' : 'asoc';
+      const ws = normalizeWorkspace(j.workspace, 'asoc');
       if (j.status === 'queued') { counts[ws].queued++; counts[ws].active++; }
       else if (j.status === 'running') { counts[ws].running++; counts[ws].active++; }
       else if (j.status === 'done') counts[ws].done++;
@@ -1891,6 +1986,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       errorInfo: job.errorInfo || null,
       createdByUserId: job.createdByUserId || null,
       createdByName: job.createdByName || null,
+      sourceEngine: job.sourceEngine || (String(job.id || '').startsWith('run_') ? 'mecoptera' : 'diptera'),
+      currentStep: job.currentStep || null,
+      readonly: Boolean(job.readonly || job.sourceEngine === 'mecoptera' || String(job.id || '').startsWith('run_')),
       createdAt: job.createdAt,
       startedAt: job.startedAt,
       finishedAt: job.finishedAt,
@@ -2187,6 +2285,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       byWorkspace: {
         asoc: { pending: 0, total: 0 },
         soc: { pending: 0, total: 0 },
+        poc: { pending: 0, total: 0 },
       },
     };
     for (const item of approvals) {
@@ -2278,8 +2377,14 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
   return {
     ready,
     hasPostgres: Boolean(pgBackend),
+    reloadWorkspaceFromDb,
+
     async close() {
       clearInterval(rawLogPruneTimer);
+      if (typeof stopSyncListener === 'function') {
+        try { stopSyncListener(); } catch {}
+        stopSyncListener = null;
+      }
       await ready.catch(() => {});
       await withLock(() => {}).catch(() => {});
       if (ownsPgBackend && pgBackend) {
@@ -2290,14 +2395,17 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       refreshExpiredApprovals();
       const asocCounters = JSON.parse(JSON.stringify(counters.asoc));
       const socCounters = JSON.parse(JSON.stringify(counters.soc));
+      const pocCounters = JSON.parse(JSON.stringify(counters.poc || defaultWorkspaceCounters('poc')));
       const asocCount = countHistoryByWs('asoc');
       const socCount = countHistoryByWs('soc');
+      const pocCount = countHistoryByWs('poc');
       const eff = getWorkspaceSettings();
       return {
         defaultWorkspace: envCfg.defaultWorkspace,
         workspaces: {
           asoc: { counters: asocCounters, historyCount: asocCount, settings: eff.workspaces.asoc },
           soc: { counters: socCounters, historyCount: socCount, settings: eff.workspaces.soc },
+          poc: { counters: pocCounters, historyCount: pocCount, settings: eff.workspaces.poc },
         },
         globalSettings: {
           publicUrl: eff.publicUrl,
@@ -2331,6 +2439,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           workspaces: {
             asoc: { ...(savedSettings.workspaces?.asoc || {}) },
             soc: { ...(savedSettings.workspaces?.soc || {}) },
+            poc: { ...(savedSettings.workspaces?.poc || {}) },
           },
           updatedAt: savedSettings.updatedAt || null,
           updatedBy: savedSettings.updatedBy || null,
@@ -2363,7 +2472,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             target.callbackUrl = validateOptionalHttpUrl(src.callbackUrl, 'Diptera Callback URL', { allowEmpty: true });
           }
           if (src.caseIdMode !== undefined) {
-            target.caseIdMode = ws === 'asoc'
+            target.caseIdMode = (ws === 'asoc' || ws === 'poc')
               ? (String(src.caseIdMode).trim() === 'manual' ? 'manual' : 'auto_iris')
               : 'manual';
           }
@@ -2376,6 +2485,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         if (payload.workspaces && typeof payload.workspaces === 'object') {
           if (payload.workspaces.asoc) applyWsPatch('asoc', payload.workspaces.asoc);
           if (payload.workspaces.soc) applyWsPatch('soc', payload.workspaces.soc);
+          if (payload.workspaces.poc) applyWsPatch('poc', payload.workspaces.poc);
         }
         if (payload.publicUrl !== undefined) {
           next.publicUrl = validateOptionalHttpUrl(payload.publicUrl, 'Diptera Public URL', { allowEmpty: true });
@@ -3131,7 +3241,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         for (const rawItem of list) {
           if (!rawItem || typeof rawItem !== 'object') continue;
           const ws = normalizeWorkspace(rawItem.workspace || defaultWs, defaultWs);
-          const mode = ws === 'asoc' && rawItem.mode === 'repeating' ? 'repeating' : 'reporting';
+          const mode = (ws === 'asoc' || ws === 'poc') && rawItem.mode === 'repeating' ? 'repeating' : 'reporting';
           const gpuProfile = (rawItem.gpuProfile || payload.gpuProfile) === 'gtx' ? 'gtx' : 'a30';
           const templateProfile = (rawItem.templateProfile || payload.templateProfile || ws) === 'soc' ? 'soc' : 'asoc';
           const values = rawItem.values && typeof rawItem.values === 'object' ? { ...rawItem.values } : {};
@@ -3141,7 +3251,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
           }
 
           const rep = rawItem.repeatOptions && typeof rawItem.repeatOptions === 'object' ? { ...rawItem.repeatOptions } : null;
-          const entersApproval = ws === 'asoc' && (mode === 'reporting' || Boolean(rep?.requireApproval));
+          const entersApproval = (ws === 'asoc' || ws === 'poc') && (mode === 'reporting' || Boolean(rep?.requireApproval));
           const gpuUrls = effSettings.gpuUrls || {};
           const ollamaBaseUrl = rawItem.ollamaBaseUrl || payload.ollamaBaseUrl || (gpuProfile === 'gtx' ? gpuUrls.gtx : gpuUrls.a30);
 
@@ -3217,6 +3327,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const idx = queueJobs.findIndex((x) => x.id === String(id));
         if (idx === -1) return null;
         const job = queueJobs[idx];
+        if (job.readonly || job.sourceEngine === 'mecoptera' || String(job.id || '').startsWith('run_')) {
+          throw Object.assign(new Error('Job ini dijalankan oleh Mecoptera; kelola melalui antrean Mecoptera'), { status: 400 });
+        }
         if (job.status === 'queued' || job.status === 'running') {
           job.status = 'cancelled';
           job.finishedAt = new Date().toISOString();
@@ -3233,6 +3346,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const idx = queueJobs.findIndex((x) => x.id === String(id));
         if (idx === -1) return null;
         const job = queueJobs[idx];
+        if (job.readonly || job.sourceEngine === 'mecoptera' || String(job.id || '').startsWith('run_')) {
+          throw Object.assign(new Error('Job ini dijalankan oleh Mecoptera; kelola melalui antrean Mecoptera'), { status: 400 });
+        }
         const rawAlert = String(job.payload?.values?.['field-3'] || '').trim();
         if (!rawAlert) {
           throw Object.assign(new Error('Raw alert tidak lagi ada di antrean (gunakan Salin Log dari Riwayat)'), { status: 400 });
@@ -3253,6 +3369,9 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
         const before = queueJobs.length;
         const target = queueJobs.find((x) => x.id === String(id));
         if (!target) return null;
+        if (target.readonly || target.sourceEngine === 'mecoptera' || String(target.id || '').startsWith('run_')) {
+          throw Object.assign(new Error('Job ini dijalankan oleh Mecoptera; hapus melalui antrean Mecoptera'), { status: 400 });
+        }
         queueJobs = queueJobs.filter((x) => x.id !== String(id));
         if (queueJobs.length !== before) {
           saveQueueJob(null, String(id), null);
@@ -3917,7 +4036,7 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
       });
     },
 
-    async decideApproval(id, payload = {}, actorUser = null) {
+    async decideApproval(id, payload = {}, actorUser = null, reqHeaders = {}) {
       const rawDecision = String(payload.decision ?? payload.action ?? payload.approvalStatus ?? '').trim().toLowerCase();
       let decision = null;
       if (['approve', 'approved', 'yes', 'true', '✅ approve'].includes(rawDecision)) {
@@ -3965,6 +4084,14 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
             body: { ok: false, error: 'Approval sedang diproses oleh permintaan lain', approval: record, counts: approvalCounts() },
           });
         }
+        const isMecopteraOwned = record.sourceEngine === 'mecoptera' || (!record.resumeUrl && (String(record.jobId || '').startsWith('run_') || String(record.id || '').startsWith('apr_20')));
+        if (isMecopteraOwned && !reqHeaders['x-peer-proxy']) {
+          inFlightDecisions.add(id);
+          return {
+            snapshot: { ...record },
+            proxiedToMecoptera: true,
+          };
+        }
         const targetUrl = resolveEffectiveResumeTarget(record, payload);
         const parsedTarget = parseHttpUrl(targetUrl);
         if (!parsedTarget) {
@@ -3982,6 +4109,80 @@ function createStore(dataDir = DEFAULT_DATA_DIR, env = process.env, storeOpts = 
 
       const decidedAt = new Date().toISOString();
       const rec = prep.snapshot;
+
+      if (prep.proxiedToMecoptera) {
+        const peerBase = String(envCfg.mecopteraPeerUrl || '').trim().replace(/\/+$/, '');
+        if (!peerBase) {
+          inFlightDecisions.delete(id);
+          throw Object.assign(new Error('MECOPTERA_PEER_URL belum dikonfigurasi'), { status: 502 });
+        }
+        let targetUrl = '';
+        let method = 'POST';
+        let fwdBody = {};
+        if (decision === 'approve') {
+          targetUrl = `${peerBase}/api/approvals/${encodeURIComponent(id)}/decide`;
+          fwdBody = { decision: 'approve', reason: reason || '' };
+        } else if (decision === 'deny') {
+          targetUrl = `${peerBase}/api/approvals/${encodeURIComponent(id)}/decide`;
+          fwdBody = { decision: 'reject', reason: reason || '' };
+        } else if (decision === 'cancel') {
+          targetUrl = `${peerBase}/api/approvals/${encodeURIComponent(id)}/cancel`;
+          fwdBody = { confirmPhrase: 'CANCEL CASE' };
+        } else if (decision === 'delete') {
+          targetUrl = `${peerBase}/api/approvals/${encodeURIComponent(id)}`;
+          method = 'DELETE';
+          fwdBody = { confirmPhrase: 'HAPUS CASE' };
+        }
+        const headers = {
+          'Content-Type': 'application/json',
+          'X-Peer-Proxy': 'diptera',
+        };
+        if (envCfg.peerInternalSecret) headers['X-Peer-Secret'] = envCfg.peerInternalSecret;
+        if (reqHeaders.cookie) headers.Cookie = reqHeaders.cookie;
+        if (reqHeaders.authorization) headers.Authorization = reqHeaders.authorization;
+
+        let peerResp = null;
+        let peerBodyText = '';
+        try {
+          const ctrl = new AbortController();
+          const timer = setTimeout(() => ctrl.abort(), 25000);
+          try {
+            peerResp = await fetch(targetUrl, {
+              method,
+              headers,
+              body: JSON.stringify(fwdBody),
+              signal: ctrl.signal,
+            });
+            peerBodyText = await peerResp.text();
+          } finally {
+            clearTimeout(timer);
+          }
+        } catch (err) {
+          inFlightDecisions.delete(id);
+          throw Object.assign(new Error('Gagal menghubungi Mecoptera untuk approval case ini: ' + err.message), { status: 502 });
+        } finally {
+          inFlightDecisions.delete(id);
+        }
+
+        let peerJson = null;
+        try { peerJson = JSON.parse(peerBodyText); } catch {}
+        if (!peerResp.ok) {
+          const errMsg = peerJson?.error || peerJson?.message || peerBodyText || ('HTTP ' + peerResp.status);
+          throw Object.assign(new Error('Mecoptera: ' + errMsg), {
+            status: peerResp.status,
+            body: { ok: false, error: 'Mecoptera: ' + errMsg, approval: rec, counts: approvalCounts() },
+          });
+        }
+        await reloadWorkspaceFromDb(rec.workspace).catch(() => {});
+        const latest = approvals.find((x) => x.id === id) || peerJson?.approval || rec;
+        return {
+          ok: true,
+          proxiedTo: 'mecoptera',
+          deleted: decision === 'delete',
+          approval: latest,
+          counts: approvalCounts(),
+        };
+      }
       const statusStr = decision === 'approve'
         ? 'approved'
         : (decision === 'deny' ? 'denied' : (decision === 'delete' ? 'delete_requested' : 'cancelled'));
@@ -5067,6 +5268,7 @@ function configScript(store, env = process.env) {
     workspaces: {
       asoc: buildWsClient('asoc'),
       soc: buildWsClient('soc'),
+      poc: buildWsClient('poc'),
     },
   };
   return 'window.DIPTERA_CONFIG = ' + JSON.stringify(clientCfg) + ';\n';
@@ -5601,7 +5803,11 @@ function createServer(options = {}) {
           const parts = rest.split('/').filter(Boolean);
           if (parts.length === 2 && parts[1] === 'decide' && method === 'POST') {
             const body = await readJsonBody(req);
-            const result = await store.decideApproval(parts[0], body, reqUser);
+            const result = await store.decideApproval(parts[0], body, reqUser, {
+              cookie: req.headers.cookie || '',
+              authorization: req.headers.authorization || '',
+              'x-peer-proxy': req.headers['x-peer-proxy'] || '',
+            });
             return sendJson(res, method, 200, result);
           }
           if (parts.length === 2 && parts[1] === 'classification' && method === 'POST') {

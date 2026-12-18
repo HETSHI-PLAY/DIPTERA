@@ -99,6 +99,10 @@
             <span class="ws-label">SOC</span>
             <span class="ws-badge" id="ws-soc-running" hidden>0</span>
           </button>
+          <button class="ws-btn" id="ws-poc" type="button" data-ws="poc" aria-pressed="false" title="POC — Proof of Concept (Alt+3)">
+            <span class="ws-label">POC</span>
+            <span class="ws-badge" id="ws-poc-running" hidden>0</span>
+          </button>
         </div>
 
         <div class="user-bar" id="user-bar" hidden>
@@ -334,6 +338,7 @@
                     <div class="settings-ws-tabs" role="group" aria-label="Pilih pengaturan workspace">
                       <button class="ws-tab-btn active" id="set-ws-asoc" type="button" data-set-ws="asoc" data-ws="asoc" aria-pressed="true">ASOC</button>
                       <button class="ws-tab-btn" id="set-ws-soc" type="button" data-set-ws="soc" data-ws="soc" aria-pressed="false">SOC</button>
+                      <button class="ws-tab-btn" id="set-ws-poc" type="button" data-set-ws="poc" data-ws="poc" aria-pressed="false">POC</button>
                     </div>
                   </div>
 
@@ -433,6 +438,7 @@
                     <div class="settings-ws-tabs" role="group" aria-label="Pilih workspace untuk tenant">
                       <button class="ws-tab-btn" type="button" data-mirror-ws="asoc">ASOC</button>
                       <button class="ws-tab-btn" type="button" data-mirror-ws="soc">SOC</button>
+                      <button class="ws-tab-btn" type="button" data-mirror-ws="poc">POC</button>
                     </div>
                   </div>
 
@@ -838,6 +844,10 @@
                   <span>SOC</span>
                   <span class="tab-count" id="hist-count-soc">0</span>
                 </button>
+                <button class="mode-btn ws-tab-btn" id="hist-ws-poc" type="button" data-hist-ws="poc" data-ws="poc" aria-pressed="false">
+                  <span>POC</span>
+                  <span class="tab-count" id="hist-count-poc">0</span>
+                </button>
               </div>
               <span class="hist-summary-meta" id="hist-summary-pill" hidden>0 case</span>
             </div>
@@ -982,6 +992,7 @@
                       <button type="button" class="pop-chip" data-ws-filter="all">Semua</button>
                       <button type="button" class="pop-chip" data-ws-filter="asoc">ASOC</button>
                       <button type="button" class="pop-chip" data-ws-filter="soc">SOC</button>
+                      <button type="button" class="pop-chip" data-ws-filter="poc">POC</button>
                     </div>
                   </div>
 
@@ -1076,6 +1087,7 @@
                 <button type="button" class="stats-seg-btn active" data-stats-ws="all" aria-pressed="true">Semua</button>
                 <button type="button" class="stats-seg-btn" data-stats-ws="asoc" aria-pressed="false">ASOC</button>
                 <button type="button" class="stats-seg-btn" data-stats-ws="soc" aria-pressed="false">SOC</button>
+                <button type="button" class="stats-seg-btn" data-stats-ws="poc" aria-pressed="false">POC</button>
               </div>
               <button class="btn ghost btn-sm" id="btn-stats-refresh" type="button">Segarkan</button>
             </div>
