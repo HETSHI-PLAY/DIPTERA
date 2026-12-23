@@ -1111,10 +1111,13 @@
     if (lockedOut) {
       if ($('#user-modal')) $('#user-modal').hidden = true;
       if ($('#view-settings')) $('#view-settings').hidden = true;
+      startAuthFly3D();
       const uInp = $('#login-username');
       if (uInp) setTimeout(() => uInp.focus(), 30);
       return;
     }
+
+    stopAuthFly3D();
 
     if (state.currentUser) {
       const u = state.currentUser;
@@ -1172,14 +1175,19 @@
     }
 
     if (errEl) errEl.hidden = true;
+    const labelEl = submitBtn?.querySelector('.auth-submit-label');
     if (submitBtn) {
       submitBtn.disabled = true;
-      submitBtn.textContent = 'Memproses…';
+      if (labelEl) labelEl.textContent = 'Signing in…';
     }
     try {
       const res = await apiFetch('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({
+          username,
+          password,
+          remember: $('#login-remember') ? $('#login-remember').checked : true,
+        }),
       });
       if ($('#login-password')) $('#login-password').value = '';
       setAuthUiState(res.user, true);
@@ -1193,7 +1201,7 @@
     } finally {
       if (submitBtn) {
         submitBtn.disabled = false;
-        submitBtn.textContent = 'Masuk';
+        if (labelEl) labelEl.textContent = 'Sign In';
       }
     }
   }
@@ -7139,13 +7147,15 @@
     });
 
     $('#login-form')?.addEventListener('submit', handleLoginSubmit);
+    initAuthFly3D();
     $('#btn-toggle-login-pw')?.addEventListener('click', () => {
       const inp = $('#login-password');
       const btn = $('#btn-toggle-login-pw');
       if (!inp || !btn) return;
       const show = inp.type === 'password';
       inp.type = show ? 'text' : 'password';
-      btn.textContent = show ? 'Tutup' : 'Lihat';
+      btn.setAttribute('aria-pressed', String(show));
+      btn.setAttribute('aria-label', show ? 'Sembunyikan password' : 'Tampilkan password');
     });
     $('#btn-logout')?.addEventListener('click', handleLogout);
     $('#btn-user-modal')?.addEventListener('click', () => openUserModal('account'));
@@ -7519,6 +7529,661 @@
         title: 'Gagal mengambil data handoff dari Providence',
         body: err.message + ' — gunakan tombol Salin Raw Alert JSON di Providence sebagai cadangan.',
       });
+    }
+  }
+
+  /* ---------- 3D Diptera Fly Canvas Renderer (Login Page) ---------- */
+
+  let authFlyCtrl = null;
+
+  function startAuthFly3D() {
+    authFlyCtrl?.start();
+  }
+
+  function stopAuthFly3D() {
+    authFlyCtrl?.stop();
+  }
+
+  function initAuthFly3D() {
+    const canvas = $('#auth-fly-canvas');
+    if (!canvas || !canvas.getContext) return;
+    if (authFlyCtrl) return;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return;
+
+    const reducedMotion = Boolean(
+      window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+
+    const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const lerp = (a, b, t) => a + (b - a) * t;
+
+    function buildLoft(rings, opts) {
+      const quads = [];
+      const edges = [];
+      const n = rings[0].length;
+      for (let r = 0; r < rings.length - 1; r++) {
+        const a = rings[r];
+        const b = rings[r + 1];
+        for (let i = 0; i < n; i++) {
+          const j = (i + 1) % n;
+          quads.push({ pts: [a[i], a[j], b[j], b[i]], kind: opts.kind, fillRgb: opts.fillRgb, fillAlpha: opts.fillAlpha, strokeRgb: opts.strokeRgb, strokeAlpha: opts.strokeAlpha });
+        }
+      }
+      if (opts.ribs) {
+        for (let r = 1; r < rings.length - 1; r++) {
+          const ring = rings[r];
+          for (let i = 0; i < n; i++) {
+            const j = (i + 1) % n;
+            edges.push({ a: ring[i], b: ring[j], rgb: opts.ribRgb || opts.strokeRgb, alpha: opts.ribAlpha || 0.5, width: opts.ribWidth || 1.05 });
+          }
+        }
+      }
+      return { quads, edges };
+    }
+
+    function makeOvalRing(y, rx, zTop, zBot, n = 8, zOff = 0) {
+      const zMid = (zTop + zBot) * 0.5 + zOff;
+      const rz = Math.max(0.5, (zTop - zBot) * 0.5);
+      const pts = [];
+      for (let i = 0; i < n; i++) {
+        const a = (i / n) * Math.PI * 2;
+        pts.push([Math.cos(a) * rx, y, zMid + Math.sin(a) * rz]);
+      }
+      return pts;
+    }
+
+    function makeRing3D(radius, segs, rxAngle, rzAngle) {
+      const crx = Math.cos(rxAngle), srx = Math.sin(rxAngle);
+      const crz = Math.cos(rzAngle), srz = Math.sin(rzAngle);
+      const pts = [];
+      for (let i = 0; i < segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        const x0 = Math.cos(a) * radius;
+        const y0 = Math.sin(a) * radius;
+        const y1 = y0 * crx;
+        const z1 = y0 * srx;
+        const x2 = x0 * crz - y1 * srz;
+        const y2 = x0 * srz + y1 * crz;
+        pts.push([x2, y2, z1]);
+      }
+      return pts;
+    }
+
+    const facets = [];
+    const lines = [];
+    const nodes = [];
+
+    function pushLoft(loft) {
+      for (const q of loft.quads) facets.push(q);
+      for (const e of loft.edges) lines.push(e);
+    }
+
+    // 1. Lofted 3D Thorax (y: -86 .. 6) with arched dorsal hump
+    const thoraxSpecs = [
+      [-86, 17, 16, -12],
+      [-68, 34, 30, -18],
+      [-42, 40, 36, -20],
+      [-14, 34, 30, -18],
+      [6, 19, 19, -12],
+    ];
+    pushLoft(buildLoft(
+      thoraxSpecs.map(([y, rx, zt, zb]) => makeOvalRing(y, rx, zt, zb, 8)),
+      {
+        kind: 'body',
+        fillRgb: '14,38,70',
+        fillAlpha: 0.56,
+        strokeRgb: '147,205,255',
+        strokeAlpha: 0.54,
+        ribs: true,
+        ribRgb: '125,196,255',
+        ribAlpha: 0.42,
+        ribWidth: 1,
+      }
+    ));
+    // Dorsal scutellum shield cap
+    facets.push({
+      pts: [[-17, -2, 23], [0, -8, 28], [17, -2, 23], [0, 14, 15]],
+      kind: 'body',
+      fillRgb: '20,56,102',
+      fillAlpha: 0.7,
+      strokeRgb: '186,230,253',
+      strokeAlpha: 0.72,
+    });
+    // Dorsal diamond rib on thorax
+    lines.push(
+      { a: [0, -70, 31], b: [20, -42, 34], rgb: '147,205,255', alpha: 0.68, width: 1.1 },
+      { a: [20, -42, 34], b: [0, -12, 30], rgb: '147,205,255', alpha: 0.68, width: 1.1 },
+      { a: [0, -12, 30], b: [-20, -42, 34], rgb: '147,205,255', alpha: 0.68, width: 1.1 },
+      { a: [-20, -42, 34], b: [0, -70, 31], rgb: '147,205,255', alpha: 0.68, width: 1.1 }
+    );
+    // Internal glowing core diamond node
+    nodes.push({ p: [0, -42, 10], r: 3.8, hot: true, phase: 0.2 });
+    nodes.push({ p: [0, -42, 35], r: 2.8, hot: true, phase: 1.4 });
+    nodes.push({ p: [0, -70, 31], r: 2.1, hot: false });
+    nodes.push({ p: [0, -12, 30], r: 2.1, hot: false });
+    nodes.push({ p: [0, 14, 15], r: 1.9, hot: false });
+
+    // 2. Lofted 3D Segmented Abdomen (y: 12 .. 138)
+    const abSpecs = [
+      [12, 26, 18, -14],
+      [30, 35, 24, -18],
+      [52, 37, 25, -18],
+      [76, 32, 21, -15],
+      [100, 23, 15, -10],
+      [120, 13, 8, -5],
+      [138, 2, 1, -1],
+    ];
+    pushLoft(buildLoft(
+      abSpecs.map(([y, rx, zt, zb]) => makeOvalRing(y, rx, zt, zb, 8)),
+      {
+        kind: 'body',
+        fillRgb: '11,29,56',
+        fillAlpha: 0.52,
+        strokeRgb: '125,196,255',
+        strokeAlpha: 0.42,
+        ribs: true,
+        ribRgb: '147,205,255',
+        ribAlpha: 0.58,
+        ribWidth: 1.1,
+      }
+    ));
+    nodes.push({ p: [0, 52, 26], r: 2, hot: false });
+    nodes.push({ p: [0, 100, 15], r: 1.8, hot: false });
+    nodes.push({ p: [0, 138, 0], r: 2.4, hot: true, phase: 2.1 });
+
+    // 3. 3D Head Capsule (y: -126 .. -88)
+    const headSpecs = [
+      [-126, 11, 9, -8],
+      [-108, 21, 16, -14],
+      [-88, 15, 13, -11],
+    ];
+    pushLoft(buildLoft(
+      headSpecs.map(([y, rx, zt, zb]) => makeOvalRing(y, rx, zt, zb, 8)),
+      {
+        kind: 'body',
+        fillRgb: '16,42,76',
+        fillAlpha: 0.62,
+        strokeRgb: '147,205,255',
+        strokeAlpha: 0.64,
+        ribs: true,
+        ribAlpha: 0.4,
+      }
+    ));
+    // Proboscis (tapered forward beak matching reference Diptera fly)
+    const probA = [0, -124, 2];
+    const probB = [0, -142, -3];
+    const probTip = [0, -158, -8];
+    lines.push(
+      { a: probA, b: probB, rgb: '147,205,255', alpha: 0.85, width: 2.1 },
+      { a: probB, b: probTip, rgb: '186,230,253', alpha: 0.9, width: 1.5 },
+      { a: [-4, -124, 4], b: [0, -144, -2], rgb: '125,196,255', alpha: 0.55, width: 0.9 },
+      { a: [4, -124, 4], b: [0, -144, -2], rgb: '125,196,255', alpha: 0.55, width: 0.9 }
+    );
+    nodes.push({ p: probTip, r: 2.4, hot: true, phase: 0.8 });
+
+    // Symmetric left/right parts
+    for (const side of [-1, 1]) {
+      // Bulbous 3D Compound Eyes
+      const ex = side * 21, ey = -108, ez = 6;
+      const erx = 11, ery = 15, erz = 13;
+      const eyeRings = [];
+      for (const lat of [-0.95, -0.45, 0, 0.45, 0.95]) {
+        const ring = [];
+        const cy = Math.sin(lat);
+        const cr = Math.cos(lat);
+        for (let i = 0; i < 8; i++) {
+          const a = (i / 8) * Math.PI * 2;
+          ring.push([
+            ex + Math.cos(a) * erx * cr,
+            ey + cy * ery,
+            ez + Math.sin(a) * erz * cr,
+          ]);
+        }
+        eyeRings.push(ring);
+      }
+      pushLoft(buildLoft(eyeRings, {
+        kind: 'eye',
+        fillRgb: '29,78,216',
+        fillAlpha: 0.42,
+        strokeRgb: '147,205,255',
+        strokeAlpha: 0.72,
+        ribs: false,
+      }));
+      nodes.push({ p: [ex + side * 6, ey - 3, ez + 10], r: 1.9, hot: false });
+
+      // Aristate Antennae
+      const ant = [
+        [side * 6, -124, 6],
+        [side * 15, -138, 13],
+        [side * 26, -142, 17],
+        [side * 36, -138, 20],
+      ];
+      lines.push(
+        { a: ant[0], b: ant[1], rgb: '147,205,255', alpha: 0.78, width: 1.2 },
+        { a: ant[1], b: ant[2], rgb: '147,205,255', alpha: 0.65, width: 1.0 },
+        { a: ant[2], b: ant[3], rgb: '125,196,255', alpha: 0.42, width: 0.8 }
+      );
+      nodes.push({ p: ant[2], r: 1.6, hot: false });
+      nodes.push({ p: ant[3], r: 1.5, hot: false });
+
+      // Single pair of cambered 3D Diptera wings
+      const wRootF = [side * 34, -56, 20];
+      const wRootB = [side * 34, -18, 18];
+      const wLead1 = [side * 102, -52, 34];
+      const wLead2 = [side * 176, -34, 42];
+      const wTip = [side * 238, -10, 32];
+      const wMid1 = [side * 106, -24, 40];
+      const wMid2 = [side * 174, -4, 38];
+      const wTrail1 = [side * 96, 16, 26];
+      const wTrail2 = [side * 168, 24, 28];
+      const wTrail3 = [side * 218, 16, 26];
+
+      const wingFacets = [
+        [wRootF, wLead1, wMid1, wRootB],
+        [wLead1, wLead2, wMid2, wMid1],
+        [wLead2, wTip, wMid2],
+        [wRootB, wMid1, wTrail1],
+        [wMid1, wMid2, wTrail2, wTrail1],
+        [wMid2, wTip, wTrail3, wTrail2],
+      ];
+      for (const pts of wingFacets) {
+        facets.push({
+          pts,
+          kind: 'wing',
+          fillRgb: '56,189,248',
+          fillAlpha: 0.16,
+          strokeRgb: '125,196,255',
+          strokeAlpha: 0.62,
+        });
+      }
+      // Diptera wing venation (costa, radial, medial, cubital, crossveins)
+      const veins = [
+        [wRootF, wLead1, 1.45, 0.85],
+        [wLead1, wLead2, 1.35, 0.82],
+        [wLead2, wTip, 1.25, 0.82],
+        [wRootF, wMid1, 1.0, 0.52],
+        [wMid1, wMid2, 0.95, 0.5],
+        [wMid2, wTip, 0.9, 0.48],
+        [wRootB, wMid1, 0.9, 0.45],
+        [wRootB, wTrail1, 0.9, 0.48],
+        [wMid1, wTrail2, 0.8, 0.36],
+        [wMid2, wTrail3, 0.8, 0.36],
+        [wLead1, wMid1, 0.75, 0.32],
+        [wLead2, wMid2, 0.75, 0.32],
+        [wTrail1, wTrail2, 0.85, 0.44],
+        [wTrail2, wTrail3, 0.85, 0.44],
+        [wTrail3, wTip, 0.9, 0.5],
+      ];
+      for (const [a, b, width, alpha] of veins) {
+        lines.push({ a, b, rgb: '147,205,255', alpha, width });
+      }
+      nodes.push({ p: wTip, r: 3.1, hot: true, phase: side > 0 ? 0.4 : 2.0 });
+      nodes.push({ p: wLead2, r: 2.3, hot: false });
+      nodes.push({ p: wLead1, r: 2.0, hot: false });
+      nodes.push({ p: wMid1, r: 1.9, hot: false });
+      nodes.push({ p: wMid2, r: 1.9, hot: false });
+      nodes.push({ p: wTrail3, r: 2.4, hot: true, phase: side > 0 ? 1.8 : 0.7 });
+      nodes.push({ p: wTrail2, r: 1.9, hot: false });
+      nodes.push({ p: wTrail1, r: 1.8, hot: false });
+
+      // Halteres (reduced hindwings, hallmark of Diptera)
+      const hBase = [side * 28, -2, 8];
+      const hTip = [side * 48, 12, 2];
+      lines.push({ a: hBase, b: hTip, rgb: '147,205,255', alpha: 0.8, width: 1.15 });
+      nodes.push({ p: hTip, r: 3.6, hot: true, phase: side > 0 ? 2.6 : 1.1 });
+
+      // 6 Articulated 3D Legs (extending outward and ventrally -z)
+      const legChains = [
+        // Foreleg
+        [[side * 22, -72, -12], [side * 54, -94, -28], [side * 76, -138, -44], [side * 96, -168, -52]],
+        // Midleg
+        [[side * 28, -36, -14], [side * 76, -12, -34], [side * 122, 34, -54], [side * 150, 68, -64]],
+        // Hindleg
+        [[side * 22, -4, -14], [side * 58, 42, -36], [side * 74, 114, -56], [side * 88, 168, -66]],
+      ];
+      for (const chain of legChains) {
+        for (let i = 0; i < chain.length - 1; i++) {
+          lines.push({
+            a: chain[i],
+            b: chain[i + 1],
+            rgb: '147,205,255',
+            alpha: i === 0 ? 0.68 : i === 1 ? 0.58 : 0.48,
+            width: i === 0 ? 1.5 : i === 1 ? 1.25 : 1.0,
+          });
+          if (i > 0) nodes.push({ p: chain[i], r: 2.0, hot: false });
+        }
+        // Tarsal claw fork at foot tip
+        const foot = chain[chain.length - 1];
+        const prev = chain[chain.length - 2];
+        const dx = foot[0] - prev[0];
+        const dy = foot[1] - prev[1];
+        const len = Math.hypot(dx, dy) || 1;
+        const ux = dx / len, uy = dy / len;
+        const px = -uy, py = ux;
+        lines.push(
+          { a: foot, b: [foot[0] + ux * 6 + px * 5, foot[1] + uy * 6 + py * 5, foot[2] - 2], rgb: '147,205,255', alpha: 0.5, width: 0.85 },
+          { a: foot, b: [foot[0] + ux * 6 - px * 5, foot[1] + uy * 6 - py * 5, foot[2] - 2], rgb: '147,205,255', alpha: 0.5, width: 0.85 }
+        );
+        nodes.push({ p: foot, r: 1.7, hot: false });
+      }
+    }
+
+    // 4. Two tilted 3D orbital rings (background)
+    const ringOuter = makeRing3D(245, 64, 1.18, 0.22);
+    const ringInner = makeRing3D(192, 64, 1.28, -0.18);
+
+    let rafId = 0;
+    let running = false;
+    let lastTs = 0;
+    let t = 0;
+    let width = 660;
+    let height = 660;
+    let dpr = 1;
+
+    // Interactive drag / hover state
+    let dragging = false;
+    let lastPtrX = 0;
+    let lastPtrY = 0;
+    let dragYaw = 0;
+    let dragPitch = 0;
+    let hoverPitchTarget = 0;
+    let hoverPitch = 0;
+
+    function resize() {
+      const rect = canvas.getBoundingClientRect();
+      const w = Math.max(120, Math.round(rect.width || canvas.clientWidth || 660));
+      const h = Math.max(120, Math.round(rect.height || canvas.clientHeight || w));
+      const nextDpr = Math.min(window.devicePixelRatio || 1, 2);
+      if (w === width && h === height && nextDpr === dpr && canvas.width === Math.round(w * nextDpr)) return;
+      width = w;
+      height = h;
+      dpr = nextDpr;
+      canvas.width = Math.round(w * dpr);
+      canvas.height = Math.round(h * dpr);
+    }
+
+    function rotateAndProject(p, cy, sy, cx, sx, cz, sz, bobY, centerX, centerY, scale) {
+      const x0 = p[0];
+      const y0 = p[1] + bobY;
+      const z0 = p[2];
+      // Yaw around Y-axis
+      const x1 = x0 * cy + z0 * sy;
+      const z1 = -x0 * sy + z0 * cy;
+      // Pitch around X-axis
+      const y2 = y0 * cx - z1 * sx;
+      const z2 = y0 * sx + z1 * cx;
+      // Roll around Z-axis
+      const x3 = x1 * cz - y2 * sz;
+      const y3 = x1 * sz + y2 * cz;
+
+      const fov = 740;
+      const camZ = 660;
+      const k = fov / Math.max(120, camZ - z2);
+      return { x: centerX + x3 * k * scale, y: centerY + y3 * k * scale, z: z2, k };
+    }
+
+    function depthAlpha(z) {
+      return clamp((z + 220) / 420, 0.28, 1.0);
+    }
+
+    function drawFrame(nowSec) {
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      ctx.clearRect(0, 0, width, height);
+
+      const centerX = width * 0.5;
+      const centerY = height * 0.51;
+      const scale = Math.min(width, height) / 620;
+
+      // Ambient radial blue glow
+      const glow = ctx.createRadialGradient(centerX, centerY - 12 * scale, 4, centerX, centerY, 285 * scale);
+      glow.addColorStop(0, 'rgba(56, 189, 248, 0.17)');
+      glow.addColorStop(0.45, 'rgba(29, 78, 216, 0.08)');
+      glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, width, height);
+
+      const yaw = reducedMotion ? 0.52 + dragYaw : nowSec * 0.42 + dragYaw;
+      const pitch = reducedMotion
+        ? 0.38 + dragPitch + hoverPitch
+        : 0.36 + Math.sin(nowSec * 0.7) * 0.06 + dragPitch + hoverPitch;
+      const roll = reducedMotion ? 0 : Math.sin(nowSec * 0.5) * 0.05;
+      const bobY = reducedMotion ? 0 : Math.sin(nowSec * 1.1) * 4;
+
+      const cy = Math.cos(yaw), sy = Math.sin(yaw);
+      const cp = Math.cos(pitch), sp = Math.sin(pitch);
+      const cr = Math.cos(roll), sr = Math.sin(roll);
+
+      // Slow counter-precessing orbital rings
+      const rYaw = yaw * -0.15;
+      const rcy = Math.cos(rYaw), rsy = Math.sin(rYaw);
+      const drawList = [];
+
+      // Subtle vertical axis line
+      const axTop = rotateAndProject([0, -220, 0], cy, sy, cp, sp, cr, sr, 0, centerX, centerY, scale);
+      const axBot = rotateAndProject([0, 220, 0], cy, sy, cp, sp, cr, sr, 0, centerX, centerY, scale);
+      drawList.push({
+        type: 'line',
+        z: -240,
+        a: axTop,
+        b: axBot,
+        rgb: '96,165,250',
+        alpha: 0.10,
+        width: 1,
+        dash: [3, 7],
+      });
+
+      function addRing(ringPts, rgb, alpha, dashed) {
+        const proj = ringPts.map((pt) => rotateAndProject(pt, rcy, rsy, cp * 0.9, sp * 0.9, 1, 0, 0, centerX, centerY, scale));
+        for (let i = 0; i < proj.length; i++) {
+          if (dashed && i % 2 === 1) continue;
+          const a = proj[i];
+          const b = proj[(i + 1) % proj.length];
+          const mz = (a.z + b.z) * 0.5;
+          drawList.push({
+            type: 'line',
+            z: mz - 60,
+            a,
+            b,
+            rgb,
+            alpha: alpha * (0.55 + 0.45 * depthAlpha(mz)),
+            width: 1,
+          });
+        }
+      }
+      addRing(ringOuter, '96,165,250', 0.16, false);
+      addRing(ringInner, '56,189,248', 0.22, true);
+
+      // Facets (body, eyes, cambered wings)
+      for (const f of facets) {
+        const proj = f.pts.map((pt) => rotateAndProject(pt, cy, sy, cp, sp, cr, sr, bobY, centerX, centerY, scale));
+        let mz = 0;
+        for (const q of proj) mz += q.z;
+        mz /= proj.length;
+        const da = depthAlpha(mz);
+
+        // Compute projected normal magnitude for subtle angular shimmer on wings/body
+        const ax = proj[1].x - proj[0].x, ay = proj[1].y - proj[0].y;
+        const bx = proj[2].x - proj[0].x, by = proj[2].y - proj[0].y;
+        const cross = ax * by - ay * bx;
+        const facing = f.kind === 'wing' ? clamp(Math.abs(cross) / (5000 * scale * scale), 0.35, 1.35) : 1;
+
+        drawList.push({
+          type: 'facet',
+          z: mz,
+          pts: proj,
+          fillRgb: f.fillRgb,
+          fillAlpha: clamp(f.fillAlpha * da * facing, 0.05, 0.85),
+          strokeRgb: f.strokeRgb,
+          strokeAlpha: clamp(f.strokeAlpha * da, 0.18, 0.92),
+          width: f.kind === 'wing' ? 0.9 : 0.85,
+        });
+      }
+
+      // Lines (ribs, veins, proboscis, antennae, halteres, legs)
+      for (const ln of lines) {
+        const a = rotateAndProject(ln.a, cy, sy, cp, sp, cr, sr, bobY, centerX, centerY, scale);
+        const b = rotateAndProject(ln.b, cy, sy, cp, sp, cr, sr, bobY, centerX, centerY, scale);
+        const mz = (a.z + b.z) * 0.5;
+        drawList.push({
+          type: 'line',
+          z: mz + 1,
+          a,
+          b,
+          rgb: ln.rgb,
+          alpha: clamp(ln.alpha * depthAlpha(mz), 0.16, 0.98),
+          width: ln.width * ((a.k + b.k) * 0.45) * scale,
+        });
+      }
+
+      // Nodes (joints, wingtips, core, eye highlight, proboscis tip)
+      for (const nd of nodes) {
+        const p = rotateAndProject(nd.p, cy, sy, cp, sp, cr, sr, bobY, centerX, centerY, scale);
+        const pulse = nd.hot && !reducedMotion ? 0.72 + 0.28 * Math.sin(nowSec * 2.2 + (nd.phase || 0)) : 1;
+        drawList.push({
+          type: 'node',
+          z: p.z + 2,
+          p,
+          r: nd.r * p.k * scale,
+          hot: nd.hot,
+          alpha: depthAlpha(p.z) * pulse,
+        });
+      }
+
+      // Painter's algorithm: sort back-to-front
+      drawList.sort((u, v) => u.z - v.z);
+
+      ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      for (const item of drawList) {
+        if (item.type === 'facet') {
+          ctx.beginPath();
+          ctx.moveTo(item.pts[0].x, item.pts[0].y);
+          for (let i = 1; i < item.pts.length; i++) ctx.lineTo(item.pts[i].x, item.pts[i].y);
+          ctx.closePath();
+          ctx.fillStyle = `rgba(${item.fillRgb},${item.fillAlpha.toFixed(3)})`;
+          ctx.fill();
+          ctx.strokeStyle = `rgba(${item.strokeRgb},${item.strokeAlpha.toFixed(3)})`;
+          ctx.lineWidth = item.width;
+          ctx.stroke();
+        } else if (item.type === 'line') {
+          if (item.dash) ctx.setLineDash(item.dash);
+          ctx.beginPath();
+          ctx.moveTo(item.a.x, item.a.y);
+          ctx.lineTo(item.b.x, item.b.y);
+          ctx.strokeStyle = `rgba(${item.rgb},${item.alpha.toFixed(3)})`;
+          ctx.lineWidth = Math.max(0.6, item.width);
+          ctx.stroke();
+          if (item.dash) ctx.setLineDash([]);
+        } else if (item.type === 'node') {
+          const r = Math.max(1.1, item.r);
+          if (item.hot || r > 1.8) {
+            const bloomR = r * (item.hot ? 4.2 : 2.8);
+            const ng = ctx.createRadialGradient(item.p.x, item.p.y, 0, item.p.x, item.p.y, bloomR);
+            const rgb = item.hot ? '56,189,248' : '186,230,253';
+            ng.addColorStop(0, `rgba(${rgb},${(item.alpha * (item.hot ? 0.65 : 0.35)).toFixed(3)})`);
+            ng.addColorStop(1, `rgba(${rgb},0)`);
+            ctx.fillStyle = ng;
+            ctx.beginPath();
+            ctx.arc(item.p.x, item.p.y, bloomR, 0, Math.PI * 2);
+            ctx.fill();
+          }
+          ctx.beginPath();
+          ctx.arc(item.p.x, item.p.y, r, 0, Math.PI * 2);
+          ctx.fillStyle = item.hot
+            ? `rgba(56,189,248,${clamp(item.alpha + 0.15, 0.35, 1).toFixed(3)})`
+            : `rgba(186,230,253,${clamp(item.alpha, 0.28, 0.95).toFixed(3)})`;
+          ctx.fill();
+        }
+      }
+    }
+
+    function tick(ts) {
+      if (!running) return;
+      if (!lastTs) lastTs = ts;
+      const dt = Math.min(0.05, Math.max(0, (ts - lastTs) / 1000));
+      lastTs = ts;
+      t += dt;
+
+      if (!dragging) {
+        dragYaw = lerp(dragYaw, 0, Math.min(1, dt * 1.4));
+        dragPitch = lerp(dragPitch, 0, Math.min(1, dt * 1.8));
+      }
+      hoverPitch = lerp(hoverPitch, hoverPitchTarget, Math.min(1, dt * 4.5));
+
+      resize();
+      drawFrame(t);
+      rafId = window.requestAnimationFrame(tick);
+    }
+
+    function renderStatic() {
+      resize();
+      drawFrame(0);
+    }
+
+    // Interactive pointer controls
+    canvas.addEventListener('pointerdown', (e) => {
+      dragging = true;
+      lastPtrX = e.clientX;
+      lastPtrY = e.clientY;
+      try { canvas.setPointerCapture(e.pointerId); } catch {}
+    });
+    canvas.addEventListener('pointermove', (e) => {
+      const rect = canvas.getBoundingClientRect();
+      if (dragging) {
+        const dx = e.clientX - lastPtrX;
+        const dy = e.clientY - lastPtrY;
+        lastPtrX = e.clientX;
+        lastPtrY = e.clientY;
+        dragYaw += dx * 0.0085;
+        dragPitch = clamp(dragPitch + dy * 0.0065, -0.75, 0.75);
+        if (reducedMotion) renderStatic();
+      } else if (rect.height > 0) {
+        const ny = (e.clientY - rect.top) / rect.height - 0.5;
+        hoverPitchTarget = clamp(ny * 0.28, -0.14, 0.14);
+      }
+    });
+    function endDrag() { dragging = false; }
+    canvas.addEventListener('pointerup', endDrag);
+    canvas.addEventListener('pointercancel', endDrag);
+    canvas.addEventListener('pointerleave', () => {
+      dragging = false;
+      hoverPitchTarget = 0;
+    });
+
+    if (typeof ResizeObserver !== 'undefined') {
+      const ro = new ResizeObserver(() => {
+        if (!canvas.closest('#auth-screen')?.hidden) {
+          resize();
+          if (reducedMotion) renderStatic();
+        }
+      });
+      ro.observe(canvas);
+    }
+
+    authFlyCtrl = {
+      start() {
+        resize();
+        if (reducedMotion) {
+          renderStatic();
+          return;
+        }
+        if (running) return;
+        running = true;
+        lastTs = 0;
+        rafId = window.requestAnimationFrame(tick);
+      },
+      stop() {
+        running = false;
+        if (rafId) {
+          window.cancelAnimationFrame(rafId);
+          rafId = 0;
+        }
+      },
+    };
+
+    if (!canvas.closest('#auth-screen')?.hidden) {
+      authFlyCtrl.start();
     }
   }
 

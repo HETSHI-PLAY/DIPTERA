@@ -5408,6 +5408,7 @@ function createServer(options = {}) {
           const cookie = auth.buildSessionCookie(result.token, {
             maxAgeSec: result.maxAgeSec,
             secure: curEnvCfg.cookieSecure,
+            persistent: body.remember !== false,
           });
           return sendJson(res, method, 200, { ok: true, user: result.user }, { 'Set-Cookie': cookie });
         }

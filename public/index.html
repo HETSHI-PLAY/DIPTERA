@@ -11,46 +11,87 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261204c" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261204c" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261204c" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261223b" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261223b" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261223b" />
 </head>
 
 <body>
   <!-- Auth Gate Screen (Tampil saat AUTH_ENABLED=true dan belum login) -->
   <section id="auth-screen" class="auth-screen" hidden aria-label="Halaman Login">
-    <div class="auth-card">
-      <div class="auth-brand">
-        <div class="brand-mark" aria-hidden="true">
-          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M12 3l8 4v5c0 5-3.5 8.5-8 9-4.5-.5-8-4-8-9V7l8-4z" />
-            <path d="M9 12l2 2 4-4" />
+    <!-- Panel kiri: ilustrasi 3D lalat ordo Diptera (berputar 360° pada sumbu Y) -->
+    <div class="auth-art" aria-hidden="true">
+      <div class="auth-art-label"><span class="auth-dot"></span>DIPTERA</div>
+
+      <canvas id="auth-fly-canvas" class="auth-fly-canvas" width="660" height="660" aria-hidden="true"></canvas>
+    </div>
+
+    <!-- Panel kanan: form login -->
+    <div class="auth-panel">
+      <header class="auth-panel-head">
+        <div class="auth-logo">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 6.5v11" />
+            <path d="M12 9 L20 7.5 L18.5 12 L12 12.5" />
+            <path d="M12 9 L4 7.5 L5.5 12 L12 12.5" />
+            <circle cx="12" cy="5" r="1.6" />
+            <path d="M12 17.5 L12 20" />
           </svg>
+          <span>DIPTERA</span>
         </div>
-        <div>
-          <h1 class="auth-title">Masuk ke Diptera</h1>
-          <p class="auth-subtitle">ASOC &amp; SOC Unified Platform</p>
-        </div>
-      </div>
+        <span class="auth-meta">ASOC · SOC</span>
+      </header>
 
-      <form id="login-form" class="auth-form" novalidate>
-        <div class="field">
-          <label class="field-label" for="login-username">Username</label>
-          <input type="text" id="login-username" name="username" autocomplete="username" placeholder="Username" required spellcheck="false" />
-        </div>
+      <div class="auth-panel-body">
+        <p class="auth-eyebrow">Operator Access</p>
+        <h1 class="auth-title">Sign in to workspace</h1>
+        <p class="auth-subtitle">Enter your analyst username and password to access the Diptera console.</p>
 
-        <div class="field">
-          <label class="field-label" for="login-password">Password</label>
-          <div class="pw-input-wrap">
-            <input type="password" id="login-password" name="password" autocomplete="current-password" placeholder="Password" required />
-            <button type="button" id="btn-toggle-login-pw" class="btn ghost btn-xs pw-toggle-btn">Lihat</button>
+        <form id="login-form" class="auth-form" novalidate>
+          <div class="auth-field">
+            <label class="auth-label" for="login-username">Username</label>
+            <div class="auth-input">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="8" r="3.5" />
+                <path d="M5 20c.8-3.6 3.6-5.5 7-5.5s6.2 1.9 7 5.5" />
+              </svg>
+              <input type="text" id="login-username" name="username" autocomplete="username" placeholder="username" required spellcheck="false" />
+            </div>
           </div>
-        </div>
 
-        <div id="login-error" class="auth-error" hidden role="alert"></div>
+          <div class="auth-field">
+            <label class="auth-label" for="login-password">Password</label>
+            <div class="auth-input">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="5" y="10.5" width="14" height="9.5" rx="1.5" />
+                <path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5" />
+              </svg>
+              <input type="password" id="login-password" name="password" autocomplete="current-password" placeholder="••••••••" required />
+              <button type="button" id="btn-toggle-login-pw" class="auth-eye" aria-label="Tampilkan password" aria-pressed="false">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12z" />
+                  <circle cx="12" cy="12" r="2.8" />
+                  <path class="auth-eye-slash" d="M4 4l16 16" />
+                </svg>
+              </button>
+            </div>
+          </div>
 
-        <button type="submit" id="btn-login-submit" class="btn accent auth-submit-btn">Masuk</button>
-      </form>
+          <label class="auth-check">
+            <input type="checkbox" id="login-remember" name="remember" checked />
+            <span>Keep session active</span>
+          </label>
+
+          <div id="login-error" class="auth-error" hidden role="alert"></div>
+
+          <button type="submit" id="btn-login-submit" class="auth-submit-btn">
+            <span class="auth-submit-label">Sign In</span>
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M5 12h14M13 6l6 6-6 6" />
+            </svg>
+          </button>
+        </form>
+      </div>
     </div>
   </section>
 
@@ -1635,7 +1676,7 @@
   <script src="/js/numbering.js?v=20261204c"></script>
   <script src="/js/extract.js?v=20261204c"></script>
   <script src="/js/markdown.js?v=20261204c"></script>
-  <script src="/js/app.js?v=20261204c"></script>
+  <script src="/js/app.js?v=20261223b"></script>
 </body>
 
 </html>

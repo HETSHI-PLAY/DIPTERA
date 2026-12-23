@@ -110,8 +110,8 @@ function buildSessionCookie(token, opts = {}) {
     'Path=/',
     'HttpOnly',
     'SameSite=Lax',
-    `Max-Age=${maxAgeSec}`,
   ];
+  if (opts.persistent !== false) parts.push(`Max-Age=${maxAgeSec}`);
   if (opts.secure) parts.push('Secure');
   return parts.join('; ');
 }
