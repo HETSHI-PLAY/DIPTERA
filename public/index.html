@@ -11,19 +11,131 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261223b" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261223b" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261223b" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261223i" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261223i" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261223i" />
 </head>
 
 <body>
   <!-- Auth Gate Screen (Tampil saat AUTH_ENABLED=true dan belum login) -->
   <section id="auth-screen" class="auth-screen" hidden aria-label="Halaman Login">
-    <!-- Panel kiri: ilustrasi 3D lalat ordo Diptera (berputar 360° pada sumbu Y) -->
-    <div class="auth-art" aria-hidden="true">
+    <!-- Panel kiri: simulasi 3D interaktif lalat ordo Diptera (opsi 3D / 2D) -->
+    <div class="auth-art">
       <div class="auth-art-label"><span class="auth-dot"></span>DIPTERA</div>
+      <div class="auth-mode-toggle" role="group" aria-label="Mode tampilan lalat">
+        <button type="button" id="btn-auth-mode-3d" class="auth-mode-btn active" data-auth-mode="3d" aria-pressed="true">3D</button>
+        <button type="button" id="btn-auth-mode-2d" class="auth-mode-btn" data-auth-mode="2d" aria-pressed="false">2D</button>
+      </div>
 
       <canvas id="auth-fly-canvas" class="auth-fly-canvas" width="660" height="660" aria-hidden="true"></canvas>
+      <svg id="auth-fly-2d" class="auth-fly" hidden aria-hidden="true" viewBox="0 0 600 640" fill="none" stroke-linecap="round" stroke-linejoin="round">
+        <defs>
+          <radialGradient id="fly-glow" cx="50%" cy="44%" r="50%">
+            <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.20" />
+            <stop offset="55%" stop-color="#1d4ed8" stop-opacity="0.06" />
+            <stop offset="100%" stop-color="#000" stop-opacity="0" />
+          </radialGradient>
+          <linearGradient id="fly-wing" x1="0" y1="0" x2="1" y2="0.3">
+            <stop offset="0%" stop-color="#60a5fa" stop-opacity="0.30" />
+            <stop offset="60%" stop-color="#38bdf8" stop-opacity="0.08" />
+            <stop offset="100%" stop-color="#38bdf8" stop-opacity="0.02" />
+          </linearGradient>
+          <linearGradient id="fly-body" x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" stop-color="#1e3a5f" stop-opacity="0.9" />
+            <stop offset="100%" stop-color="#0b1524" stop-opacity="0.9" />
+          </linearGradient>
+          <filter id="fly-node-glow" x="-200%" y="-200%" width="500%" height="500%">
+            <feGaussianBlur stdDeviation="3" result="b" />
+            <feMerge><feMergeNode in="b" /><feMergeNode in="SourceGraphic" /></feMerge>
+          </filter>
+
+          <!-- Setengah tubuh kanan; dicerminkan untuk sisi kiri -->
+          <g id="fly-half">
+            <!-- Sayap (Diptera hanya punya sepasang sayap) -->
+            <path class="fly-wing" d="M336 236 L420 212 L520 220 L568 250 L544 282 L452 302 L372 284 L342 260 Z" />
+            <g class="fly-vein">
+              <path d="M336 236 L568 250" />
+              <path d="M338 244 L544 282" />
+              <path d="M340 252 L452 302" />
+              <path d="M342 258 L372 284" />
+              <path d="M336 236 L420 212" />
+              <path d="M336 236 L520 220" />
+              <path d="M420 212 L460 243" />
+              <path d="M520 220 L500 266" />
+              <path d="M460 243 L500 266" />
+              <path d="M412 254 L420 290" />
+            </g>
+            <!-- Halter (sayap belakang tereduksi, ciri khas Diptera) -->
+            <path class="fly-line" d="M330 292 L352 308" />
+            <circle class="fly-haltere" cx="355" cy="310" r="4.5" />
+            <!-- Kaki depan, tengah, belakang -->
+            <path class="fly-leg" d="M316 224 L354 196 L374 148 L382 116 L380 100" />
+            <path class="fly-leg" d="M332 268 L384 300 L434 352 L460 388" />
+            <path class="fly-leg" d="M322 296 L362 342 L382 420 L394 470 L398 490" />
+            <!-- Antena aristate -->
+            <path class="fly-line" d="M304 172 L312 154 L318 146" />
+            <path class="fly-line-faint" d="M318 146 L334 124" />
+            <!-- Mata majemuk -->
+            <ellipse class="fly-eye" cx="317" cy="188" rx="13" ry="16" />
+            <path class="fly-line-faint" d="M309 178 L325 198 M309 198 L325 178" />
+            <!-- Titik sendi -->
+            <g class="fly-nodes" filter="url(#fly-node-glow)">
+              <circle cx="354" cy="196" r="2.4" />
+              <circle cx="374" cy="148" r="2.4" />
+              <circle cx="380" cy="100" r="1.8" />
+              <circle cx="384" cy="300" r="2.4" />
+              <circle cx="434" cy="352" r="2.4" />
+              <circle cx="460" cy="388" r="1.8" />
+              <circle cx="362" cy="342" r="2.4" />
+              <circle cx="382" cy="420" r="2.4" />
+              <circle cx="398" cy="490" r="1.8" />
+              <circle cx="334" cy="124" r="1.8" />
+              <circle class="hot" cx="568" cy="250" r="3" />
+              <circle cx="520" cy="220" r="2.4" />
+              <circle cx="420" cy="212" r="2.4" />
+              <circle class="hot" cx="544" cy="282" r="2.6" />
+              <circle cx="452" cy="302" r="2.4" />
+              <circle cx="460" cy="243" r="2" />
+              <circle cx="500" cy="266" r="2" />
+              <circle cx="412" cy="254" r="1.6" />
+            </g>
+          </g>
+        </defs>
+
+        <circle cx="300" cy="300" r="290" fill="url(#fly-glow)" stroke="none" />
+        <g class="fly-rings">
+          <circle cx="300" cy="300" r="250" />
+          <circle cx="300" cy="300" r="196" class="dash" />
+          <circle cx="300" cy="300" r="132" />
+        </g>
+        <path class="fly-axis" d="M300 40 L300 580" />
+
+        <use href="#fly-half" />
+        <use href="#fly-half" transform="translate(600 0) scale(-1 1)" />
+
+        <!-- Kepala -->
+        <path class="fly-body" d="M300 166 L322 174 L328 196 L300 212 L272 196 L278 174 Z" />
+        <path class="fly-line-faint" d="M300 166 L300 212 M278 174 L322 174" />
+        <!-- Toraks -->
+        <path class="fly-body" d="M300 214 L330 222 L344 252 L338 284 L300 304 L262 284 L256 252 L270 222 Z" />
+        <path class="fly-line" d="M300 228 L322 258 L300 290 L278 258 Z" />
+        <path class="fly-line-faint" d="M270 222 L300 228 L330 222 M256 252 L278 258 M344 252 L322 258 M262 284 L300 290 L338 284" />
+        <!-- Skutelum -->
+        <path class="fly-body" d="M284 306 L300 300 L316 306 L300 320 Z" />
+        <!-- Abdomen bersegmen -->
+        <path class="fly-body" d="M270 324 L300 322 L330 324 L334 346 L333 370 L328 394 L320 416 L310 434 L300 446 L290 434 L280 416 L272 394 L267 370 L266 346 Z" />
+        <path class="fly-line-faint" d="M266 346 L300 352 L334 346 M267 370 L300 376 L333 370 M272 394 L300 400 L328 394 M280 416 L300 421 L320 416 M290 434 L300 437 L310 434 M300 322 L300 446" />
+
+        <g class="fly-nodes" filter="url(#fly-node-glow)">
+          <circle class="hot" cx="300" cy="258" r="3.2" />
+          <circle cx="300" cy="228" r="2.2" />
+          <circle cx="300" cy="290" r="2.2" />
+          <circle cx="300" cy="166" r="2" />
+          <circle cx="300" cy="352" r="1.8" />
+          <circle cx="300" cy="400" r="1.8" />
+          <circle cx="300" cy="446" r="2.2" />
+        </g>
+      </svg>
     </div>
 
     <!-- Panel kanan: form login -->
@@ -1676,7 +1788,7 @@
   <script src="/js/numbering.js?v=20261204c"></script>
   <script src="/js/extract.js?v=20261204c"></script>
   <script src="/js/markdown.js?v=20261204c"></script>
-  <script src="/js/app.js?v=20261223b"></script>
+  <script src="/js/app.js?v=20261223i"></script>
 </body>
 
 </html>

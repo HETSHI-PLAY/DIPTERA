@@ -7147,7 +7147,11 @@
     });
 
     $('#login-form')?.addEventListener('submit', handleLoginSubmit);
+    authVisualMode = loadAuthVisualMode();
     initAuthFly3D();
+    setAuthVisualMode(authVisualMode, false);
+    $("#btn-auth-mode-3d")?.addEventListener("click", () => setAuthVisualMode("3d", true));
+    $("#btn-auth-mode-2d")?.addEventListener("click", () => setAuthVisualMode("2d", true));
     $('#btn-toggle-login-pw')?.addEventListener('click', () => {
       const inp = $('#login-password');
       const btn = $('#btn-toggle-login-pw');
@@ -7534,9 +7538,50 @@
 
   /* ---------- 3D Diptera Fly Canvas Renderer (Login Page) ---------- */
 
+  const AUTH_VISUAL_MODE_KEY = "diptera.loginVisualMode.v1";
+  let authVisualMode = "3d";
   let authFlyCtrl = null;
 
+  function loadAuthVisualMode() {
+    try {
+      return localStorage.getItem(AUTH_VISUAL_MODE_KEY) === "2d" ? "2d" : "3d";
+    } catch {
+      return "3d";
+    }
+  }
+
+  function setAuthVisualMode(mode, persistChoice = true) {
+    authVisualMode = mode === "2d" ? "2d" : "3d";
+    if (persistChoice) {
+      try { localStorage.setItem(AUTH_VISUAL_MODE_KEY, authVisualMode); } catch {}
+    }
+    const canvas = $("#auth-fly-canvas");
+    const svg2d = $("#auth-fly-2d");
+    const btn3d = $("#btn-auth-mode-3d");
+    const btn2d = $("#btn-auth-mode-2d");
+    if (canvas) canvas.hidden = authVisualMode !== "3d";
+    if (svg2d) {
+      if (authVisualMode === "2d") svg2d.removeAttribute("hidden");
+      else svg2d.setAttribute("hidden", "");
+    }
+    if (btn3d) {
+      btn3d.classList.toggle("active", authVisualMode === "3d");
+      btn3d.setAttribute("aria-pressed", String(authVisualMode === "3d"));
+    }
+    if (btn2d) {
+      btn2d.classList.toggle("active", authVisualMode === "2d");
+      btn2d.setAttribute("aria-pressed", String(authVisualMode === "2d"));
+    }
+    const authVisible = $("#auth-screen") && !$("#auth-screen").hidden;
+    if (authVisualMode === "3d" && authVisible) {
+      authFlyCtrl?.start();
+    } else {
+      authFlyCtrl?.stop();
+    }
+  }
+
   function startAuthFly3D() {
+    if (authVisualMode !== "3d") return;
     authFlyCtrl?.start();
   }
 
@@ -7555,9 +7600,351 @@
       window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
     );
 
+    // ---- 3D Math, Exponential Damping & Quaternions ----
     const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
     const lerp = (a, b, t) => a + (b - a) * t;
+    const randRange = (a, b) => a + Math.random() * (b - a);
+    const smoothstep = (a, b, x) => {
+      const u = clamp((x - a) / Math.max(1e-5, b - a), 0, 1);
+      return u * u * (3 - 2 * u);
+    };
+    const wrapAngle = (a) => {
+      let r = a;
+      while (r > Math.PI) r -= Math.PI * 2;
+      while (r < -Math.PI) r += Math.PI * 2;
+      return r;
+    };
+    const dampAlpha = (speed, dt) => 1 - Math.exp(-speed * Math.max(0, dt));
+    const damp = (cur, target, speed, dt) => cur + (target - cur) * dampAlpha(speed, dt);
+    const dampAngle = (cur, target, speed, dt) =>
+      wrapAngle(cur + wrapAngle(target - cur) * dampAlpha(speed, dt));
 
+    const v3Add = (a, b) => [a[0] + b[0], a[1] + b[1], a[2] + b[2]];
+    const v3Sub = (a, b) => [a[0] - b[0], a[1] - b[1], a[2] - b[2]];
+    const v3Scale = (a, s) => [a[0] * s, a[1] * s, a[2] * s];
+    const v3Dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    const v3Cross = (a, b) => [
+      a[1] * b[2] - a[2] * b[1],
+      a[2] * b[0] - a[0] * b[2],
+      a[0] * b[1] - a[1] * b[0],
+    ];
+    const v3Len = (a) => Math.hypot(a[0], a[1], a[2]);
+    const v3Norm = (a, fallback = [0, -1, 0]) => {
+      const l = v3Len(a);
+      return l > 1e-5 ? [a[0] / l, a[1] / l, a[2] / l] : fallback.slice();
+    };
+    const v3Lerp = (a, b, t) => [
+      a[0] + (b[0] - a[0]) * t,
+      a[1] + (b[1] - a[1]) * t,
+      a[2] + (b[2] - a[2]) * t,
+    ];
+
+    const Q = {
+      id: () => [0, 0, 0, 1],
+      fromAxisAngle(ax, ay, az, rad) {
+        const len = Math.hypot(ax, ay, az) || 1;
+        const h = rad * 0.5;
+        const s = Math.sin(h) / len;
+        return [ax * s, ay * s, az * s, Math.cos(h)];
+      },
+      mul(a, b) {
+        return [
+          a[3] * b[0] + a[0] * b[3] + a[1] * b[2] - a[2] * b[1],
+          a[3] * b[1] - a[0] * b[2] + a[1] * b[3] + a[2] * b[0],
+          a[3] * b[2] + a[0] * b[1] - a[1] * b[0] + a[2] * b[3],
+          a[3] * b[3] - a[0] * b[0] - a[1] * b[1] - a[2] * b[2],
+        ];
+      },
+      norm(q) {
+        const l = Math.hypot(q[0], q[1], q[2], q[3]);
+        return l > 1e-6 ? [q[0] / l, q[1] / l, q[2] / l, q[3] / l] : [0, 0, 0, 1];
+      },
+      slerp(a, b, t) {
+        let bx = b[0], by = b[1], bz = b[2], bw = b[3];
+        let dot = a[0] * bx + a[1] * by + a[2] * bz + a[3] * bw;
+        if (dot < 0) {
+          dot = -dot;
+          bx = -bx; by = -by; bz = -bz; bw = -bw;
+        }
+        if (dot > 0.9995) {
+          return Q.norm([
+            a[0] + (bx - a[0]) * t,
+            a[1] + (by - a[1]) * t,
+            a[2] + (bz - a[2]) * t,
+            a[3] + (bw - a[3]) * t,
+          ]);
+        }
+        const theta0 = Math.acos(clamp(dot, -1, 1));
+        const sin0 = Math.sin(theta0);
+        const theta = theta0 * t;
+        const s0 = Math.cos(theta) - dot * (Math.sin(theta) / sin0);
+        const s1 = Math.sin(theta) / sin0;
+        return Q.norm([
+          a[0] * s0 + bx * s1,
+          a[1] * s0 + by * s1,
+          a[2] * s0 + bz * s1,
+          a[3] * s0 + bw * s1,
+        ]);
+      },
+      rotateVec(q, v) {
+        const qx = q[0], qy = q[1], qz = q[2], qw = q[3];
+        const vx = v[0], vy = v[1], vz = v[2];
+        const ix = qw * vx + qy * vz - qz * vy;
+        const iy = qw * vy + qz * vx - qx * vz;
+        const iz = qw * vz + qx * vy - qy * vx;
+        const iw = -qx * vx - qy * vy - qz * vz;
+        return [
+          ix * qw + iw * -qx + iy * -qz - iz * -qy,
+          iy * qw + iw * -qy + iz * -qx - ix * -qz,
+          iz * qw + iw * -qz + ix * -qy - iy * -qx,
+        ];
+      },
+      fromBasis(right, back, up) {
+        const m00 = right[0], m01 = back[0], m02 = up[0];
+        const m10 = right[1], m11 = back[1], m12 = up[1];
+        const m20 = right[2], m21 = back[2], m22 = up[2];
+        const trace = m00 + m11 + m22;
+        let q;
+        if (trace > 0) {
+          const s = Math.sqrt(trace + 1.0) * 2;
+          q = [(m21 - m12) / s, (m02 - m20) / s, (m10 - m01) / s, 0.25 * s];
+        } else if (m00 > m11 && m00 > m22) {
+          const s = Math.sqrt(1.0 + m00 - m11 - m22) * 2;
+          q = [0.25 * s, (m01 + m10) / s, (m02 + m20) / s, (m21 - m12) / s];
+        } else if (m11 > m22) {
+          const s = Math.sqrt(1.0 + m11 - m00 - m22) * 2;
+          q = [(m01 + m10) / s, 0.25 * s, (m12 + m21) / s, (m02 - m20) / s];
+        } else {
+          const s = Math.sqrt(1.0 + m22 - m00 - m11) * 2;
+          q = [(m02 + m20) / s, (m12 + m21) / s, 0.25 * s, (m10 - m01) / s];
+        }
+        return Q.norm(q);
+      },
+      // Local nose is -Y, dorsal is +Z, right is +X
+      fromForwardUp(fwdRaw, upHint = [0, 0, 1]) {
+        const fwd = v3Norm(fwdRaw, [0, -1, 0]);
+        const upUse = Math.abs(v3Dot(fwd, upHint)) > 0.96 ? [0, 1, 0] : upHint;
+        const right = v3Norm(v3Cross(upUse, fwd), [1, 0, 0]);
+        const back = v3Scale(fwd, -1);
+        const orthoUp = v3Norm(v3Cross(right, back), [0, 0, 1]);
+        return Q.fromBasis(right, back, orthoUp);
+      },
+      fromHeadingPitchBank(heading, pitch, bank) {
+        const qH = Q.fromAxisAngle(0, 0, 1, heading);
+        const qP = Q.fromAxisAngle(1, 0, 0, -pitch);
+        const qB = Q.fromAxisAngle(0, 1, 0, bank);
+        return Q.norm(Q.mul(Q.mul(qH, qP), qB));
+      },
+    };
+
+    function catmullRom(p0, p1, p2, p3, u) {
+      const u2 = u * u;
+      const u3 = u2 * u;
+      return 0.5 * (
+        2 * p1 +
+        (-p0 + p2) * u +
+        (2 * p0 - 5 * p1 + 4 * p2 - p3) * u2 +
+        (-p0 + 3 * p1 - 3 * p2 + p3) * u3
+      );
+    }
+
+    function sampleSpline(pts, uRaw) {
+      const n = pts.length;
+      if (n === 0) return [0, 0, 0];
+      if (n === 1) return pts[0].slice();
+      const segs = n - 1;
+      const u = clamp(uRaw, 0, 1) * segs;
+      const seg = Math.min(segs - 1, Math.floor(u));
+      const f = u - seg;
+      const p0 = pts[Math.max(0, seg - 1)];
+      const p1 = pts[seg];
+      const p2 = pts[seg + 1];
+      const p3 = pts[Math.min(n - 1, seg + 2)];
+      return [
+        catmullRom(p0[0], p1[0], p2[0], p3[0], f),
+        catmullRom(p0[1], p1[1], p2[1], p3[1], f),
+        catmullRom(p0[2], p1[2], p2[2], p3[2], f),
+      ];
+    }
+
+    function samplePolyline(pts, u) {
+      const segs = pts.length - 1;
+      const f = clamp(u, 0, 1) * segs;
+      const i = Math.min(segs - 1, Math.floor(f));
+      const tSeg = f - i;
+      return v3Lerp(pts[i], pts[i + 1], tSeg);
+    }
+
+    // ---- Scale & Platform Geometry ----
+    const FLY_SCALE = 0.72;
+    const S = (p) => [p[0] * FLY_SCALE, p[1] * FLY_SCALE, p[2] * FLY_SCALE];
+
+    const PAD_CX = 0;
+    const PAD_CY = 10;
+    const PAD_Z = -45;
+    const FOOT_OFFSET_Z = 45; // local foot tips sit at z = -45
+    const WALK_U_MIN = 0.25;
+    const WALK_U_MAX = 0.78;
+    const HIT_RADIUS_HOVER = 105;
+    const HIT_RADIUS_CLICK = 115;
+
+    // Enlarged bold main branch spine: [x, y, topZ, radius] running bottom-left -> upper-right cut end
+    const BRANCH_SPINE = [
+      [-380, 185, -60, 72],
+      [-255, 130, -52, 66],
+      [-125, 72, -46, 62],
+      [0, 14, -43, 58],
+      [118, -32, -45, 52],
+      [210, -68, -48, 46],
+      [244, -80, -50, 42],
+    ];
+    const BRANCH_POS_PTS = BRANCH_SPINE.map(([x, y, tz]) => [x, y, tz]);
+    const BRANCH_RAD_PTS = BRANCH_SPINE.map(([, , , r]) => [r, 0, 0]);
+
+    function sampleBranch(uRaw) {
+      const u = clamp(uRaw, 0, 1);
+      const p = sampleSpline(BRANCH_POS_PTS, u);
+      const r = sampleSpline(BRANCH_RAD_PTS, u)[0];
+      const u0 = clamp(u - 0.015, 0, 1);
+      const u1 = clamp(u + 0.015, 0, 1);
+      const p0 = sampleSpline(BRANCH_POS_PTS, u0);
+      const p1 = sampleSpline(BRANCH_POS_PTS, u1);
+      const tan = v3Norm(v3Sub(p1, p0), [1, -0.4, 0]);
+      const heading = Math.atan2(tan[0], -tan[1]);
+      return {
+        u,
+        pos: [p[0], p[1], p[2]],
+        center: [p[0], p[1], p[2] - r * 0.62],
+        radius: r,
+        tangent: tan,
+        heading,
+      };
+    }
+
+    // Per-foot 3D bark surface height solver (flat upper deck + curved shoulder)
+    function getBranchSurfaceAt(wx, wy) {
+      let bestD = Infinity;
+      let bestU = 0.5;
+      for (let i = 0; i <= 24; i++) {
+        const u = i / 24;
+        const b = sampleBranch(u);
+        const d = Math.hypot(wx - b.pos[0], wy - b.pos[1]);
+        if (d < bestD) { bestD = d; bestU = u; }
+      }
+      // Fine local refinement
+      for (let k = -4; k <= 4; k++) {
+        const u = clamp(bestU + k * 0.01, 0, 1);
+        const b = sampleBranch(u);
+        const d = Math.hypot(wx - b.pos[0], wy - b.pos[1]);
+        if (d < bestD) { bestD = d; bestU = u; }
+      }
+      const b = sampleBranch(bestU);
+      const lat = Math.abs((wx - b.pos[0]) * (-b.tangent[1]) + (wy - b.pos[1]) * b.tangent[0]);
+      const flatHalf = b.radius * 0.78;
+      const edgeHalf = b.radius * 1.38;
+      let surfZ = b.pos[2];
+      if (lat > flatHalf) {
+        const tEdge = clamp((lat - flatHalf) / Math.max(1, edgeHalf - flatHalf), 0, 1);
+        surfZ = b.pos[2] - tEdge * tEdge * b.radius * 0.45;
+      }
+      return { z: surfZ, lat, halfWidth: b.radius * 1.15, branch: b };
+    }
+
+    function buildBranchMesh(stations, sides, capEnd) {
+      const rings = [];
+      for (let s = 0; s < stations.length; s++) {
+        const [x, y, topZ, r] = stations[s];
+        const prev = stations[Math.max(0, s - 1)];
+        const next = stations[Math.min(stations.length - 1, s + 1)];
+        const tx = next[0] - prev[0];
+        const ty = next[1] - prev[1];
+        const tLen = Math.hypot(tx, ty) || 1;
+        const sx = -ty / tLen;
+        const sy = tx / tLen;
+        const cz = topZ - r * 0.62;
+        const ring = [];
+        for (let i = 0; i < sides; i++) {
+          const a = (i / sides) * Math.PI * 2 + Math.PI / sides;
+          const zSin = Math.sin(a);
+          const rxMul = sides >= 6 ? 1.38 : 1.05;
+          const barkBump = 1 + Math.sin(s * 2.1 + i * 1.9) * 0.05;
+          const rad = r * barkBump;
+          const vz = zSin > 0 ? Math.min(r * 0.62, zSin * r * 0.80) : zSin * rad * 0.96;
+          const vs = Math.cos(a) * rad * rxMul;
+          ring.push([x + sx * vs, y + sy * vs, cz + vz]);
+        }
+        rings.push(ring);
+      }
+      const tris = [];
+      const edges = [];
+      const verts = [];
+      for (let s = 0; s < rings.length; s++) {
+        for (let i = 0; i < sides; i++) {
+          verts.push({ p: rings[s][i], tip: capEnd && s === rings.length - 1 });
+        }
+      }
+      for (let s = 0; s < rings.length - 1; s++) {
+        const a = rings[s];
+        const b = rings[s + 1];
+        for (let i = 0; i < sides; i++) {
+          const j = (i + 1) % sides;
+          tris.push({ pts: [a[i], a[j], b[j]], kind: "branch" });
+          tris.push({ pts: [a[i], b[j], b[i]], kind: "branch" });
+          edges.push({ a: a[i], b: b[j], kind: "diag" });
+        }
+      }
+      if (capEnd) {
+        const last = rings[rings.length - 1];
+        const lastSt = stations[stations.length - 1];
+        const capCenter = [lastSt[0], lastSt[1], lastSt[2] - lastSt[3] * 0.62];
+        for (let i = 0; i < sides; i++) {
+          const j = (i + 1) % sides;
+          tris.push({ pts: [capCenter, last[i], last[j]], kind: "cap" });
+          edges.push({ a: last[i], b: last[j], kind: "rim" });
+        }
+        verts.push({ p: capCenter, tip: true });
+      }
+      return { tris, edges, verts };
+    }
+
+    const branchMain = buildBranchMesh(BRANCH_SPINE, 6, true);
+    const branchRight = buildBranchMesh([
+      [96, -24, -56, 32],
+      [188, 28, -68, 25],
+      [262, 62, -78, 19],
+      [326, 48, -76, 13],
+      [388, 76, -84, 6],
+    ], 5, false);
+    const branchLeftOff = buildBranchMesh([
+      [-255, 130, -60, 36],
+      [-212, 208, -78, 25],
+      [-186, 272, -92, 14],
+    ], 5, false);
+    const ALL_BRANCH_PARTS = [branchMain, branchRight, branchLeftOff];
+
+    // Precompute receding 3D perspective floor grid on z = -128
+    const FLOOR_Z = -128;
+    const floorGridLines = [];
+    for (let x = -420; x <= 420; x += 84) {
+      floorGridLines.push([[x, -300, FLOOR_Z], [x, 300, FLOOR_Z]]);
+    }
+    for (let y = -300; y <= 300; y += 75) {
+      floorGridLines.push([[-420, y, FLOOR_Z], [420, y, FLOOR_Z]]);
+    }
+
+    function makeFlatRing(radius, segs, z, cx = PAD_CX, cy = PAD_CY) {
+      const pts = [];
+      for (let i = 0; i < segs; i++) {
+        const a = (i / segs) * Math.PI * 2;
+        pts.push([cx + Math.cos(a) * radius, cy + Math.sin(a) * radius, z]);
+      }
+      return pts;
+    }
+
+    // ---- Hierarchical Geometry Builder ----
+    function makePart() {
+      return { facets: [], lines: [], nodes: [] };
+    }
     function buildLoft(rings, opts) {
       const quads = [];
       const edges = [];
@@ -7567,7 +7954,14 @@
         const b = rings[r + 1];
         for (let i = 0; i < n; i++) {
           const j = (i + 1) % n;
-          quads.push({ pts: [a[i], a[j], b[j], b[i]], kind: opts.kind, fillRgb: opts.fillRgb, fillAlpha: opts.fillAlpha, strokeRgb: opts.strokeRgb, strokeAlpha: opts.strokeAlpha });
+          quads.push({
+            pts: [a[i], a[j], b[j], b[i]],
+            kind: opts.kind,
+            fillRgb: opts.fillRgb,
+            fillAlpha: opts.fillAlpha,
+            strokeRgb: opts.strokeRgb,
+            strokeAlpha: opts.strokeAlpha,
+          });
         }
       }
       if (opts.ribs) {
@@ -7575,51 +7969,47 @@
           const ring = rings[r];
           for (let i = 0; i < n; i++) {
             const j = (i + 1) % n;
-            edges.push({ a: ring[i], b: ring[j], rgb: opts.ribRgb || opts.strokeRgb, alpha: opts.ribAlpha || 0.5, width: opts.ribWidth || 1.05 });
+            edges.push({
+              a: ring[i],
+              b: ring[j],
+              rgb: opts.ribRgb || opts.strokeRgb,
+              alpha: opts.ribAlpha || 0.5,
+              width: opts.ribWidth || 1.0,
+            });
           }
         }
       }
       return { quads, edges };
     }
-
-    function makeOvalRing(y, rx, zTop, zBot, n = 8, zOff = 0) {
-      const zMid = (zTop + zBot) * 0.5 + zOff;
+    function pushLoft(part, loft) {
+      for (const q of loft.quads) part.facets.push(q);
+      for (const e of loft.edges) part.lines.push(e);
+    }
+    function makeOvalRing(y, rx, zTop, zBot, n = 8) {
+      const zMid = (zTop + zBot) * 0.5;
       const rz = Math.max(0.5, (zTop - zBot) * 0.5);
       const pts = [];
       for (let i = 0; i < n; i++) {
         const a = (i / n) * Math.PI * 2;
-        pts.push([Math.cos(a) * rx, y, zMid + Math.sin(a) * rz]);
+        pts.push(S([Math.cos(a) * rx, y, zMid + Math.sin(a) * rz]));
       }
       return pts;
     }
 
-    function makeRing3D(radius, segs, rxAngle, rzAngle) {
-      const crx = Math.cos(rxAngle), srx = Math.sin(rxAngle);
-      const crz = Math.cos(rzAngle), srz = Math.sin(rzAngle);
-      const pts = [];
-      for (let i = 0; i < segs; i++) {
-        const a = (i / segs) * Math.PI * 2;
-        const x0 = Math.cos(a) * radius;
-        const y0 = Math.sin(a) * radius;
-        const y1 = y0 * crx;
-        const z1 = y0 * srx;
-        const x2 = x0 * crz - y1 * srz;
-        const y2 = x0 * srz + y1 * crz;
-        pts.push([x2, y2, z1]);
-      }
-      return pts;
-    }
+    // Rig parts in their own local coordinate frames (relative to part pivot)
+    const bodyPart = makePart();
+    const headPivot = S([0, -89, 4]);
+    const headPart = makePart();
+    const abPivot = S([0, 12, 3]);
+    const abPart = makePart();
+    const wingPivots = { [-1]: S([-34, -38, 19]), [1]: S([34, -38, 19]) };
+    const wingParts = { [-1]: makePart(), [1]: makePart() };
+    const wingSparkPaths = [];
+    const halterePivots = { [-1]: S([-28, -2, 8]), [1]: S([28, -2, 8]) };
+    const haltereParts = { [-1]: makePart(), [1]: makePart() };
+    const legData = [];
 
-    const facets = [];
-    const lines = [];
-    const nodes = [];
-
-    function pushLoft(loft) {
-      for (const q of loft.quads) facets.push(q);
-      for (const e of loft.edges) lines.push(e);
-    }
-
-    // 1. Lofted 3D Thorax (y: -86 .. 6) with arched dorsal hump
+    // 1. Thorax (bodyGroup origin)
     const thoraxSpecs = [
       [-86, 17, 16, -12],
       [-68, 34, 30, -18],
@@ -7627,44 +8017,35 @@
       [-14, 34, 30, -18],
       [6, 19, 19, -12],
     ];
-    pushLoft(buildLoft(
+    pushLoft(bodyPart, buildLoft(
       thoraxSpecs.map(([y, rx, zt, zb]) => makeOvalRing(y, rx, zt, zb, 8)),
       {
-        kind: 'body',
-        fillRgb: '14,38,70',
-        fillAlpha: 0.56,
-        strokeRgb: '147,205,255',
-        strokeAlpha: 0.54,
-        ribs: true,
-        ribRgb: '125,196,255',
-        ribAlpha: 0.42,
-        ribWidth: 1,
+        kind: 'body', fillRgb: '14,38,70', fillAlpha: 0.56,
+        strokeRgb: '147,205,255', strokeAlpha: 0.54,
+        ribs: true, ribRgb: '125,196,255', ribAlpha: 0.42, ribWidth: 1,
       }
     ));
-    // Dorsal scutellum shield cap
-    facets.push({
-      pts: [[-17, -2, 23], [0, -8, 28], [17, -2, 23], [0, 14, 15]],
-      kind: 'body',
-      fillRgb: '20,56,102',
-      fillAlpha: 0.7,
-      strokeRgb: '186,230,253',
-      strokeAlpha: 0.72,
+    bodyPart.facets.push({
+      pts: [S([-17, -2, 23]), S([0, -8, 28]), S([17, -2, 23]), S([0, 14, 15])],
+      kind: 'body', fillRgb: '20,56,102', fillAlpha: 0.72,
+      strokeRgb: '186,230,253', strokeAlpha: 0.75,
     });
-    // Dorsal diamond rib on thorax
-    lines.push(
-      { a: [0, -70, 31], b: [20, -42, 34], rgb: '147,205,255', alpha: 0.68, width: 1.1 },
-      { a: [20, -42, 34], b: [0, -12, 30], rgb: '147,205,255', alpha: 0.68, width: 1.1 },
-      { a: [0, -12, 30], b: [-20, -42, 34], rgb: '147,205,255', alpha: 0.68, width: 1.1 },
-      { a: [-20, -42, 34], b: [0, -70, 31], rgb: '147,205,255', alpha: 0.68, width: 1.1 }
+    bodyPart.lines.push(
+      { a: S([0, -70, 31]), b: S([20, -42, 34]), rgb: '147,205,255', alpha: 0.7, width: 1.05 },
+      { a: S([20, -42, 34]), b: S([0, -12, 30]), rgb: '147,205,255', alpha: 0.7, width: 1.05 },
+      { a: S([0, -12, 30]), b: S([-20, -42, 34]), rgb: '147,205,255', alpha: 0.7, width: 1.05 },
+      { a: S([-20, -42, 34]), b: S([0, -70, 31]), rgb: '147,205,255', alpha: 0.7, width: 1.05 }
     );
-    // Internal glowing core diamond node
-    nodes.push({ p: [0, -42, 10], r: 3.8, hot: true, phase: 0.2 });
-    nodes.push({ p: [0, -42, 35], r: 2.8, hot: true, phase: 1.4 });
-    nodes.push({ p: [0, -70, 31], r: 2.1, hot: false });
-    nodes.push({ p: [0, -12, 30], r: 2.1, hot: false });
-    nodes.push({ p: [0, 14, 15], r: 1.9, hot: false });
+    bodyPart.nodes.push(
+      { p: S([0, -42, 10]), r: 3.4, hot: true, phase: 0.2 },
+      { p: S([0, -42, 35]), r: 2.5, hot: true, phase: 1.4 },
+      { p: S([0, -70, 31]), r: 1.9, hot: false },
+      { p: S([0, -12, 30]), r: 1.9, hot: false },
+      { p: S([0, 14, 15]), r: 1.7, hot: false }
+    );
 
-    // 2. Lofted 3D Segmented Abdomen (y: 12 .. 138)
+    // 2. Segmented Abdomen (local to abPivot)
+    const abLocal = (p) => v3Sub(S(p), abPivot);
     const abSpecs = [
       [12, 26, 18, -14],
       [30, 35, 24, -18],
@@ -7674,59 +8055,63 @@
       [120, 13, 8, -5],
       [138, 2, 1, -1],
     ];
-    pushLoft(buildLoft(
-      abSpecs.map(([y, rx, zt, zb]) => makeOvalRing(y, rx, zt, zb, 8)),
+    pushLoft(abPart, buildLoft(
+      abSpecs.map(([y, rx, zt, zb]) => {
+        const zMid = (zt + zb) * 0.5;
+        const rz = Math.max(0.5, (zt - zb) * 0.5);
+        const pts = [];
+        for (let i = 0; i < 8; i++) {
+          const a = (i / 8) * Math.PI * 2;
+          pts.push(abLocal([Math.cos(a) * rx, y, zMid + Math.sin(a) * rz]));
+        }
+        return pts;
+      }),
       {
-        kind: 'body',
-        fillRgb: '11,29,56',
-        fillAlpha: 0.52,
-        strokeRgb: '125,196,255',
-        strokeAlpha: 0.42,
-        ribs: true,
-        ribRgb: '147,205,255',
-        ribAlpha: 0.58,
-        ribWidth: 1.1,
+        kind: 'body', fillRgb: '11,29,56', fillAlpha: 0.54,
+        strokeRgb: '125,196,255', strokeAlpha: 0.44,
+        ribs: true, ribRgb: '147,205,255', ribAlpha: 0.6, ribWidth: 1.05,
       }
     ));
-    nodes.push({ p: [0, 52, 26], r: 2, hot: false });
-    nodes.push({ p: [0, 100, 15], r: 1.8, hot: false });
-    nodes.push({ p: [0, 138, 0], r: 2.4, hot: true, phase: 2.1 });
+    abPart.nodes.push(
+      { p: abLocal([0, 52, 26]), r: 1.8, hot: false },
+      { p: abLocal([0, 100, 15]), r: 1.6, hot: false },
+      { p: abLocal([0, 138, 0]), r: 2.2, hot: true, phase: 2.1 }
+    );
 
-    // 3. 3D Head Capsule (y: -126 .. -88)
+    // 3. Head, Compound Eyes, Proboscis & Antennae (local to headPivot)
+    const hLocal = (p) => v3Sub(S(p), headPivot);
     const headSpecs = [
       [-126, 11, 9, -8],
       [-108, 21, 16, -14],
       [-88, 15, 13, -11],
     ];
-    pushLoft(buildLoft(
-      headSpecs.map(([y, rx, zt, zb]) => makeOvalRing(y, rx, zt, zb, 8)),
+    pushLoft(headPart, buildLoft(
+      headSpecs.map(([y, rx, zt, zb]) => {
+        const zMid = (zt + zb) * 0.5;
+        const rz = Math.max(0.5, (zt - zb) * 0.5);
+        const pts = [];
+        for (let i = 0; i < 8; i++) {
+          const a = (i / 8) * Math.PI * 2;
+          pts.push(hLocal([Math.cos(a) * rx, y, zMid + Math.sin(a) * rz]));
+        }
+        return pts;
+      }),
       {
-        kind: 'body',
-        fillRgb: '16,42,76',
-        fillAlpha: 0.62,
-        strokeRgb: '147,205,255',
-        strokeAlpha: 0.64,
-        ribs: true,
-        ribAlpha: 0.4,
+        kind: 'body', fillRgb: '16,42,76', fillAlpha: 0.64,
+        strokeRgb: '147,205,255', strokeAlpha: 0.66, ribs: true, ribAlpha: 0.42,
       }
     ));
-    // Proboscis (tapered forward beak matching reference Diptera fly)
-    const probA = [0, -124, 2];
-    const probB = [0, -142, -3];
-    const probTip = [0, -158, -8];
-    lines.push(
-      { a: probA, b: probB, rgb: '147,205,255', alpha: 0.85, width: 2.1 },
-      { a: probB, b: probTip, rgb: '186,230,253', alpha: 0.9, width: 1.5 },
-      { a: [-4, -124, 4], b: [0, -144, -2], rgb: '125,196,255', alpha: 0.55, width: 0.9 },
-      { a: [4, -124, 4], b: [0, -144, -2], rgb: '125,196,255', alpha: 0.55, width: 0.9 }
+    headPart.lines.push(
+      { a: hLocal([0, -124, 2]), b: hLocal([0, -142, -3]), rgb: '147,205,255', alpha: 0.85, width: 1.9 },
+      { a: hLocal([0, -142, -3]), b: hLocal([0, -158, -8]), rgb: '186,230,253', alpha: 0.92, width: 1.35 },
+      { a: hLocal([-4, -124, 4]), b: hLocal([0, -144, -2]), rgb: '125,196,255', alpha: 0.55, width: 0.85 },
+      { a: hLocal([4, -124, 4]), b: hLocal([0, -144, -2]), rgb: '125,196,255', alpha: 0.55, width: 0.85 }
     );
-    nodes.push({ p: probTip, r: 2.4, hot: true, phase: 0.8 });
+    headPart.nodes.push({ p: hLocal([0, -158, -8]), r: 2.2, hot: true, phase: 0.8 });
 
-    // Symmetric left/right parts
     for (const side of [-1, 1]) {
-      // Bulbous 3D Compound Eyes
+      // Compound eye
       const ex = side * 21, ey = -108, ez = 6;
-      const erx = 11, ery = 15, erz = 13;
       const eyeRings = [];
       for (const lat of [-0.95, -0.45, 0, 0.45, 0.95]) {
         const ring = [];
@@ -7734,145 +8119,616 @@
         const cr = Math.cos(lat);
         for (let i = 0; i < 8; i++) {
           const a = (i / 8) * Math.PI * 2;
-          ring.push([
-            ex + Math.cos(a) * erx * cr,
-            ey + cy * ery,
-            ez + Math.sin(a) * erz * cr,
-          ]);
+          ring.push(hLocal([ex + Math.cos(a) * 11 * cr, ey + cy * 15, ez + Math.sin(a) * 13 * cr]));
         }
         eyeRings.push(ring);
       }
-      pushLoft(buildLoft(eyeRings, {
-        kind: 'eye',
-        fillRgb: '29,78,216',
-        fillAlpha: 0.42,
-        strokeRgb: '147,205,255',
-        strokeAlpha: 0.72,
-        ribs: false,
+      pushLoft(headPart, buildLoft(eyeRings, {
+        kind: 'eye', fillRgb: '29,78,216', fillAlpha: 0.44,
+        strokeRgb: '147,205,255', strokeAlpha: 0.75, ribs: false,
       }));
-      nodes.push({ p: [ex + side * 6, ey - 3, ez + 10], r: 1.9, hot: false });
+      headPart.nodes.push({ p: hLocal([ex + side * 6, ey - 3, ez + 10]), r: 1.7, hot: false });
 
-      // Aristate Antennae
-      const ant = [
-        [side * 6, -124, 6],
-        [side * 15, -138, 13],
-        [side * 26, -142, 17],
-        [side * 36, -138, 20],
-      ];
-      lines.push(
-        { a: ant[0], b: ant[1], rgb: '147,205,255', alpha: 0.78, width: 1.2 },
-        { a: ant[1], b: ant[2], rgb: '147,205,255', alpha: 0.65, width: 1.0 },
-        { a: ant[2], b: ant[3], rgb: '125,196,255', alpha: 0.42, width: 0.8 }
+      // Aristate antenna
+      const ant = [[side * 6, -124, 6], [side * 15, -138, 13], [side * 26, -142, 17], [side * 36, -138, 20]];
+      for (let i = 0; i < ant.length - 1; i++) {
+        headPart.lines.push({
+          a: hLocal(ant[i]), b: hLocal(ant[i + 1]),
+          rgb: i < 2 ? '147,205,255' : '125,196,255',
+          alpha: i === 0 ? 0.8 : i === 1 ? 0.65 : 0.44,
+          width: i === 0 ? 1.15 : i === 1 ? 0.95 : 0.75,
+          antSide: side, antIdxA: i, antIdxB: i + 1,
+        });
+      }
+      headPart.nodes.push(
+        { p: hLocal(ant[2]), r: 1.4, hot: false, antSide: side, antIdx: 2 },
+        { p: hLocal(ant[3]), r: 1.3, hot: false, antSide: side, antIdx: 3 }
       );
-      nodes.push({ p: ant[2], r: 1.6, hot: false });
-      nodes.push({ p: ant[3], r: 1.5, hot: false });
 
-      // Single pair of cambered 3D Diptera wings
-      const wRootF = [side * 34, -56, 20];
-      const wRootB = [side * 34, -18, 18];
-      const wLead1 = [side * 102, -52, 34];
-      const wLead2 = [side * 176, -34, 42];
-      const wTip = [side * 238, -10, 32];
-      const wMid1 = [side * 106, -24, 40];
-      const wMid2 = [side * 174, -4, 38];
-      const wTrail1 = [side * 96, 16, 26];
-      const wTrail2 = [side * 168, 24, 28];
-      const wTrail3 = [side * 218, 16, 26];
+      // 4. Cambered Diptera Wing (local to wingPivots[side])
+      const wp = wingPivots[side];
+      const wLocal = (p) => v3Sub(S(p), wp);
+      const wRootF = wLocal([side * 34, -56, 20]);
+      const wRootB = wLocal([side * 34, -18, 18]);
+      const wLead1 = wLocal([side * 102, -52, 34]);
+      const wLead2 = wLocal([side * 176, -34, 42]);
+      const wTip = wLocal([side * 238, -10, 32]);
+      const wMid1 = wLocal([side * 106, -24, 40]);
+      const wMid2 = wLocal([side * 174, -4, 38]);
+      const wTrail1 = wLocal([side * 96, 16, 26]);
+      const wTrail2 = wLocal([side * 168, 24, 28]);
+      const wTrail3 = wLocal([side * 218, 16, 26]);
 
-      const wingFacets = [
+      const wPart = wingParts[side];
+      for (const pts of [
         [wRootF, wLead1, wMid1, wRootB],
         [wLead1, wLead2, wMid2, wMid1],
         [wLead2, wTip, wMid2],
         [wRootB, wMid1, wTrail1],
         [wMid1, wMid2, wTrail2, wTrail1],
         [wMid2, wTip, wTrail3, wTrail2],
-      ];
-      for (const pts of wingFacets) {
-        facets.push({
-          pts,
-          kind: 'wing',
-          fillRgb: '56,189,248',
-          fillAlpha: 0.16,
-          strokeRgb: '125,196,255',
-          strokeAlpha: 0.62,
+      ]) {
+        wPart.facets.push({
+          pts, kind: 'wing', fillRgb: '56,189,248', fillAlpha: 0.17,
+          strokeRgb: '125,196,255', strokeAlpha: 0.66,
         });
       }
-      // Diptera wing venation (costa, radial, medial, cubital, crossveins)
-      const veins = [
-        [wRootF, wLead1, 1.45, 0.85],
-        [wLead1, wLead2, 1.35, 0.82],
-        [wLead2, wTip, 1.25, 0.82],
-        [wRootF, wMid1, 1.0, 0.52],
-        [wMid1, wMid2, 0.95, 0.5],
-        [wMid2, wTip, 0.9, 0.48],
-        [wRootB, wMid1, 0.9, 0.45],
-        [wRootB, wTrail1, 0.9, 0.48],
-        [wMid1, wTrail2, 0.8, 0.36],
-        [wMid2, wTrail3, 0.8, 0.36],
-        [wLead1, wMid1, 0.75, 0.32],
-        [wLead2, wMid2, 0.75, 0.32],
-        [wTrail1, wTrail2, 0.85, 0.44],
-        [wTrail2, wTrail3, 0.85, 0.44],
-        [wTrail3, wTip, 0.9, 0.5],
-      ];
-      for (const [a, b, width, alpha] of veins) {
-        lines.push({ a, b, rgb: '147,205,255', alpha, width });
+      for (const [a, b, width, alpha] of [
+        [wRootF, wLead1, 1.35, 0.86], [wLead1, wLead2, 1.25, 0.82], [wLead2, wTip, 1.15, 0.82],
+        [wRootF, wMid1, 0.95, 0.54], [wMid1, wMid2, 0.9, 0.52], [wMid2, wTip, 0.85, 0.5],
+        [wRootB, wMid1, 0.85, 0.45], [wRootB, wTrail1, 0.85, 0.48],
+        [wMid1, wTrail2, 0.75, 0.36], [wMid2, wTrail3, 0.75, 0.36],
+        [wLead1, wMid1, 0.72, 0.32], [wLead2, wMid2, 0.72, 0.32],
+        [wTrail1, wTrail2, 0.8, 0.44], [wTrail2, wTrail3, 0.8, 0.44], [wTrail3, wTip, 0.85, 0.5],
+      ]) {
+        wPart.lines.push({ a, b, rgb: '147,205,255', alpha, width });
       }
-      nodes.push({ p: wTip, r: 3.1, hot: true, phase: side > 0 ? 0.4 : 2.0 });
-      nodes.push({ p: wLead2, r: 2.3, hot: false });
-      nodes.push({ p: wLead1, r: 2.0, hot: false });
-      nodes.push({ p: wMid1, r: 1.9, hot: false });
-      nodes.push({ p: wMid2, r: 1.9, hot: false });
-      nodes.push({ p: wTrail3, r: 2.4, hot: true, phase: side > 0 ? 1.8 : 0.7 });
-      nodes.push({ p: wTrail2, r: 1.9, hot: false });
-      nodes.push({ p: wTrail1, r: 1.8, hot: false });
+      wingSparkPaths.push(
+        { side, pts: [wRootF, wLead1, wLead2, wTip], offset: side > 0 ? 0.0 : 0.5 },
+        { side, pts: [wRootF, wMid1, wMid2, wTip], offset: side > 0 ? 0.25 : 0.75 }
+      );
+      wPart.nodes.push(
+        { p: wTip, r: 2.7, hot: true, phase: side > 0 ? 0.4 : 2.0 },
+        { p: wLead2, r: 2.0, hot: false }, { p: wLead1, r: 1.8, hot: false },
+        { p: wMid1, r: 1.7, hot: false }, { p: wMid2, r: 1.7, hot: false },
+        { p: wTrail3, r: 2.1, hot: true, phase: side > 0 ? 1.8 : 0.7 },
+        { p: wTrail2, r: 1.6, hot: false }, { p: wTrail1, r: 1.5, hot: false }
+      );
 
-      // Halteres (reduced hindwings, hallmark of Diptera)
-      const hBase = [side * 28, -2, 8];
-      const hTip = [side * 48, 12, 2];
-      lines.push({ a: hBase, b: hTip, rgb: '147,205,255', alpha: 0.8, width: 1.15 });
-      nodes.push({ p: hTip, r: 3.6, hot: true, phase: side > 0 ? 2.6 : 1.1 });
+      // 5. Haltere (local to halterePivots[side])
+      const hp = halterePivots[side];
+      const halTip = v3Sub(S([side * 48, 12, 2]), hp);
+      haltereParts[side].lines.push({ a: [0, 0, 0], b: halTip, rgb: '147,205,255', alpha: 0.8, width: 1.05 });
+      haltereParts[side].nodes.push({ p: halTip, r: 3.1, hot: true, phase: side > 0 ? 2.6 : 1.1 });
 
-      // 6 Articulated 3D Legs (extending outward and ventrally -z)
+      // 6. 6 Articulated Legs (Alternating Tripod Groups A & B; rest flat on z = -45)
       const legChains = [
-        // Foreleg
-        [[side * 22, -72, -12], [side * 54, -94, -28], [side * 76, -138, -44], [side * 96, -168, -52]],
-        // Midleg
-        [[side * 28, -36, -14], [side * 76, -12, -34], [side * 122, 34, -54], [side * 150, 68, -64]],
-        // Hindleg
-        [[side * 22, -4, -14], [side * 58, 42, -36], [side * 74, 114, -56], [side * 88, 168, -66]],
+        [S([side * 20, -68, -12]), S([side * 44, -84, -26]), S([side * 52, -104, -46]), S([side * 48, -96, -62.5])],
+        [S([side * 26, -34, -14]), S([side * 62, -18, -28]), S([side * 74, 4, -48]), S([side * 68, 14, -62.5])],
+        [S([side * 20, -2, -14]), S([side * 50, 30, -28]), S([side * 58, 68, -48]), S([side * 50, 92, -62.5])],
       ];
-      for (const chain of legChains) {
-        for (let i = 0; i < chain.length - 1; i++) {
-          lines.push({
-            a: chain[i],
-            b: chain[i + 1],
-            rgb: '147,205,255',
-            alpha: i === 0 ? 0.68 : i === 1 ? 0.58 : 0.48,
-            width: i === 0 ? 1.5 : i === 1 ? 1.25 : 1.0,
-          });
-          if (i > 0) nodes.push({ p: chain[i], r: 2.0, hot: false });
-        }
-        // Tarsal claw fork at foot tip
-        const foot = chain[chain.length - 1];
-        const prev = chain[chain.length - 2];
-        const dx = foot[0] - prev[0];
-        const dy = foot[1] - prev[1];
-        const len = Math.hypot(dx, dy) || 1;
-        const ux = dx / len, uy = dy / len;
-        const px = -uy, py = ux;
-        lines.push(
-          { a: foot, b: [foot[0] + ux * 6 + px * 5, foot[1] + uy * 6 + py * 5, foot[2] - 2], rgb: '147,205,255', alpha: 0.5, width: 0.85 },
-          { a: foot, b: [foot[0] + ux * 6 - px * 5, foot[1] + uy * 6 - py * 5, foot[2] - 2], rgb: '147,205,255', alpha: 0.5, width: 0.85 }
-        );
-        nodes.push({ p: foot, r: 1.7, hot: false });
+      for (let legIdx = 0; legIdx < 3; legIdx++) {
+        // Group A: L-fore, R-mid, L-hind; Group B: R-fore, L-mid, R-hind
+        const isGroupA = (side < 0 && legIdx !== 1) || (side > 0 && legIdx === 1);
+        legData.push({ side, legIdx, isGroupA, chain: legChains[legIdx] });
       }
     }
 
-    // 4. Two tilted 3D orbital rings (background)
-    const ringOuter = makeRing3D(245, 64, 1.18, 0.22);
-    const ringInner = makeRing3D(192, 64, 1.28, -0.18);
+    // ---- Animation State & Hierarchical Rig ----
+    const STATES = {
+      PERCHED_IDLE: 'PERCHED_IDLE',
+      WALK_FORWARD: 'WALK_FORWARD',
+      PIVOT_BACK: 'PIVOT_BACK',
+      TAKEOFF: 'TAKEOFF',
+      FLIGHT_ROAM: 'FLIGHT_ROAM',
+      LANDING: 'LANDING',
+      STARTLED_ESCAPE: 'STARTLED_ESCAPE',
+    };
 
+    const initBr = sampleBranch(0.50);
+    const flyRoot = {
+      pos: [initBr.pos[0], initBr.pos[1], initBr.pos[2] + FOOT_OFFSET_Z],
+      quat: Q.fromHeadingPitchBank(initBr.heading, 0, 0),
+    };
+    const rig = {
+      bodyZ: 0, bodyPitch: 0, bodyRoll: 0,
+      headYaw: 0, headPitch: 0,
+      abBreath: 0, abPitch: 0,
+      wingFold: 1, wingFlap: 0, wingBlur: 0,
+      legTuck: 0, legPush: 0, groomAmt: 0,
+      gaitPhase: 0, gaitAmp: 0, gaitDir: 1,
+    };
+
+    const fsm = {
+      state: STATES.PERCHED_IDLE,
+      timer: 0,
+      duration: randRange(1.2, 2.6),
+      heading: initBr.heading,
+      branchU: 0.50,
+      branchLat: 0,
+      walkSign: 1,
+      pivotTarget: initBr.heading,
+      pivotMode: "turn",
+      grooming: false,
+      peekTarget: 0,
+      peekTimer: 0,
+      flickTimer: 0,
+      // Flight
+      spline: [],
+      vel: [0, 0, 0],
+      prevVel: [0, 0, 0],
+      landStart: [0, 0, 0],
+      landTargetU: 0.50,
+      landTarget: [initBr.pos[0], initBr.pos[1], initBr.pos[2] + FOOT_OFFSET_Z],
+      landHeading: initBr.heading,
+      escapeDir: [0, -1, 1],
+      escapeJumpOrigin: [0, 0, 0],
+      // Effects
+      trail: [],
+      trailAccum: 0,
+      ripples: [],
+      sparks: [],
+      startleFlash: 0,
+    };
+
+    function getBranchPerchPos(u, lat = 0) {
+      const b = sampleBranch(u);
+      const sx = -b.tangent[1];
+      const sy = b.tangent[0];
+      return {
+        pos: [b.pos[0] + sx * lat, b.pos[1] + sy * lat, b.pos[2] + FOOT_OFFSET_Z],
+        topZ: b.pos[2],
+        heading: b.heading,
+        tangent: b.tangent,
+      };
+    }
+
+    function nearestBranchTopZ(x, y) {
+      let bestD = Infinity;
+      let best = sampleBranch(0.5);
+      for (let i = 0; i <= 20; i++) {
+        const b = sampleBranch(i / 20);
+        const d = Math.hypot(x - b.pos[0], y - b.pos[1]);
+        if (d < bestD) { bestD = d; best = b; }
+      }
+      return best;
+    }
+
+    function spawnRipple(x, y, z, maxR, duration, rgb) {
+      fsm.ripples.push({ x, y, z, age: 0, dur: duration, maxR, rgb });
+    }
+    function spawnStartleBurst(worldPt) {
+      const br = nearestBranchTopZ(flyRoot.pos[0], flyRoot.pos[1]);
+      // 3 tight concentric cyan-white click rings like the reference image
+      spawnRipple(br.pos[0], br.pos[1], br.pos[2] + 1.0, 56, 0.38, "186,230,253");
+      spawnRipple(br.pos[0], br.pos[1], br.pos[2] + 1.0, 102, 0.56, "56,189,248");
+      spawnRipple(br.pos[0], br.pos[1], br.pos[2] + 1.0, 152, 0.78, "125,211,252");
+      fsm.startleFlash = 1.0;
+      for (let i = 0; i < 12; i++) {
+        const a = (i / 12) * Math.PI * 2 + randRange(-0.2, 0.2);
+        const sp = randRange(130, 260);
+        fsm.sparks.push({
+          pos: worldPt.slice(),
+          vel: [Math.cos(a) * sp, Math.sin(a) * sp, randRange(45, 165)],
+          age: 0,
+          dur: randRange(0.28, 0.55),
+        });
+      }
+    }
+
+    function buildRoamSpline(startPos, endPos) {
+      const pts = [startPos.slice()];
+      const count = 4 + Math.floor(Math.random() * 2);
+      for (let i = 0; i < count; i++) {
+        const a = (i / count) * Math.PI * 2 + randRange(-0.45, 0.45);
+        const r = randRange(95, 190);
+        pts.push([
+          clamp(Math.cos(a) * r, -185, 195),
+          clamp(Math.sin(a) * r * 0.65 - 24, -140, 85),
+          randRange(68, 192),
+        ]);
+      }
+      pts.push(endPos.slice());
+      return pts;
+    }
+
+    function buildEscapeSpline(startPos, dirNorm) {
+      const side = Math.random() > 0.5 ? 1 : -1;
+      const lat = v3Norm([-dirNorm[1] * side, dirNorm[0] * side, 0], [side, 0, 0]);
+      const p1 = [
+        clamp(startPos[0] + dirNorm[0] * 65 + lat[0] * 85, -195, 195),
+        clamp(startPos[1] + dirNorm[1] * 65 + lat[1] * 70, -145, 85),
+        clamp(startPos[2] + 95, 95, 190),
+      ];
+      const p2 = [
+        clamp(p1[0] - lat[0] * 170, -200, 200),
+        clamp(p1[1] - lat[1] * 110, -145, 85),
+        randRange(140, 198),
+      ];
+      const p3 = [
+        clamp(p2[0] + lat[0] * 160, -195, 195),
+        clamp(p2[1] - 25, -140, 85),
+        randRange(112, 178),
+      ];
+      const p4 = [randRange(-125, 125), randRange(-95, 55), randRange(95, 152)];
+      return [startPos.slice(), p1, p2, p3, p4];
+    }
+
+    function enterState(next) {
+      fsm.state = next;
+      fsm.timer = 0;
+      if (next === STATES.PERCHED_IDLE) {
+        fsm.duration = randRange(1.0, 3.0);
+        fsm.grooming = Math.random() < 0.42;
+        fsm.peekTimer = randRange(0.25, 0.9);
+        fsm.peekTarget = 0;
+        fsm.flickTimer = Math.random() < 0.4 ? randRange(0.5, 1.8) : -1;
+      } else if (next === STATES.WALK_FORWARD) {
+        fsm.duration = randRange(0.25, 0.50);
+        const br = sampleBranch(fsm.branchU);
+        const fwdDot = Math.sin(fsm.heading) * br.tangent[0] + -Math.cos(fsm.heading) * br.tangent[1];
+        fsm.walkSign = fwdDot >= 0 ? 1 : -1;
+        rig.gaitDir = 1;
+      } else if (next === STATES.PIVOT_BACK) {
+        fsm.duration = randRange(0.40, 0.72);
+        const br = sampleBranch(fsm.branchU);
+        if (fsm.branchU > WALK_U_MAX - 0.08) {
+          fsm.pivotMode = "turn";
+          fsm.pivotTarget = wrapAngle(br.heading + Math.PI + randRange(-0.18, 0.18));
+        } else if (fsm.branchU < WALK_U_MIN + 0.08) {
+          fsm.pivotMode = "turn";
+          fsm.pivotTarget = wrapAngle(br.heading + randRange(-0.18, 0.18));
+        } else if (Math.random() < 0.35) {
+          fsm.pivotMode = "back";
+          fsm.pivotTarget = wrapAngle(fsm.heading + randRange(-0.22, 0.22));
+          const fwdDot = Math.sin(fsm.heading) * br.tangent[0] + -Math.cos(fsm.heading) * br.tangent[1];
+          fsm.walkSign = fwdDot >= 0 ? -1 : 1;
+          rig.gaitDir = -1;
+        } else {
+          fsm.pivotMode = "turn";
+          const curFwdDot = Math.sin(fsm.heading) * br.tangent[0] + -Math.cos(fsm.heading) * br.tangent[1];
+          fsm.pivotTarget = wrapAngle(curFwdDot >= 0 ? br.heading + Math.PI : br.heading);
+        }
+      } else if (next === STATES.TAKEOFF) {
+        fsm.duration = 0.55;
+      } else if (next === STATES.FLIGHT_ROAM) {
+        fsm.duration = randRange(4.2, 6.8);
+        const tgtU = randRange(0.28, 0.78);
+        const br = sampleBranch(tgtU);
+        const endPt = [br.pos[0], br.pos[1], br.pos[2] + FOOT_OFFSET_Z + randRange(65, 115)];
+        fsm.spline = buildRoamSpline(flyRoot.pos, endPt);
+      } else if (next === STATES.LANDING) {
+        fsm.duration = randRange(1.35, 1.75);
+        fsm.landStart = flyRoot.pos.slice();
+        fsm.landTargetU = randRange(0.28, 0.78);
+        const perch = getBranchPerchPos(fsm.landTargetU, 0);
+        fsm.landTarget = perch.pos;
+        fsm.landHeading = Math.random() < 0.68 ? perch.heading : wrapAngle(perch.heading + Math.PI);
+      }
+    }
+
+    function triggerStartledEscape(clickWorldPt) {
+      const away = clickWorldPt
+        ? v3Sub(flyRoot.pos, clickWorldPt)
+        : [randRange(-1, 1), randRange(-1, 1), 0];
+      const awayH = v3Norm([away[0], away[1], 0], [Math.cos(fsm.heading + Math.PI / 2), Math.sin(fsm.heading + Math.PI / 2), 0]);
+      fsm.escapeDir = v3Norm([awayH[0] * 0.85, awayH[1] * 0.85, 1.0]);
+      fsm.escapeJumpOrigin = flyRoot.pos.slice();
+      fsm.state = STATES.STARTLED_ESCAPE;
+      fsm.timer = 0;
+      fsm.duration = randRange(1.6, 2.9);
+      fsm.spline = buildEscapeSpline(
+        v3Add(flyRoot.pos, [fsm.escapeDir[0] * 38, fsm.escapeDir[1] * 38, 46]),
+        fsm.escapeDir
+      );
+      rig.wingFold = 0;
+      rig.wingBlur = 1;
+      rig.legPush = 1.0;
+      rig.groomAmt = 0;
+      rig.gaitAmp = 0;
+      rig.bodyZ = 0;
+      fsm.vel = [fsm.escapeDir[0] * 260, fsm.escapeDir[1] * 260, 295];
+      spawnStartleBurst(clickWorldPt || flyRoot.pos);
+    }
+
+    function updateSimulation(nowSec, dt) {
+      if (reducedMotion) {
+        const p = getBranchPerchPos(0.50, 0);
+        flyRoot.pos = p.pos;
+        flyRoot.quat = Q.fromHeadingPitchBank(p.heading, 0, 0);
+        rig.wingFold = 1;
+        rig.wingBlur = 0;
+        rig.legTuck = 0;
+        rig.gaitAmp = 0;
+        return;
+      }
+
+      fsm.timer += dt;
+      fsm.startleFlash = damp(fsm.startleFlash, 0, 5.2, dt);
+
+      for (let i = fsm.ripples.length - 1; i >= 0; i--) {
+        fsm.ripples[i].age += dt;
+        if (fsm.ripples[i].age >= fsm.ripples[i].dur) fsm.ripples.splice(i, 1);
+      }
+      for (let i = fsm.sparks.length - 1; i >= 0; i--) {
+        const sp = fsm.sparks[i];
+        sp.age += dt;
+        sp.pos = v3Add(sp.pos, v3Scale(sp.vel, dt));
+        sp.vel = v3Scale(sp.vel, Math.exp(-3.5 * dt));
+        sp.vel[2] -= 180 * dt;
+        if (sp.age >= sp.dur) fsm.sparks.splice(i, 1);
+      }
+
+      let targetWingFold = 1;
+      let targetWingBlur = 0;
+      let targetWingFlap = 0;
+      let targetLegTuck = 0;
+      let targetLegPush = 0;
+      let targetGroom = 0;
+      let targetGaitAmp = 0;
+      let targetBodyZ = 0;
+      let targetBodyPitch = 0;
+      let targetBodyRoll = 0;
+      let targetHeadYaw = 0;
+      let targetHeadPitch = 0;
+      let targetQuat = Q.fromHeadingPitchBank(fsm.heading, 0, 0);
+      let quatSpeed = 9;
+      let recordTrail = false;
+
+      if (fsm.state === STATES.PERCHED_IDLE) {
+        const p = getBranchPerchPos(fsm.branchU, fsm.branchLat);
+        flyRoot.pos[0] = damp(flyRoot.pos[0], p.pos[0], 14, dt);
+        flyRoot.pos[1] = damp(flyRoot.pos[1], p.pos[1], 14, dt);
+        flyRoot.pos[2] = damp(flyRoot.pos[2], p.pos[2], 14, dt);
+        fsm.vel = [0, 0, 0];
+        rig.abBreath = Math.sin(nowSec * 2.4) * 0.048;
+        rig.abPitch = Math.sin(nowSec * 2.4 - 0.5) * 0.035;
+        fsm.peekTimer -= dt;
+        if (fsm.peekTimer <= 0) {
+          fsm.peekTarget = Math.random() < 0.65 ? randRange(-0.36, 0.36) : 0;
+          fsm.peekTimer = randRange(0.45, 0.95);
+        }
+        targetHeadYaw = fsm.peekTarget;
+        targetHeadPitch = Math.sin(nowSec * 1.7) * 0.04;
+        if (fsm.grooming && fsm.timer > 0.25 && fsm.timer < Math.min(fsm.duration - 0.2, 1.9)) {
+          targetGroom = 1;
+          targetHeadPitch = -0.10;
+        }
+        if (fsm.flickTimer > 0 && Math.abs(fsm.timer - fsm.flickTimer) < 0.14) {
+          targetWingFlap = Math.sin((fsm.timer - fsm.flickTimer + 0.14) * 32) * 0.20;
+          targetWingFold = 0.72;
+        } else {
+          targetWingFlap = Math.sin(nowSec * 2.4) * 0.018;
+        }
+        if (fsm.timer >= fsm.duration) {
+          const nearEnd = fsm.branchU < WALK_U_MIN + 0.08 || fsm.branchU > WALK_U_MAX - 0.08;
+          const r = Math.random();
+          if (nearEnd) {
+            enterState(r < 0.70 ? STATES.PIVOT_BACK : STATES.TAKEOFF);
+          } else if (r < 0.45) {
+            enterState(STATES.WALK_FORWARD);
+          } else if (r < 0.68) {
+            enterState(STATES.PIVOT_BACK);
+          } else {
+            enterState(STATES.TAKEOFF);
+          }
+        }
+      } else if (fsm.state === STATES.WALK_FORWARD) {
+        const speedU = 0.17;
+        const nextU = fsm.branchU + fsm.walkSign * speedU * dt;
+        if (nextU < WALK_U_MIN || nextU > WALK_U_MAX) {
+          fsm.branchU = clamp(nextU, WALK_U_MIN, WALK_U_MAX);
+          enterState(Math.random() < 0.75 ? STATES.PIVOT_BACK : STATES.TAKEOFF);
+        } else {
+          fsm.branchU = nextU;
+          const p = getBranchPerchPos(fsm.branchU, fsm.branchLat);
+          flyRoot.pos = p.pos;
+          const targetH = fsm.walkSign >= 0 ? p.heading : wrapAngle(p.heading + Math.PI);
+          fsm.heading = dampAngle(fsm.heading, targetH, 10, dt);
+          rig.gaitPhase += dt * 30;
+          targetGaitAmp = 1.0;
+          targetBodyZ = Math.abs(Math.sin(rig.gaitPhase)) * 1.4;
+          targetBodyRoll = Math.sin(rig.gaitPhase) * 0.03;
+          targetQuat = Q.fromHeadingPitchBank(fsm.heading, 0, 0);
+          if (fsm.timer >= fsm.duration) {
+            enterState(Math.random() < 0.72 ? STATES.PERCHED_IDLE : STATES.PIVOT_BACK);
+          }
+        }
+      } else if (fsm.state === STATES.PIVOT_BACK) {
+        if (fsm.timer > 0.10) {
+          fsm.heading = dampAngle(fsm.heading, fsm.pivotTarget, 11, dt);
+          rig.gaitPhase += dt * 26;
+          targetGaitAmp = 0.85;
+          if (fsm.pivotMode === "back") {
+            fsm.branchU = clamp(fsm.branchU + fsm.walkSign * 0.10 * dt, WALK_U_MIN, WALK_U_MAX);
+          }
+          const p = getBranchPerchPos(fsm.branchU, fsm.branchLat);
+          flyRoot.pos = p.pos;
+          targetQuat = Q.fromHeadingPitchBank(fsm.heading, 0, 0);
+        }
+        if (fsm.timer >= fsm.duration) {
+          const atMid = fsm.branchU > WALK_U_MIN + 0.1 && fsm.branchU < WALK_U_MAX - 0.1;
+          enterState(atMid && Math.random() < 0.38 ? STATES.WALK_FORWARD : STATES.PERCHED_IDLE);
+        }
+      } else if (fsm.state === STATES.TAKEOFF) {
+        const p = clamp(fsm.timer / fsm.duration, 0, 1);
+        targetWingFold = 0;
+        targetWingBlur = smoothstep(0.10, 0.45, p);
+        targetWingFlap = Math.sin(nowSec * 52) * 0.44 * clamp(p * 2.2, 0.25, 1);
+        if (p < 0.36) {
+          targetBodyZ = -5 * smoothstep(0, 0.35, p);
+          targetBodyPitch = -0.05;
+        } else {
+          const liftU = smoothstep(0.36, 1.0, p);
+          targetLegPush = Math.sin(liftU * Math.PI) * 0.8;
+          targetLegTuck = smoothstep(0.55, 1.0, p);
+          const climbSpeed = 245 * liftU;
+          flyRoot.pos[0] += Math.sin(fsm.heading) * 65 * liftU * dt;
+          flyRoot.pos[1] -= Math.cos(fsm.heading) * 65 * liftU * dt;
+          flyRoot.pos[2] += climbSpeed * dt;
+          fsm.vel = [Math.sin(fsm.heading) * 65 * liftU, -Math.cos(fsm.heading) * 65 * liftU, climbSpeed];
+          targetQuat = Q.fromHeadingPitchBank(fsm.heading, 0.32 * liftU, 0);
+          recordTrail = true;
+        }
+        if (p >= 1) enterState(STATES.FLIGHT_ROAM);
+      } else if (fsm.state === STATES.FLIGHT_ROAM) {
+        const u = clamp(fsm.timer / fsm.duration, 0, 1);
+        const targetPos = sampleSpline(fsm.spline, u);
+        targetPos[0] += Math.sin(nowSec * 3.1) * 7 + Math.cos(nowSec * 1.9) * 4;
+        targetPos[1] += Math.cos(nowSec * 2.7) * 6;
+        targetPos[2] = Math.max(52, targetPos[2] + Math.sin(nowSec * 3.9) * 6);
+
+        const prevPos = flyRoot.pos.slice();
+        flyRoot.pos = [
+          damp(flyRoot.pos[0], targetPos[0], 8.5, dt),
+          damp(flyRoot.pos[1], targetPos[1], 8.5, dt),
+          damp(flyRoot.pos[2], targetPos[2], 8.5, dt),
+        ];
+        const rawVel = dt > 1e-4 ? v3Scale(v3Sub(flyRoot.pos, prevPos), 1 / dt) : fsm.vel;
+        fsm.prevVel = fsm.vel.slice();
+        fsm.vel = [
+          damp(fsm.vel[0], rawVel[0], 10, dt),
+          damp(fsm.vel[1], rawVel[1], 10, dt),
+          damp(fsm.vel[2], rawVel[2], 10, dt),
+        ];
+        const speed = v3Len(fsm.vel);
+        if (speed > 12) {
+          const fwd = v3Norm(fsm.vel);
+          const acc = dt > 1e-4 ? v3Scale(v3Sub(fsm.vel, fsm.prevVel), 1 / dt) : [0, 0, 0];
+          const right = v3Norm(v3Cross([0, 0, 1], fwd), [1, 0, 0]);
+          const bankAngle = clamp(-v3Dot(acc, right) * 0.0012, -0.52, 0.52);
+          targetQuat = Q.norm(Q.mul(Q.fromForwardUp(fwd, [0, 0, 1]), Q.fromAxisAngle(0, 1, 0, bankAngle)));
+          fsm.heading = Math.atan2(fwd[0], -fwd[1]);
+        } else {
+          targetQuat = flyRoot.quat;
+        }
+        quatSpeed = 9.5;
+        targetWingFold = 0;
+        targetWingBlur = 1;
+        targetWingFlap = Math.sin(nowSec * 58) * 0.44;
+        targetLegTuck = 1;
+        recordTrail = true;
+
+        if (u >= 1) enterState(STATES.LANDING);
+      } else if (fsm.state === STATES.LANDING) {
+        const u = clamp(fsm.timer / fsm.duration, 0, 1);
+        const ease = 1 - Math.pow(1 - u, 2.3);
+        const arcZ = Math.sin(u * Math.PI) * 18;
+        const targetPos = [
+          lerp(fsm.landStart[0], fsm.landTarget[0], ease),
+          lerp(fsm.landStart[1], fsm.landTarget[1], ease),
+          Math.max(fsm.landTarget[2], lerp(fsm.landStart[2], fsm.landTarget[2], ease) + arcZ * (1 - u)),
+        ];
+        const prevPos = flyRoot.pos.slice();
+        flyRoot.pos = [
+          damp(flyRoot.pos[0], targetPos[0], 9.0, dt),
+          damp(flyRoot.pos[1], targetPos[1], 9.0, dt),
+          damp(flyRoot.pos[2], targetPos[2], 9.0, dt),
+        ];
+        if (dt > 1e-4) fsm.vel = v3Scale(v3Sub(flyRoot.pos, prevPos), 1 / dt);
+        fsm.heading = dampAngle(fsm.heading, fsm.landHeading, 6, dt);
+
+        const flare = Math.sin(smoothstep(0.18, 0.92, u) * Math.PI) * 0.28;
+        targetQuat = Q.fromHeadingPitchBank(fsm.heading, flare, 0);
+        quatSpeed = 10;
+        const altAbovePad = flyRoot.pos[2] - fsm.landTarget[2];
+        targetLegTuck = u > 0.35 || altAbovePad < 48 ? 0 : 1;
+        targetWingFold = u > 0.92 ? 1 : 0;
+        targetWingBlur = u < 0.88 ? 1 - 0.35 * u : 0;
+        targetWingFlap = Math.sin(nowSec * 52) * 0.40 * (1 - smoothstep(0.85, 1.0, u));
+        recordTrail = u < 0.72;
+
+        if (u >= 1 || (u > 0.65 && altAbovePad <= 1.0)) {
+          fsm.branchU = fsm.landTargetU;
+          const p = getBranchPerchPos(fsm.branchU, 0);
+          flyRoot.pos = p.pos;
+          rig.bodyZ = -5.5;
+          rig.wingFold = 1;
+          rig.wingBlur = 0;
+          rig.legTuck = 0;
+          spawnRipple(p.pos[0], p.pos[1], p.topZ + 1.0, 120, 0.88, "56,189,248");
+          enterState(STATES.PERCHED_IDLE);
+        }
+      } else if (fsm.state === STATES.STARTLED_ESCAPE) {
+        recordTrail = true;
+        targetWingFold = 0;
+        targetWingBlur = 1;
+        targetWingFlap = Math.sin(nowSec * 74) * 0.50;
+        quatSpeed = 14;
+
+        if (fsm.timer < 0.15) {
+          const p = fsm.timer / 0.15;
+          targetLegPush = 1.0 - p * 0.7;
+          targetLegTuck = p;
+          flyRoot.pos = v3Add(flyRoot.pos, v3Scale(fsm.vel, dt));
+          fsm.vel[2] = damp(fsm.vel[2], 325, 12, dt);
+          targetQuat = Q.fromForwardUp(v3Norm(fsm.vel), [0, 0, 1]);
+          fsm.heading = Math.atan2(fsm.vel[0], -fsm.vel[1]);
+        } else {
+          const u = clamp((fsm.timer - 0.15) / Math.max(0.2, fsm.duration - 0.15), 0, 1);
+          const targetPos = sampleSpline(fsm.spline, u);
+          targetPos[0] += Math.sin(fsm.timer * 15) * 14 * (1 - u);
+          targetPos[2] = Math.max(60, targetPos[2]);
+
+          const prevPos = flyRoot.pos.slice();
+          const trackSpeed = lerp(15, 9, smoothstep(0.65, 1.0, u));
+          flyRoot.pos = [
+            damp(flyRoot.pos[0], targetPos[0], trackSpeed, dt),
+            damp(flyRoot.pos[1], targetPos[1], trackSpeed, dt),
+            damp(flyRoot.pos[2], targetPos[2], trackSpeed, dt),
+          ];
+          const rawVel = dt > 1e-4 ? v3Scale(v3Sub(flyRoot.pos, prevPos), 1 / dt) : fsm.vel;
+          fsm.prevVel = fsm.vel.slice();
+          fsm.vel = [
+            damp(fsm.vel[0], rawVel[0], 14, dt),
+            damp(fsm.vel[1], rawVel[1], 14, dt),
+            damp(fsm.vel[2], rawVel[2], 14, dt),
+          ];
+          const speed = v3Len(fsm.vel);
+          if (speed > 10) {
+            const fwd = v3Norm(fsm.vel);
+            const acc = dt > 1e-4 ? v3Scale(v3Sub(fsm.vel, fsm.prevVel), 1 / dt) : [0, 0, 0];
+            const right = v3Norm(v3Cross([0, 0, 1], fwd), [1, 0, 0]);
+            const bankAngle = clamp(-v3Dot(acc, right) * 0.0014, -0.62, 0.62);
+            targetQuat = Q.norm(Q.mul(Q.fromForwardUp(fwd, [0, 0, 1]), Q.fromAxisAngle(0, 1, 0, bankAngle)));
+            fsm.heading = Math.atan2(fwd[0], -fwd[1]);
+          }
+          targetLegTuck = 1;
+          if (u >= 1) enterState(STATES.FLIGHT_ROAM);
+        }
+      }
+
+      flyRoot.quat = Q.slerp(flyRoot.quat, targetQuat, dampAlpha(quatSpeed, dt));
+      rig.bodyZ = damp(rig.bodyZ, targetBodyZ, 12, dt);
+      rig.bodyPitch = damp(rig.bodyPitch, targetBodyPitch, 10, dt);
+      rig.bodyRoll = damp(rig.bodyRoll, targetBodyRoll, 10, dt);
+      rig.headYaw = damp(rig.headYaw, targetHeadYaw, 12, dt);
+      rig.headPitch = damp(rig.headPitch, targetHeadPitch, 10, dt);
+      rig.wingFold = damp(rig.wingFold, targetWingFold, fsm.state === STATES.STARTLED_ESCAPE ? 30 : 12, dt);
+      rig.wingBlur = damp(rig.wingBlur, targetWingBlur, 14, dt);
+      rig.wingFlap = targetWingFlap;
+      rig.legTuck = damp(rig.legTuck, targetLegTuck, 12, dt);
+      rig.legPush = damp(rig.legPush, targetLegPush, 16, dt);
+      rig.groomAmt = damp(rig.groomAmt, targetGroom, 11, dt);
+      rig.gaitAmp = damp(rig.gaitAmp, targetGaitAmp, 14, dt);
+
+      if (recordTrail) {
+        fsm.trailAccum += dt;
+        if (fsm.trailAccum >= 0.028) {
+          fsm.trailAccum = 0;
+          fsm.trail.unshift(flyRoot.pos.slice());
+          if (fsm.trail.length > 22) fsm.trail.pop();
+        }
+      } else if (fsm.trail.length) {
+        fsm.trailAccum += dt;
+        if (fsm.trailAccum >= 0.035) {
+          fsm.trailAccum = 0;
+          fsm.trail.pop();
+        }
+      }
+    }
+
+    // ---- Camera, Projection & Analytic 3D Ray-Sphere Raycaster ----
     let rafId = 0;
     let running = false;
     let lastTs = 0;
@@ -7880,15 +8736,74 @@
     let width = 660;
     let height = 660;
     let dpr = 1;
-
-    // Interactive drag / hover state
-    let dragging = false;
-    let lastPtrX = 0;
-    let lastPtrY = 0;
-    let dragYaw = 0;
-    let dragPitch = 0;
+    let hoverYawTarget = 0;
+    let hoverYaw = 0;
     let hoverPitchTarget = 0;
     let hoverPitch = 0;
+    let lastFeetErrorMax = 0;
+    let lastFeetOutside = 0;
+
+    const CAM_FOV = 800;
+    const CAM_Z = 760;
+
+    function getCamera() {
+      const camYaw = reducedMotion ? -0.14 : -0.14 + hoverYaw;
+      const camPitch = reducedMotion ? 1.06 : 1.06 + hoverPitch;
+      return {
+        centerX: width * 0.49,
+        centerY: height * 0.66,
+        scale: Math.min(width, height) / 700,
+        cy: Math.cos(camYaw),
+        sy: Math.sin(camYaw),
+        cp: Math.cos(camPitch),
+        sp: Math.sin(camPitch),
+      };
+    }
+
+    function projectWorld(p, cam) {
+      const x1 = p[0] * cam.cy + p[2] * cam.sy;
+      const z1 = -p[0] * cam.sy + p[2] * cam.cy;
+      const y2 = p[1] * cam.cp - z1 * cam.sp;
+      const z2 = p[1] * cam.sp + z1 * cam.cp;
+      const k = CAM_FOV / Math.max(140, CAM_Z - z2);
+      return { x: cam.centerX + x1 * k * cam.scale, y: cam.centerY + y2 * k * cam.scale, z: z2, k };
+    }
+
+    function screenToWorldRay(mx, my, cam) {
+      // Camera space origin & normalized ray direction (camera looks along -Z)
+      const oc = [0, 0, CAM_Z];
+      const dc = v3Norm([
+        (mx - cam.centerX) / (CAM_FOV * cam.scale),
+        (my - cam.centerY) / (CAM_FOV * cam.scale),
+        -1,
+      ]);
+      const invRot = (v) => {
+        // Undo camPitch (transpose of X-rotation)
+        const y1 = v[1] * cam.cp + v[2] * cam.sp;
+        const z1 = -v[1] * cam.sp + v[2] * cam.cp;
+        const x1 = v[0];
+        // Undo camYaw (transpose of Y-rotation)
+        const x0 = x1 * cam.cy - z1 * cam.sy;
+        const z0 = x1 * cam.sy + z1 * cam.cy;
+        return [x0, y1, z0];
+      };
+      return { origin: invRot(oc), dir: v3Norm(invRot(dc)) };
+    }
+
+    function raySphereHit(ray, center, radius) {
+      const oc = v3Sub(ray.origin, center);
+      const b = v3Dot(oc, ray.dir);
+      const c = v3Dot(oc, oc) - radius * radius;
+      const disc = b * b - c;
+      if (disc < 0) return null;
+      const tHit = -b - Math.sqrt(disc);
+      if (tHit <= 0) return null;
+      return { hit: true, point: v3Add(ray.origin, v3Scale(ray.dir, tHit)), dist: tHit };
+    }
+
+    function depthAlpha(z) {
+      return clamp((z + 250) / 500, 0.28, 1.0);
+    }
 
     function resize() {
       const rect = canvas.getBoundingClientRect();
@@ -7903,151 +8818,378 @@
       canvas.height = Math.round(h * dpr);
     }
 
-    function rotateAndProject(p, cy, sy, cx, sx, cz, sz, bobY, centerX, centerY, scale) {
-      const x0 = p[0];
-      const y0 = p[1] + bobY;
-      const z0 = p[2];
-      // Yaw around Y-axis
-      const x1 = x0 * cy + z0 * sy;
-      const z1 = -x0 * sy + z0 * cy;
-      // Pitch around X-axis
-      const y2 = y0 * cx - z1 * sx;
-      const z2 = y0 * sx + z1 * cx;
-      // Roll around Z-axis
-      const x3 = x1 * cz - y2 * sz;
-      const y3 = x1 * sz + y2 * cz;
-
-      const fov = 740;
-      const camZ = 660;
-      const k = fov / Math.max(120, camZ - z2);
-      return { x: centerX + x3 * k * scale, y: centerY + y3 * k * scale, z: z2, k };
-    }
-
-    function depthAlpha(z) {
-      return clamp((z + 220) / 420, 0.28, 1.0);
-    }
-
-    function drawFrame(nowSec) {
+    // ---- Rendering (Hierarchical Rig + Painter's Algorithm) ----
+    function drawFrame(nowSec, dt) {
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
       ctx.clearRect(0, 0, width, height);
 
-      const centerX = width * 0.5;
-      const centerY = height * 0.51;
-      const scale = Math.min(width, height) / 620;
+      const cam = getCamera();
+      const projW = (pt) => projectWorld(pt, cam);
 
-      // Ambient radial blue glow
-      const glow = ctx.createRadialGradient(centerX, centerY - 12 * scale, 4, centerX, centerY, 285 * scale);
-      glow.addColorStop(0, 'rgba(56, 189, 248, 0.17)');
-      glow.addColorStop(0.45, 'rgba(29, 78, 216, 0.08)');
+      // Ambient blue glow (brief bright pulse on startle click)
+      const glowAlpha = 0.16 + fsm.startleFlash * 0.14;
+      const glow = ctx.createRadialGradient(
+        cam.centerX, cam.centerY - 24 * cam.scale, 8,
+        cam.centerX, cam.centerY, 330 * cam.scale
+      );
+      glow.addColorStop(0, `rgba(56, 189, 248, ${glowAlpha.toFixed(3)})`);
+      glow.addColorStop(0.5, 'rgba(29, 78, 216, 0.07)');
       glow.addColorStop(1, 'rgba(0, 0, 0, 0)');
       ctx.fillStyle = glow;
       ctx.fillRect(0, 0, width, height);
 
-      const yaw = reducedMotion ? 0.52 + dragYaw : nowSec * 0.42 + dragYaw;
-      const pitch = reducedMotion
-        ? 0.38 + dragPitch + hoverPitch
-        : 0.36 + Math.sin(nowSec * 0.7) * 0.06 + dragPitch + hoverPitch;
-      const roll = reducedMotion ? 0 : Math.sin(nowSec * 0.5) * 0.05;
-      const bobY = reducedMotion ? 0 : Math.sin(nowSec * 1.1) * 4;
-
-      const cy = Math.cos(yaw), sy = Math.sin(yaw);
-      const cp = Math.cos(pitch), sp = Math.sin(pitch);
-      const cr = Math.cos(roll), sr = Math.sin(roll);
-
-      // Slow counter-precessing orbital rings
-      const rYaw = yaw * -0.15;
-      const rcy = Math.cos(rYaw), rsy = Math.sin(rYaw);
       const drawList = [];
 
-      // Subtle vertical axis line
-      const axTop = rotateAndProject([0, -220, 0], cy, sy, cp, sp, cr, sr, 0, centerX, centerY, scale);
-      const axBot = rotateAndProject([0, 220, 0], cy, sy, cp, sp, cr, sr, 0, centerX, centerY, scale);
-      drawList.push({
-        type: 'line',
-        z: -240,
-        a: axTop,
-        b: axBot,
-        rgb: '96,165,250',
-        alpha: 0.10,
-        width: 1,
-        dash: [3, 7],
-      });
+      // --- 0. Telemetry Radar Circles & Hairline Crosshair (Backdrop) ---
+      const radCx = width * 0.50;
+      const radCy = height * 0.44;
+      ctx.save();
+      ctx.strokeStyle = "rgba(96, 165, 250, 0.09)";
+      ctx.lineWidth = 1;
+      for (const rr of [160, 265, 360]) {
+        ctx.beginPath();
+        ctx.arc(radCx, radCy, rr * cam.scale, 0, Math.PI * 2);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = "rgba(96, 165, 250, 0.07)";
+      ctx.beginPath();
+      ctx.moveTo(radCx, 0);
+      ctx.lineTo(radCx, height);
+      ctx.moveTo(0, radCy);
+      ctx.lineTo(width, radCy);
+      ctx.stroke();
+      ctx.restore();
 
-      function addRing(ringPts, rgb, alpha, dashed) {
-        const proj = ringPts.map((pt) => rotateAndProject(pt, rcy, rsy, cp * 0.9, sp * 0.9, 1, 0, 0, centerX, centerY, scale));
+      const airborneAmt = clamp((flyRoot.pos[2] - FOOT_OFFSET_Z + 44) / 60, 0, 1);
+
+      // Receding 3D perspective floor grid below branch
+      for (const [gA, gB] of floorGridLines) {
+        const pA = projW(gA);
+        const pB = projW(gB);
+        const mz = (pA.z + pB.z) * 0.5;
+        drawList.push({
+          type: "line",
+          z: mz - 120,
+          a: pA,
+          b: pB,
+          rgb: "56,189,248",
+          alpha: clamp(0.08 * depthAlpha(mz), 0.02, 0.11),
+          width: 0.7,
+        });
+      }
+
+      // --- A. 3D Low-Poly Wireframe Tree Branch / Twig ---
+      for (const part of ALL_BRANCH_PARTS) {
+        for (const tri of part.tris) {
+          const pts = tri.pts.map(projW);
+          const mz = (pts[0].z + pts[1].z + pts[2].z) / 3;
+          const isCap = tri.kind === "cap";
+          drawList.push({
+            type: "facet",
+            z: mz - 24,
+            pts,
+            fillRgb: isCap ? "16,48,88" : "9,28,54",
+            fillAlpha: clamp((isCap ? 0.60 : 0.42) * depthAlpha(mz) + fsm.startleFlash * 0.14, 0.18, 0.76),
+            strokeRgb: isCap ? "147,205,255" : "96,165,250",
+            strokeAlpha: clamp((isCap ? 0.75 : 0.34) * depthAlpha(mz) + fsm.startleFlash * 0.35, 0.16, 0.92),
+            width: isCap ? 1.0 : 0.75,
+          });
+        }
+        for (const e of part.edges) {
+          const a = projW(e.a);
+          const b = projW(e.b);
+          const mz = (a.z + b.z) * 0.5;
+          drawList.push({
+            type: "line",
+            z: mz - 22,
+            a,
+            b,
+            rgb: e.kind === "rim" ? "147,205,255" : "125,196,255",
+            alpha: clamp((e.kind === "rim" ? 0.78 : 0.28) * depthAlpha(mz) + fsm.startleFlash * 0.32, 0.12, 0.96),
+            width: (e.kind === "rim" ? 1.25 : 0.7) * cam.scale,
+          });
+        }
+        for (const v of part.verts) {
+          const p = projW(v.p);
+          const flash = fsm.startleFlash * 0.55;
+          drawList.push({
+            type: "node",
+            z: p.z - 20,
+            p,
+            r: (v.tip ? 2.1 : 1.5 + fsm.startleFlash * 0.9) * p.k * cam.scale,
+            hot: v.tip || fsm.startleFlash > 0.25,
+            alpha: clamp((v.tip ? 0.72 : 0.52) * depthAlpha(p.z) + flash, 0.22, 1.0),
+          });
+        }
+      }
+
+      function addFlatRing(ringPts, rgb, alpha, dashed, zBias) {
+        const proj = ringPts.map(projW);
         for (let i = 0; i < proj.length; i++) {
           if (dashed && i % 2 === 1) continue;
           const a = proj[i];
           const b = proj[(i + 1) % proj.length];
           const mz = (a.z + b.z) * 0.5;
           drawList.push({
-            type: 'line',
-            z: mz - 60,
-            a,
-            b,
-            rgb,
-            alpha: alpha * (0.55 + 0.45 * depthAlpha(mz)),
-            width: 1,
+            type: "line", z: mz + zBias, a, b, rgb,
+            alpha: alpha * (0.65 + 0.35 * depthAlpha(mz)), width: 1.15 * cam.scale,
           });
         }
       }
-      addRing(ringOuter, '96,165,250', 0.16, false);
-      addRing(ringInner, '56,189,248', 0.22, true);
 
-      // Facets (body, eyes, cambered wings)
-      for (const f of facets) {
-        const proj = f.pts.map((pt) => rotateAndProject(pt, cy, sy, cp, sp, cr, sr, bobY, centerX, centerY, scale));
-        let mz = 0;
-        for (const q of proj) mz += q.z;
-        mz /= proj.length;
-        const da = depthAlpha(mz);
+      // Dynamic contact shadow on branch top surface directly beneath fly
+      const shBr = nearestBranchTopZ(flyRoot.pos[0], flyRoot.pos[1]);
+      const altAboveBranch = Math.max(0, flyRoot.pos[2] - FOOT_OFFSET_Z - shBr.pos[2]);
+      const shadowAlpha = clamp(0.42 * (1 - altAboveBranch / 160), 0.04, 0.42);
+      const shSpread = 1 + altAboveBranch / 170;
+      const shPts = [];
+      for (let i = 0; i < 14; i++) {
+        const a = (i / 14) * Math.PI * 2;
+        shPts.push(projW([
+          shBr.pos[0] + Math.cos(a) * 34 * shSpread,
+          shBr.pos[1] + Math.sin(a) * 20 * shSpread,
+          shBr.pos[2] + 0.8,
+        ]));
+      }
+      drawList.push({
+        type: "facet", z: projW(shBr.pos).z - 16, pts: shPts,
+        fillRgb: "2,8,20", fillAlpha: shadowAlpha,
+        strokeRgb: "56,189,248", strokeAlpha: shadowAlpha * 0.25, width: 0.5,
+      });
 
-        // Compute projected normal magnitude for subtle angular shimmer on wings/body
-        const ax = proj[1].x - proj[0].x, ay = proj[1].y - proj[0].y;
-        const bx = proj[2].x - proj[0].x, by = proj[2].y - proj[0].y;
-        const cross = ax * by - ay * bx;
-        const facing = f.kind === 'wing' ? clamp(Math.abs(cross) / (5000 * scale * scale), 0.35, 1.35) : 1;
+      // Concentric glowing cyan click & touchdown ripples on branch surface
+      for (const rip of fsm.ripples) {
+        const u = clamp(rip.age / rip.dur, 0, 1);
+        const rad = lerp(12, rip.maxR, 1 - Math.pow(1 - u, 2));
+        addFlatRing(makeFlatRing(rad, 32, rip.z, rip.x, rip.y), rip.rgb, 0.90 * (1 - u), false, -14);
+      }
 
+      // Startle burst sparks
+      for (const sp of fsm.sparks) {
+        const u = clamp(sp.age / sp.dur, 0, 1);
+        const p = projW(sp.pos);
         drawList.push({
-          type: 'facet',
-          z: mz,
-          pts: proj,
-          fillRgb: f.fillRgb,
-          fillAlpha: clamp(f.fillAlpha * da * facing, 0.05, 0.85),
-          strokeRgb: f.strokeRgb,
-          strokeAlpha: clamp(f.strokeAlpha * da, 0.18, 0.92),
-          width: f.kind === 'wing' ? 0.9 : 0.85,
+          type: "node", z: p.z + 6, p, r: (2.6 - u * 1.4) * p.k * cam.scale,
+          hot: true, alpha: 1 - u,
         });
       }
 
-      // Lines (ribs, veins, proboscis, antennae, halteres, legs)
-      for (const ln of lines) {
-        const a = rotateAndProject(ln.a, cy, sy, cp, sp, cr, sr, bobY, centerX, centerY, scale);
-        const b = rotateAndProject(ln.b, cy, sy, cp, sp, cr, sr, bobY, centerX, centerY, scale);
-        const mz = (a.z + b.z) * 0.5;
+      // --- B. Glowing Flight Slipstream Trail + Sparkling Dots ---
+      for (let i = 0; i < fsm.trail.length - 1; i++) {
+        const pA = projW(fsm.trail[i]);
+        const pB = projW(fsm.trail[i + 1]);
+        const fade = 1 - i / Math.max(1, fsm.trail.length - 1);
         drawList.push({
-          type: 'line',
-          z: mz + 1,
-          a,
-          b,
-          rgb: ln.rgb,
-          alpha: clamp(ln.alpha * depthAlpha(mz), 0.16, 0.98),
-          width: ln.width * ((a.k + b.k) * 0.45) * scale,
+          type: "line", z: (pA.z + pB.z) * 0.5 - 3, a: pA, b: pB,
+          rgb: fsm.state === STATES.STARTLED_ESCAPE ? "186,230,253" : "56,189,248",
+          alpha: (fsm.state === STATES.STARTLED_ESCAPE ? 0.55 : 0.36) * fade * fade,
+          width: Math.max(0.7, 2.4 * fade * cam.scale),
         });
+        if (i % 2 === 1) {
+          const jx = Math.sin(i * 4.7 + nowSec * 1.8) * 9 * fade;
+          const jy = Math.cos(i * 3.1 - nowSec * 1.4) * 7 * fade;
+          drawList.push({
+            type: "node",
+            z: pA.z - 1,
+            p: { x: pA.x + jx, y: pA.y + jy, z: pA.z, k: pA.k },
+            r: (1.5 + 0.9 * fade) * cam.scale,
+            hot: true,
+            alpha: clamp(0.65 * fade, 0.08, 0.85),
+          });
+        }
       }
 
-      // Nodes (joints, wingtips, core, eye highlight, proboscis tip)
-      for (const nd of nodes) {
-        const p = rotateAndProject(nd.p, cy, sy, cp, sp, cr, sr, bobY, centerX, centerY, scale);
-        const pulse = nd.hot && !reducedMotion ? 0.72 + 0.28 * Math.sin(nowSec * 2.2 + (nd.phase || 0)) : 1;
-        drawList.push({
-          type: 'node',
-          z: p.z + 2,
-          p,
-          r: nd.r * p.k * scale,
-          hot: nd.hot,
-          alpha: depthAlpha(p.z) * pulse,
+      // --- C. Hierarchical Rig Transforms (part -> bodyGroup -> flyRoot -> screen) ---
+      const bodyQ = Q.fromHeadingPitchBank(0, rig.bodyPitch, rig.bodyRoll);
+      const bodyOffset = [0, 0, rig.bodyZ];
+      const bodyToWorld = (p) => v3Add(flyRoot.pos, Q.rotateVec(flyRoot.quat, v3Add(bodyOffset, Q.rotateVec(bodyQ, p))));
+
+      function pushPart(part, toBodyFn, alphaMul = 1, rgbOverride = null) {
+        for (const f of part.facets) {
+          const proj = f.pts.map((pt) => projW(bodyToWorld(toBodyFn(pt))));
+          let mz = 0;
+          for (const q of proj) mz += q.z;
+          mz /= proj.length;
+          const da = depthAlpha(mz);
+          const ax = proj[1].x - proj[0].x, ay = proj[1].y - proj[0].y;
+          const bx = proj[2].x - proj[0].x, by = proj[2].y - proj[0].y;
+          const facing = f.kind === 'wing' ? clamp(Math.abs(ax * by - ay * bx) / (3000 * cam.scale * cam.scale), 0.35, 1.35) : 1;
+          drawList.push({
+            type: 'facet', z: mz, pts: proj,
+            fillRgb: rgbOverride || f.fillRgb,
+            fillAlpha: clamp(f.fillAlpha * da * facing * alphaMul + fsm.startleFlash * 0.14 * alphaMul, 0.02, 0.85),
+            strokeRgb: fsm.startleFlash > 0.25 ? '186,230,253' : f.strokeRgb,
+            strokeAlpha: clamp(f.strokeAlpha * da * alphaMul + fsm.startleFlash * 0.24 * alphaMul, 0.05, 0.96),
+            width: f.kind === 'wing' ? 0.85 : 0.8,
+          });
+        }
+        for (const ln of part.lines) {
+          const a = projW(bodyToWorld(toBodyFn(ln.a, ln.antSide, ln.antIdxA)));
+          const b = projW(bodyToWorld(toBodyFn(ln.b, ln.antSide, ln.antIdxB)));
+          const mz = (a.z + b.z) * 0.5;
+          drawList.push({
+            type: 'line', z: mz + 1, a, b,
+            rgb: fsm.startleFlash > 0.25 ? '186,230,253' : (rgbOverride || ln.rgb),
+            alpha: clamp(ln.alpha * depthAlpha(mz) * alphaMul + fsm.startleFlash * 0.2 * alphaMul, 0.05, 1.0),
+            width: ln.width * ((a.k + b.k) * 0.45) * cam.scale,
+          });
+        }
+        for (const nd of part.nodes) {
+          const p = projW(bodyToWorld(toBodyFn(nd.p, nd.antSide, nd.antIdx)));
+          const pulse = nd.hot && !reducedMotion ? 0.72 + 0.28 * Math.sin(nowSec * 2.5 + (nd.phase || 0)) : 1;
+          drawList.push({
+            type: 'node', z: p.z + 2, p, r: nd.r * p.k * cam.scale,
+            hot: nd.hot || fsm.startleFlash > 0.3,
+            alpha: clamp(depthAlpha(p.z) * pulse * alphaMul + fsm.startleFlash * 0.25 * alphaMul, 0.06, 1.0),
+          });
+        }
+      }
+
+      // Thorax
+      pushPart(bodyPart, (p) => p);
+
+      // Abdomen (breathing scale + pitch)
+      const abQ = Q.fromAxisAngle(1, 0, 0, rig.abPitch);
+      pushPart(abPart, (p) => {
+        const s = 1 + rig.abBreath;
+        return v3Add(abPivot, Q.rotateVec(abQ, [p[0] * s, p[1], p[2] * s]));
+      });
+
+      // Head + twitching antennae
+      const headQ = Q.fromHeadingPitchBank(rig.headYaw, rig.headPitch, 0);
+      pushPart(headPart, (p, antSide, antIdx) => {
+        let lp = p;
+        if (antSide && antIdx > 0 && !reducedMotion) {
+          const w = antIdx / 3;
+          lp = [
+            p[0] + antSide * Math.sin(nowSec * 4.2 + antSide) * 1.8 * w,
+            p[1],
+            p[2] + Math.cos(nowSec * 5.0) * 2.2 * w,
+          ];
+        }
+        return v3Add(headPivot, Q.rotateVec(headQ, lp));
+      });
+
+      // Wings (V-folded when perched; fast buzzing + 2 ghost motion-blur layers in flight)
+      function makeWingToBody(side, flapOverride) {
+        const wp = wingPivots[side];
+        const sweepAng = side * rig.wingFold * 1.06;
+        const tentAng = -side * rig.wingFold * 0.22;
+        const flapAng = side * flapOverride;
+        const qSweep = Q.fromAxisAngle(0, 0, 1, sweepAng);
+        const qFlap = Q.fromAxisAngle(0, 1, 0, tentAng + flapAng);
+        const qWing = Q.mul(qSweep, qFlap);
+        return (p) => v3Add(wp, Q.rotateVec(qWing, p));
+      }
+      for (const side of [-1, 1]) {
+        const mainAlpha = 1 - rig.wingBlur * 0.32;
+        const wFn = makeWingToBody(side, rig.wingFlap);
+        pushPart(wingParts[side], wFn, mainAlpha);
+        if (rig.wingBlur > 0.2) {
+          pushPart(wingParts[side], makeWingToBody(side, -rig.wingFlap * 0.65), 0.28 * rig.wingBlur, '56,189,248');
+          pushPart(wingParts[side], makeWingToBody(side, rig.wingFlap * 0.45), 0.20 * rig.wingBlur, '125,211,252');
+        }
+        // Haltere counter-oscillation
+        const hp = halterePivots[side];
+        const qHal = Q.fromAxisAngle(0, 1, 0, -side * rig.wingFlap * 1.15);
+        pushPart(haltereParts[side], (p) => v3Add(hp, Q.rotateVec(qHal, p)));
+      }
+
+      // Wing vein sparks
+      if (!reducedMotion) {
+        for (const vp of wingSparkPaths) {
+          const u = ((nowSec / 2.2) + vp.offset) % 1;
+          const tailU = Math.max(0, u - 0.14);
+          const wFn = makeWingToBody(vp.side, rig.wingFlap);
+          const hp = projW(bodyToWorld(wFn(samplePolyline(vp.pts, u))));
+          const tp = projW(bodyToWorld(wFn(samplePolyline(vp.pts, tailU))));
+          const fade = Math.sin(u * Math.PI);
+          drawList.push({
+            type: 'line', z: (hp.z + tp.z) * 0.5 + 3, a: tp, b: hp,
+            rgb: '186,230,253', alpha: clamp(0.75 * fade * depthAlpha(hp.z), 0, 0.9),
+            width: 1.7 * hp.k * cam.scale,
+          });
+          drawList.push({
+            type: 'node', z: hp.z + 4, p: hp, r: 2.0 * hp.k * cam.scale,
+            hot: true, alpha: clamp(0.85 * fade * depthAlpha(hp.z), 0, 1),
+          });
+        }
+      }
+
+      // 6 Articulated Legs (Alternating Tripod Gait + Per-Foot 3D Bark Surface Contact IK)
+      lastFeetErrorMax = 0;
+      lastFeetOutside = 0;
+      const altForLegs = Math.max(0, flyRoot.pos[2] - FOOT_OFFSET_Z - shBr.pos[2]);
+      const altGroundFactor = 1 - smoothstep(0, 26, altForLegs);
+      for (const leg of legData) {
+        const { side, legIdx, isGroupA, chain } = leg;
+        const ph = rig.gaitPhase + (isGroupA ? 0 : Math.PI);
+        const sLift = Math.max(0, Math.sin(ph));
+        const stride = -Math.cos(ph) * 10 * rig.gaitDir * rig.gaitAmp;
+
+        const localPts = chain.map((base, j) => {
+          const w = j / 3;
+          if (!w) return base;
+          let dx = -side * 22 * w * rig.legTuck;
+          let dy = ((legIdx === 0 ? 22 : legIdx === 2 ? -24 : 2) * w * rig.legTuck) + stride * w;
+          let dz = 22 * w * rig.legTuck + sLift * 8.5 * rig.gaitAmp * w - 8 * rig.legPush * w;
+          if (legIdx === 0 && rig.groomAmt > 0.01) {
+            const rub = Math.sin(nowSec * 20 + (side > 0 ? 0 : Math.PI));
+            dx += (-side * 28 + side * rub * 4) * w * rig.groomAmt;
+            dy += (-6 + rub * 5) * w * rig.groomAmt;
+            dz += 22 * w * rig.groomAmt;
+          }
+          return [base[0] + dx, base[1] + dy, base[2] + dz];
         });
+
+        const worldPts = localPts.map((pt) => bodyToWorld(pt));
+        const groomFree = legIdx === 0 ? 1 - rig.groomAmt : 1;
+        const groundLock = clamp((1 - rig.legTuck) * (1 - rig.legPush * 0.8), 0, 1) * groomFree * altGroundFactor;
+        const surf = getBranchSurfaceAt(worldPts[3][0], worldPts[3][1]);
+        if (groundLock > 0.01) {
+          const swingLiftZ = sLift * 9.5 * rig.gaitAmp;
+          const targetFootZ = surf.z + swingLiftZ;
+          const deltaZ = (targetFootZ - worldPts[3][2]) * groundLock;
+          worldPts[3][2] += deltaZ;
+          worldPts[2][2] += deltaZ * 0.55;
+          worldPts[1][2] += deltaZ * 0.20;
+          if (sLift < 0.02 && groundLock > 0.95) {
+            const err = Math.abs(worldPts[3][2] - surf.z);
+            if (err > lastFeetErrorMax) lastFeetErrorMax = err;
+            if (surf.lat > surf.halfWidth) lastFeetOutside++;
+          }
+        }
+
+        const wPts = worldPts.map(projW);
+        for (let i = 0; i < 3; i++) {
+          const mz = (wPts[i].z + wPts[i + 1].z) * 0.5;
+          drawList.push({
+            type: "line", z: mz + 1, a: wPts[i], b: wPts[i + 1],
+            rgb: fsm.startleFlash > 0.25 ? "186,230,253" : "147,205,255",
+            alpha: clamp((i === 0 ? 0.74 : i === 1 ? 0.64 : 0.56) * depthAlpha(mz), 0.18, 1.0),
+            width: (i === 0 ? 1.4 : i === 1 ? 1.2 : 0.95) * ((wPts[i].k + wPts[i + 1].k) * 0.45) * cam.scale,
+          });
+          if (i > 0) {
+            drawList.push({
+              type: "node", z: wPts[i].z + 2, p: wPts[i], r: 1.7 * wPts[i].k * cam.scale,
+              hot: false, alpha: depthAlpha(wPts[i].z),
+            });
+          }
+        }
+        // Tarsal claw fork resting flat on branch bark when planted
+        const footW = worldPts[3];
+        const prevW = worldPts[2];
+        const dVec = v3Norm([footW[0] - prevW[0], footW[1] - prevW[1], 0], [side, 0, 0]);
+        const perp = [-dVec[1], dVec[0], 0];
+        const c1W = v3Add(footW, v3Add(v3Scale(dVec, 4.5), v3Scale(perp, 3.6)));
+        const c2W = v3Add(footW, v3Add(v3Scale(dVec, 4.5), v3Scale(perp, -3.6)));
+        const c1 = projW(c1W);
+        const c2 = projW(c2W);
+        drawList.push(
+          { type: "line", z: wPts[3].z + 1, a: wPts[3], b: c1, rgb: "147,205,255", alpha: 0.54, width: 0.8 * cam.scale },
+          { type: "line", z: wPts[3].z + 1, a: wPts[3], b: c2, rgb: "147,205,255", alpha: 0.54, width: 0.8 * cam.scale },
+          { type: "node", z: wPts[3].z + 2, p: wPts[3], r: 1.55 * wPts[3].k * cam.scale, hot: false, alpha: depthAlpha(wPts[3].z) }
+        );
       }
 
       // Painter's algorithm: sort back-to-front
@@ -8063,25 +9205,25 @@
           ctx.closePath();
           ctx.fillStyle = `rgba(${item.fillRgb},${item.fillAlpha.toFixed(3)})`;
           ctx.fill();
-          ctx.strokeStyle = `rgba(${item.strokeRgb},${item.strokeAlpha.toFixed(3)})`;
-          ctx.lineWidth = item.width;
-          ctx.stroke();
+          if (item.strokeAlpha > 0.01) {
+            ctx.strokeStyle = `rgba(${item.strokeRgb},${item.strokeAlpha.toFixed(3)})`;
+            ctx.lineWidth = item.width;
+            ctx.stroke();
+          }
         } else if (item.type === 'line') {
-          if (item.dash) ctx.setLineDash(item.dash);
           ctx.beginPath();
           ctx.moveTo(item.a.x, item.a.y);
           ctx.lineTo(item.b.x, item.b.y);
           ctx.strokeStyle = `rgba(${item.rgb},${item.alpha.toFixed(3)})`;
-          ctx.lineWidth = Math.max(0.6, item.width);
+          ctx.lineWidth = Math.max(0.55, item.width);
           ctx.stroke();
-          if (item.dash) ctx.setLineDash([]);
         } else if (item.type === 'node') {
-          const r = Math.max(1.1, item.r);
-          if (item.hot || r > 1.8) {
-            const bloomR = r * (item.hot ? 4.2 : 2.8);
+          const r = Math.max(1.0, item.r);
+          if (item.hot || r > 1.7) {
+            const bloomR = r * (item.hot ? 4.2 : 2.6);
             const ng = ctx.createRadialGradient(item.p.x, item.p.y, 0, item.p.x, item.p.y, bloomR);
             const rgb = item.hot ? '56,189,248' : '186,230,253';
-            ng.addColorStop(0, `rgba(${rgb},${(item.alpha * (item.hot ? 0.65 : 0.35)).toFixed(3)})`);
+            ng.addColorStop(0, `rgba(${rgb},${(item.alpha * (item.hot ? 0.65 : 0.32)).toFixed(3)})`);
             ng.addColorStop(1, `rgba(${rgb},0)`);
             ctx.fillStyle = ng;
             ctx.beginPath();
@@ -8092,7 +9234,7 @@
           ctx.arc(item.p.x, item.p.y, r, 0, Math.PI * 2);
           ctx.fillStyle = item.hot
             ? `rgba(56,189,248,${clamp(item.alpha + 0.15, 0.35, 1).toFixed(3)})`
-            : `rgba(186,230,253,${clamp(item.alpha, 0.28, 0.95).toFixed(3)})`;
+            : `rgba(186,230,253,${clamp(item.alpha, 0.25, 0.95).toFixed(3)})`;
           ctx.fill();
         }
       }
@@ -8105,50 +9247,50 @@
       lastTs = ts;
       t += dt;
 
-      if (!dragging) {
-        dragYaw = lerp(dragYaw, 0, Math.min(1, dt * 1.4));
-        dragPitch = lerp(dragPitch, 0, Math.min(1, dt * 1.8));
-      }
-      hoverPitch = lerp(hoverPitch, hoverPitchTarget, Math.min(1, dt * 4.5));
+      hoverYaw = damp(hoverYaw, hoverYawTarget, 4.5, dt);
+      hoverPitch = damp(hoverPitch, hoverPitchTarget, 4.5, dt);
 
+      updateSimulation(t, dt);
       resize();
-      drawFrame(t);
+      drawFrame(t, dt);
       rafId = window.requestAnimationFrame(tick);
     }
 
     function renderStatic() {
       resize();
-      drawFrame(0);
+      updateSimulation(0, 0);
+      drawFrame(0, 0);
     }
 
-    // Interactive pointer controls
-    canvas.addEventListener('pointerdown', (e) => {
-      dragging = true;
-      lastPtrX = e.clientX;
-      lastPtrY = e.clientY;
-      try { canvas.setPointerCapture(e.pointerId); } catch {}
-    });
+    // Hover parallax + raycaster cursor indicator
     canvas.addEventListener('pointermove', (e) => {
       const rect = canvas.getBoundingClientRect();
-      if (dragging) {
-        const dx = e.clientX - lastPtrX;
-        const dy = e.clientY - lastPtrY;
-        lastPtrX = e.clientX;
-        lastPtrY = e.clientY;
-        dragYaw += dx * 0.0085;
-        dragPitch = clamp(dragPitch + dy * 0.0065, -0.75, 0.75);
-        if (reducedMotion) renderStatic();
-      } else if (rect.height > 0) {
-        const ny = (e.clientY - rect.top) / rect.height - 0.5;
-        hoverPitchTarget = clamp(ny * 0.28, -0.14, 0.14);
-      }
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const nx = mx / rect.width - 0.5;
+      const ny = my / rect.height - 0.5;
+      hoverYawTarget = clamp(nx * 0.32, -0.16, 0.16);
+      hoverPitchTarget = clamp(ny * 0.24, -0.12, 0.12);
+      const hit = raySphereHit(screenToWorldRay(mx, my, getCamera()), flyRoot.pos, HIT_RADIUS_HOVER);
+      canvas.style.cursor = hit ? 'pointer' : '';
     });
-    function endDrag() { dragging = false; }
-    canvas.addEventListener('pointerup', endDrag);
-    canvas.addEventListener('pointercancel', endDrag);
     canvas.addEventListener('pointerleave', () => {
-      dragging = false;
+      hoverYawTarget = 0;
       hoverPitchTarget = 0;
+      canvas.style.cursor = '';
+    });
+    // Click raycaster -> immediate STARTLED_ESCAPE interrupt!
+    canvas.addEventListener('pointerdown', (e) => {
+      if (reducedMotion) return;
+      const rect = canvas.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const mx = e.clientX - rect.left;
+      const my = e.clientY - rect.top;
+      const hit = raySphereHit(screenToWorldRay(mx, my, getCamera()), flyRoot.pos, HIT_RADIUS_CLICK);
+      if (hit) {
+        triggerStartledEscape(hit.point);
+      }
     });
 
     if (typeof ResizeObserver !== 'undefined') {
@@ -8163,6 +9305,7 @@
 
     authFlyCtrl = {
       start() {
+        if (authVisualMode !== "3d") return;
         resize();
         if (reducedMotion) {
           renderStatic();
@@ -8179,6 +9322,22 @@
           window.cancelAnimationFrame(rafId);
           rafId = 0;
         }
+      },
+      getDebugState() {
+        const cam = getCamera();
+        const scr = projectWorld(flyRoot.pos, cam);
+        return {
+          state: fsm.state,
+          pos: flyRoot.pos.slice(),
+          screenPos: [scr.x, scr.y],
+          branchU: fsm.branchU,
+          walkUMin: WALK_U_MIN,
+          walkUMax: WALK_U_MAX,
+          mode: authVisualMode,
+          running,
+          maxFootError: lastFeetErrorMax,
+          feetOutside: lastFeetOutside,
+        };
       },
     };
 
