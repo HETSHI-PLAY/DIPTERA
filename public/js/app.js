@@ -1116,6 +1116,7 @@
       return;
     }
 
+
     if (state.currentUser) {
       const u = state.currentUser;
       const display = u.displayName || u.username;
@@ -1172,14 +1173,19 @@
     }
 
     if (errEl) errEl.hidden = true;
+    const labelEl = submitBtn?.querySelector('.auth-submit-label');
     if (submitBtn) {
       submitBtn.disabled = true;
-      submitBtn.textContent = 'Memproses…';
+      if (labelEl) labelEl.textContent = 'Signing in…';
     }
     try {
       const res = await apiFetch('/api/auth/login', {
         method: 'POST',
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({
+          username,
+          password,
+          remember: $('#login-remember') ? $('#login-remember').checked : true,
+        }),
       });
       if ($('#login-password')) $('#login-password').value = '';
       setAuthUiState(res.user, true);
@@ -1193,7 +1199,7 @@
     } finally {
       if (submitBtn) {
         submitBtn.disabled = false;
-        submitBtn.textContent = 'Masuk';
+        if (labelEl) labelEl.textContent = 'Sign In';
       }
     }
   }
@@ -7145,7 +7151,8 @@
       if (!inp || !btn) return;
       const show = inp.type === 'password';
       inp.type = show ? 'text' : 'password';
-      btn.textContent = show ? 'Tutup' : 'Lihat';
+      btn.setAttribute('aria-pressed', String(show));
+      btn.setAttribute('aria-label', show ? 'Sembunyikan password' : 'Tampilkan password');
     });
     $('#btn-logout')?.addEventListener('click', handleLogout);
     $('#btn-user-modal')?.addEventListener('click', () => openUserModal('account'));
