@@ -3609,9 +3609,62 @@ textarea {
   box-shadow: 0 0 8px var(--auth-blue);
 }
 
-.auth-fly {
+.auth-mode-toggle {
+  position: absolute;
+  top: 18px;
+  right: 24px;
+  z-index: 2;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 6px;
+  background: rgba(10, 13, 18, 0.82);
+  border: 1px solid var(--auth-line-strong);
+  backdrop-filter: blur(6px);
+}
+
+.auth-mode-btn {
+  appearance: none;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--auth-muted);
+  font: 500 10.5px/1 var(--mono);
+  letter-spacing: 0.12em;
+  padding: 6px 10px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: color 140ms var(--ease), background-color 140ms var(--ease), border-color 140ms var(--ease);
+}
+
+.auth-mode-btn:hover {
+  color: var(--auth-text);
+}
+
+.auth-mode-btn.active {
+  background: rgba(56, 189, 248, 0.16);
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #bae6fd;
+}
+
+.auth-mode-btn:focus-visible {
+  outline: 2px solid var(--auth-blue);
+  outline-offset: 1px;
+}
+
+.auth-fly-canvas {
+  display: block;
   width: min(100%, 660px);
   height: auto;
+  aspect-ratio: 1 / 1;
+  max-height: calc(100dvh - 88px);
+}
+
+.auth-fly {
+  display: block;
+  width: min(100%, 660px);
+  height: auto;
+  aspect-ratio: 600 / 640;
   max-height: calc(100dvh - 96px);
   overflow: visible;
 }
@@ -3704,6 +3757,7 @@ textarea {
     animation: none;
   }
 }
+
 
 .auth-panel {
   display: flex;
@@ -3947,6 +4001,11 @@ textarea {
     border-bottom: 1px solid var(--auth-line);
     min-height: 300px;
     padding: 56px 16px 16px;
+  }
+
+  .auth-fly-canvas {
+    max-height: 280px;
+    width: min(100%, 300px);
   }
 
   .auth-fly {

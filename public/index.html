@@ -11,19 +11,24 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Space+Grotesk:wght@400;500;600;700&display=swap" />
-  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261223c" />
-  <link rel="stylesheet" href="/css/styles.css?v=20261223c" />
-  <link rel="stylesheet" href="/css/tenants.css?v=20261223c" />
+  <link rel="icon" type="image/svg+xml" href="/favicon.svg?v=20261223i" />
+  <link rel="stylesheet" href="/css/styles.css?v=20261223i" />
+  <link rel="stylesheet" href="/css/tenants.css?v=20261223i" />
 </head>
 
 <body>
   <!-- Auth Gate Screen (Tampil saat AUTH_ENABLED=true dan belum login) -->
   <section id="auth-screen" class="auth-screen" hidden aria-label="Halaman Login">
-    <!-- Panel kiri: ilustrasi lalat ordo Diptera (line-art geometris) -->
-    <div class="auth-art" aria-hidden="true">
+    <!-- Panel kiri: simulasi 3D interaktif lalat ordo Diptera (opsi 3D / 2D) -->
+    <div class="auth-art">
       <div class="auth-art-label"><span class="auth-dot"></span>DIPTERA</div>
+      <div class="auth-mode-toggle" role="group" aria-label="Mode tampilan lalat">
+        <button type="button" id="btn-auth-mode-3d" class="auth-mode-btn active" data-auth-mode="3d" aria-pressed="true">3D</button>
+        <button type="button" id="btn-auth-mode-2d" class="auth-mode-btn" data-auth-mode="2d" aria-pressed="false">2D</button>
+      </div>
 
-      <svg class="auth-fly" viewBox="0 0 600 640" fill="none" stroke-linecap="round" stroke-linejoin="round">
+      <canvas id="auth-fly-canvas" class="auth-fly-canvas" width="660" height="660" aria-hidden="true"></canvas>
+      <svg id="auth-fly-2d" class="auth-fly" hidden aria-hidden="true" viewBox="0 0 600 640" fill="none" stroke-linecap="round" stroke-linejoin="round">
         <defs>
           <radialGradient id="fly-glow" cx="50%" cy="44%" r="50%">
             <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.20" />
@@ -1783,7 +1788,7 @@
   <script src="/js/numbering.js?v=20261204c"></script>
   <script src="/js/extract.js?v=20261204c"></script>
   <script src="/js/markdown.js?v=20261204c"></script>
-  <script src="/js/app.js?v=20261223c"></script>
+  <script src="/js/app.js?v=20261223i"></script>
 </body>
 
 </html>
